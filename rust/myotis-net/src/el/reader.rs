@@ -3656,8 +3656,10 @@ impl ElReader {
     /// together go in one request ([`dating_requests`]). A block no peer
     /// served is retried a few times with growing spacing, then left for the
     /// next run; one below the deep-read floor (Gnosis Chain's AuRa blocks,
-    /// whose headers this engine does not decode) is never asked for and
-    /// stays undated, as the rule is never to guess. Held on a metered
+    /// whose headers this engine does not decode) is never asked for, where a
+    /// bundled checkpoint table names that floor, and stays undated, as the
+    /// rule is never to guess. (Without a table, as on Chiado, such a block is
+    /// asked for, fails to decode, and is left after [`DATE_MAX_ATTEMPTS`].) Held on a metered
     /// network and while the walk is paused (`backfill_paused`), as the walk
     /// is.
     ///
@@ -3683,8 +3685,8 @@ impl ElReader {
                 if ix.undated_block_count() == 0 {
                     return Vec::new();
                 }
-                ix.undated_blocks(DATE_BLOCKS_PER_TICK, |n| {
-                    self.deep.below_floor(n) || !dating.eligible(n, ticks)
+                ix.undated_blocks(DATE_BLOCKS_PER_TICK, self.deep.served_floor(), |n| {
+                    !dating.eligible(n, ticks)
                 })
             })
             .unwrap_or_default();

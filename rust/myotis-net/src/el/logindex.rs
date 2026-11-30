@@ -592,13 +592,20 @@ impl LogIndex {
         self.undated.len()
     }
 
-    /// The blocks that hold a log without a timestamp, as `(number, hash)`,
-    /// newest first, at most `limit`, leaving out the numbers `skip` names —
-    /// the dating pass's work list. A block's hash is the one its undated logs
-    /// were stored under.
-    pub fn undated_blocks(&self, limit: usize, skip: impl Fn(u64) -> bool) -> Vec<(u64, [u8; 32])> {
+    /// The blocks at or above `floor` that hold a log without a timestamp, as
+    /// `(number, hash)`, newest first, at most `limit`, leaving out the
+    /// numbers `skip` names — the dating pass's work list. A block's hash is
+    /// the one its undated logs were stored under. The blocks below `floor`
+    /// are not looked at at all, so blocks that can never be dated there cost
+    /// nothing per call.
+    pub fn undated_blocks(
+        &self,
+        limit: usize,
+        floor: u64,
+        skip: impl Fn(u64) -> bool,
+    ) -> Vec<(u64, [u8; 32])> {
         let mut out = Vec::with_capacity(limit.min(self.undated.len()));
-        for &n in self.undated.iter().rev() {
+        for &n in self.undated.range(floor..).rev() {
             if out.len() >= limit {
                 break;
             }
@@ -3730,7 +3737,7 @@ mod tests {
         let (_, portable) = LogIndex::deserialize_portable(&bytes).expect("v4 is importable");
         assert_eq!(portable.logs, ix.logs);
         assert_eq!(portable.config.watch, ix.config.watch);
-        assert_eq!(portable.undated_blocks(8, |_| false), vec![(11, [0xbb; 32])]);
+        assert_eq!(portable.undated_blocks(8, 0, |_| false), vec![(11, [0xbb; 32])]);
         // A damaged presence byte is a corrupt frame, never a guessed date.
         // The last record is block 11's: its presence byte, then tx hash,
         // tx index, log index, address, one topic, three bytes of data.
@@ -3767,9 +3774,10 @@ mod tests {
         assert_eq!(bytes[4..8], VERSION.to_le_bytes());
         let mut ix = LogIndex::deserialize(&cfg, &tag(), &bytes).unwrap();
         assert_eq!(ix.undated_block_count(), 2);
-        assert_eq!(ix.undated_blocks(8, |_| false), vec![(12, [12; 32]), (10, [10; 32])], "newest first");
-        assert_eq!(ix.undated_blocks(1, |_| false), vec![(12, [12; 32])]);
-        assert_eq!(ix.undated_blocks(8, |n| n == 12), vec![(10, [10; 32])]);
+        assert_eq!(ix.undated_blocks(8, 0, |_| false), vec![(12, [12; 32]), (10, [10; 32])], "newest first");
+        assert_eq!(ix.undated_blocks(1, 0, |_| false), vec![(12, [12; 32])]);
+        assert_eq!(ix.undated_blocks(8, 0, |n| n == 12), vec![(10, [10; 32])]);
+        assert_eq!(ix.undated_blocks(8, 11, |_| false), vec![(12, [12; 32])], "nothing below the floor");
 
         // A header of another block at that height dates nothing.
         assert_eq!(ix.date_block(10, &[0xee; 32], 1), 0);
@@ -3777,7 +3785,7 @@ mod tests {
         // The block's own header dates both its logs, and the block leaves
         // the work list.
         assert_eq!(ix.date_block(10, &[10; 32], 1_700_000_120), 2);
-        assert_eq!(ix.undated_blocks(8, |_| false), vec![(12, [12; 32])]);
+        assert_eq!(ix.undated_blocks(8, 0, |_| false), vec![(12, [12; 32])]);
         let served = ix.query(&filter(10, 12, addr(1))).unwrap();
         assert_eq!(served.iter().map(|l| l.block_timestamp).collect::<Vec<_>>(), vec![
             Some(1_700_000_120),
@@ -3797,7 +3805,7 @@ mod tests {
         // A rewind takes the undated block above the fork point with it.
         ix.rewind_above(11);
         assert_eq!(ix.undated_block_count(), 0);
-        assert!(ix.undated_blocks(8, |_| false).is_empty());
+        assert!(ix.undated_blocks(8, 0, |_| false).is_empty());
     }
 
     #[test]
@@ -3806,11 +3814,11 @@ mod tests {
         ix.append_block(5, [0xbb; 32], vec![log(5, 0, addr(1), vec![]), dated(5, 1, addr(2), 60)]).unwrap();
         ix.append_block(6, [0xbb; 32], vec![dated(6, 0, addr(1), 72)]).unwrap();
         ix.backfill_block(4, [0xbb; 32], vec![log(4, 0, addr(2), vec![])]).unwrap();
-        assert_eq!(ix.undated_blocks(8, |_| false), vec![(5, [0xbb; 32]), (4, [0xbb; 32])]);
+        assert_eq!(ix.undated_blocks(8, 0, |_| false), vec![(5, [0xbb; 32]), (4, [0xbb; 32])]);
         // Unwatching the entry that stored block 4's only log drops it from
         // the work list too; block 5 keeps its undated log of addr(1).
         assert_eq!(ix.unwatch(&[WatchKey::Address(addr(2))]), 1);
-        assert_eq!(ix.undated_blocks(8, |_| false), vec![(5, [0xbb; 32])]);
+        assert_eq!(ix.undated_blocks(8, 0, |_| false), vec![(5, [0xbb; 32])]);
         assert_eq!(ix.date_block(5, &[0xbb; 32], 60), 1);
         assert_eq!(ix.undated_block_count(), 0);
     }
