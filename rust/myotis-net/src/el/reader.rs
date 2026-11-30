@@ -2906,6 +2906,11 @@ impl ElReader {
         let mut claim = None;
         let ix = match stored {
             Some((mut stored_ix, stored_claim)) => {
+                // Without a claim for these bytes the file is not known to be
+                // this node's own checkpoint: its dates are re-derived (#940).
+                if stored_claim.is_none() {
+                    stored_ix.forget_dates();
+                }
                 let adopted = config
                     .union_with(&stored_ix.config().watch)
                     .is_some_and(|eff| stored_ix.adopt_config(eff));
@@ -3216,6 +3221,12 @@ impl ElReader {
         // Outside the index lock: a file read there would stall every query.
         let claim = crate::el::logindex::read_finality_claim(path, &id);
         let vouched = vouched_high(ix.append_edge().map(|e| e.saturating_sub(1)), claim);
+        // A dropped-in or imported file carries no claim for its bytes, and its
+        // dates are only its writer's word: the dating pass re-derives them from
+        // the headers the logs' hashes name (#940).
+        if claim.is_none() {
+            ix.forget_dates();
+        }
         {
             let Ok(mut slot) = self.log_index.lock() else {
                 return false;
@@ -3322,8 +3333,11 @@ impl ElReader {
         let tag = self.chain_tag();
         let mut sources = Vec::new();
         for p in paths {
-            let (t, ix) = crate::el::logindex::LogIndex::load_portable(p)
+            let (t, mut ix) = crate::el::logindex::LogIndex::load_portable(p)
                 .ok_or_else(|| format!("{}: not a portable log-index snapshot", p.display()))?;
+            // The file's dates are its generator's word; this node re-derives
+            // each from the header the log's hash names (#940).
+            ix.forget_dates();
             if t != tag {
                 return Err(format!(
                     "{}: belongs to another chain (network id {}, this node is {})",
@@ -3373,8 +3387,15 @@ impl ElReader {
         let backfill_paused =
             self.with_log_index(|ix| ix.config().backfill_paused).unwrap_or(false);
         if own_path.exists() {
-            match crate::el::logindex::LogIndex::load_portable(&own_path) {
-                Some((t, ix)) if t == tag => sources.push((t, ix)),
+            match crate::el::logindex::LogIndex::load_portable_with_id(&own_path) {
+                Some((mut ix, id)) if id.tag == tag => {
+                    // The checkpoint written above carries its claim; a file
+                    // without one (no live index, so a drop-in) is dated anew.
+                    if crate::el::logindex::read_finality_claim(&own_path, &id).is_none() {
+                        ix.forget_dates();
+                    }
+                    sources.push((id.tag, ix))
+                }
                 Some(_) => {
                     // A file for another chain at OUR canonical path — never
                     // merge it, never overwrite it: someone put it there.
@@ -3637,13 +3658,22 @@ impl ElReader {
     /// next run; one below the deep-read floor (Gnosis Chain's AuRa blocks,
     /// whose headers this engine does not decode) is never asked for and
     /// stays undated, as the rule is never to guess. Held on a metered
-    /// network, as the backfill walk is.
+    /// network and while the walk is paused (`backfill_paused`), as the walk
+    /// is.
+    ///
+    /// It shares the appender loop, so it never holds it long: every request
+    /// of a tick is bounded by [`DATE_REQUEST_TIMEOUT`] (2 s), and what has
+    /// not answered by then is asked again later.
     async fn log_index_date_tick(&self, dating: &mut LogDating, ticks: u64) {
         // A checkpoint owed for dates applied earlier, on the walk's throttle.
         if dating.unpersisted && self.persist_log_index(self.finalized_block_number(), true) {
             dating.unpersisted = false;
         }
-        if !self.with_log_index(|ix| ix.config().enabled).unwrap_or(false)
+        // History work on the snap pool head-follow needs, like the walk: it
+        // stops with the walk's OFF switch and its metered hold.
+        if !self
+            .with_log_index(|ix| ix.config().enabled && !ix.config().backfill_paused)
+            .unwrap_or(false)
             || self.log_index_metered_hold()
         {
             return;
@@ -14814,8 +14844,9 @@ const DATE_MAX_SPAN: u64 = 192;
 /// spans: past it, the headers in between cost more than a request of their
 /// own.
 const DATE_MAX_GAP: u64 = 16;
-/// The bound on one dating request.
-const DATE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// The bound on one dating request, and so on the whole fetch of a tick (they
+/// run together): the pass shares the appender loop and must not hold it.
+const DATE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// How often one run asks for a block no peer served before leaving it
 /// undated until the next run.
 const DATE_MAX_ATTEMPTS: u8 = 5;
@@ -19121,6 +19152,65 @@ mod restart_claim_reader_tests {
         // Rewound to the ANCHOR's finality, as an import always was.
         assert_eq!(reader.log_index_covered_high(), Some(F0));
         assert_eq!(on_disk(&path), (Some(F0), None));
+        reader.stop().await;
+    }
+
+    #[tokio::test]
+    async fn only_this_nodes_own_checkpoint_keeps_its_dates() {
+        // #940: a log's date is served on this node's word only when this node
+        // wrote it. A file it did not write (a drop-in, an import) has its
+        // dates dropped, for the dating pass to re-derive from the headers.
+        let dir = TempDir::new("dates");
+        let path = dir.0.join("logindex-gnosis.db");
+        let reader = offline_reader(anchor_at(F1, F1 + 40), &path).await;
+        assert!(reader.set_log_index_config(watch()));
+        {
+            let mut slot = reader.log_index.lock().unwrap();
+            let ix = slot.as_mut().expect("index installed");
+            for n in LOW..=F1 {
+                let logs = if n % 10 == 0 {
+                    vec![StoredLog { block_timestamp: Some(1_700_000_000 + n), ..stamp_log(n, 1) }]
+                } else {
+                    vec![]
+                };
+                ix.append_block(n, hash(n), logs).unwrap();
+            }
+        }
+        reader.stop().await;
+        assert_eq!(on_disk(&path).1, Some(F1), "this node's own checkpoint, claimed");
+        let elsewhere = TempDir::new("dates-elsewhere");
+        let dropped_in = elsewhere.0.join("logindex-gnosis.db");
+        std::fs::copy(&path, &dropped_in).unwrap();
+        let exported = elsewhere.0.join("export.db");
+        std::fs::copy(&path, &exported).unwrap();
+        let undated = |r: &ElReader| r.with_log_index(|ix| ix.undated_block_count()).unwrap();
+
+        // Its own checkpoint, claim beside it: dated as written.
+        let reader = offline_reader(anchor_at(F1, F1 + 40), &path).await;
+        assert!(reader.install_log_index_from_disk());
+        assert_eq!(undated(&reader), 0);
+        // Importing another node's copy keeps this node's own dates (the
+        // merge keeps the date one source has) and adds none of the file's.
+        reader.import_log_index(std::slice::from_ref(&exported)).unwrap();
+        assert_eq!(undated(&reader), 0);
+        reader.stop().await;
+
+        // The same bytes dropped into another data dir: no claim, no dates.
+        let reader = offline_reader(anchor_at(F1, F1 + 40), &dropped_in).await;
+        assert!(reader.install_log_index_from_disk());
+        assert!(undated(&reader) > 0);
+        assert_eq!(
+            reader.with_log_index(|ix| ix.log_count()).unwrap(),
+            undated(&reader),
+            "one log per dated block, none of them dated now"
+        );
+        reader.stop().await;
+
+        // An import into a node with no index of its own: no dates either.
+        let fresh = TempDir::new("dates-fresh");
+        let reader = offline_reader(anchor_at(F1, F1 + 40), &fresh.0.join("logindex-gnosis.db")).await;
+        reader.import_log_index(&[exported]).unwrap();
+        assert!(undated(&reader) > 0);
         reader.stop().await;
     }
 

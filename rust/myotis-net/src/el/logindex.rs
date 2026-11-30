@@ -218,6 +218,9 @@ pub struct LogIndexConfig {
     ///
     /// Like [`Self::max_speed`], deliberately NOT part of the fingerprint —
     /// flipping it must never invalidate accumulated coverage.
+    ///
+    /// It stops the reader's dating pass (#940) too: that is history work on
+    /// the same snap pool.
     pub backfill_paused: bool,
     pub watch: Vec<WatchEntry>,
 }
@@ -354,10 +357,11 @@ pub struct StoredLog {
     pub block_number: u64,
     pub block_hash: [u8; 32],
     /// The block's `timestamp` (unix seconds), from the verified header the
-    /// log was indexed under (#940). `None` only for a log restored from a
-    /// frame that predates it (MLIX v1-v3, a seed): the reader dates such a
-    /// log later from the header `block_hash` names ([`LogIndex::date_block`]),
-    /// and never guesses one.
+    /// log was indexed under (#940). `None` for a log restored from a frame
+    /// that predates it (MLIX v1-v3, a seed), and for one of a file this node
+    /// did not write, whose dates the reader drops ([`LogIndex::forget_dates`]):
+    /// the reader dates such a log later from the header `block_hash` names
+    /// ([`LogIndex::date_block`]), and never guesses one.
     pub block_timestamp: Option<u64>,
     pub tx_hash: [u8; 32],
     pub tx_index: u32,
@@ -612,6 +616,16 @@ impl LogIndex {
             out.extend(hashes.into_iter().map(|h| (n, h)).take(limit - out.len()));
         }
         out
+    }
+
+    /// Drop every log's timestamp, so the dating pass re-derives each one from
+    /// the header its `block_hash` names: for a file this node did not write
+    /// (an import, a drop-in), whose dates are only its writer's word.
+    pub fn forget_dates(&mut self) {
+        for l in self.logs.values_mut() {
+            l.block_timestamp = None;
+        }
+        self.undated = undated_of(&self.logs);
     }
 
     /// Date the undated logs of block `number` whose `block_hash` is `hash`,

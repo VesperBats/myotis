@@ -29,13 +29,15 @@ its trust anchors and release checks.
   so a wallet can date the rows it builds from them. The Java engine's
   receipts carry it too.
 - The log index dates the logs it already holds: a log indexed before this
-  release, or restored from a seed, has no timestamp, and the engine now
-  reads the header of the block each one names in the background (headers
-  by number from the snap pool, newest blocks first, held on a metered
-  network) and takes the timestamp of the one whose hash is the log's stored
-  `blockHash`. Until then such a log leaves the field out; a block before
-  Gnosis Chain's merge (an AuRa header) stays undated. Myotis never guesses a
-  date.
+  release, or restored from a seed, has no timestamp, and neither has a log
+  of an imported or dropped-in file (its dates are only its writer's word,
+  so they are dropped on load). The engine now reads the header of the block
+  each one names in the background (headers by number from the snap pool,
+  newest blocks first, held on a metered network and while the backfill
+  walk is paused) and takes the timestamp of the one whose hash is the log's
+  stored `blockHash`. Until then such a log leaves the field out; a block
+  before Gnosis Chain's merge (an AuRa header) stays undated. Myotis never
+  guesses a date.
 
 ### Changed
 
