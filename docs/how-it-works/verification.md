@@ -293,7 +293,11 @@ wallet-facing reads verify with `core`'s `MerklePatriciaProofVerifier` (through
 - **Logs** (`eth_getLogs`, Rust engine) come from the opt-in log index. Every log the node walked
   itself was checked against `receiptsRoot`; a span imported from a seed was not, and
   `eth_getLogs` cannot yet tell the two apart (§11). Ranges outside its coverage are refused. See
-  [eth-getlogs-design.md](../design-history/eth-getlogs-design.md).
+  [eth-getlogs-design.md](../design-history/eth-getlogs-design.md). A log's `blockTimestamp`
+  is its block's, from the header the log was verified under. A log stored before logs carried
+  one (or from a seed) is dated later from a header whose hash is the log's stored `blockHash`,
+  which only that block's header has; until then it has no `blockTimestamp`, never a guessed
+  one.
 
 ## 9. Contract calls and gas estimation
 

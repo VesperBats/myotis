@@ -303,7 +303,7 @@ public interface ChainHandle {
      * Which watched addresses the verified blocks after {@code afterBlock}
      * touched (#691), answered from what the follower kept, with no I/O:
      * {@code {"from","to","base":{"block","hash"|null},"gaps":{"account":[[a,b]…],
-     * "log":[[a,b]…]},"touched":[{"address","block","blockHash","via":["account"?,"log"?]}…],
+     * "log":[[a,b]…]},"touched":[{"address","block","blockHash","blockTimestamp","via":["account"?,"log"?]}…],
      * "watching":["0x…"…]}}. Every block of {@code [from, to]} (to = the
      * verified head) is covered or listed in {@code gaps}, per kind; a block
      * the follower did not check is a gap, never a silence. {@code "log"} is

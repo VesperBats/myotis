@@ -171,6 +171,9 @@ pub struct Touch {
     pub address: [u8; 20],
     pub block: u64,
     pub block_hash: [u8; 32],
+    /// The block's `timestamp` (unix seconds), from its verified header
+    /// (#940).
+    pub block_timestamp: u64,
     /// Ascending ([`Via::Account`] first), never empty.
     pub via: Vec<Via>,
 }
@@ -565,7 +568,13 @@ impl ActivityState {
                     via.push(Via::Log);
                 }
                 if !via.is_empty() {
-                    touched.push(Touch { address: *address, block: r.number, block_hash: r.hash, via });
+                    touched.push(Touch {
+                        address: *address,
+                        block: r.number,
+                        block_hash: r.hash,
+                        block_timestamp: r.timestamp,
+                        via,
+                    });
                 }
             }
         }
@@ -714,7 +723,7 @@ mod tests {
         let r = s.report(99, 102, every);
         assert_eq!(
             r.touched,
-            vec![Touch { address: B, block: 101, block_hash: hash(101, 0), via: vec![Via::Log] }]
+            vec![Touch { address: B, block: 101, block_hash: hash(101, 0), block_timestamp: 101 * 12, via: vec![Via::Log] }]
         );
         assert!(r.log_gaps.is_empty());
         assert_eq!(r.watching, vec![A, B]);
@@ -845,8 +854,8 @@ mod tests {
         assert_eq!(
             r.touched,
             vec![
-                Touch { address: A, block: 101, block_hash: hash(101, 0), via: vec![Via::Account, Via::Log] },
-                Touch { address: B, block: 101, block_hash: hash(101, 0), via: vec![Via::Account] },
+                Touch { address: A, block: 101, block_hash: hash(101, 0), block_timestamp: 101 * 12, via: vec![Via::Account, Via::Log] },
+                Touch { address: B, block: 101, block_hash: hash(101, 0), block_timestamp: 101 * 12, via: vec![Via::Account] },
             ]
         );
         assert_eq!(s.bals_wanted(8), vec![(103, hash(103, 0), [103; 32])]);

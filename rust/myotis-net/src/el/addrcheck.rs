@@ -368,6 +368,7 @@ mod tests {
             tx_index: 0,
             block_hash: [1; 32],
             block_number: 100,
+            block_timestamp: 1_700_000_000,
             gas_used: 21_000,
             log_index_base: 0,
             receipt: DecodedReceipt {

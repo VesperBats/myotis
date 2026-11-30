@@ -769,6 +769,9 @@ pub struct VerifiedReceipt {
     pub tx_index: u64,
     pub block_hash: [u8; 32],
     pub block_number: u64,
+    /// The block's `timestamp` (unix seconds), from the same verified header
+    /// (#940): what dates the receipt's logs.
+    pub block_timestamp: u64,
     /// This tx's own gas: `cumulative - previous receipt's cumulative`.
     pub gas_used: u64,
     /// Logs emitted by receipts BEFORE this one in the block — the base the
@@ -3511,6 +3514,7 @@ impl ElReader {
             let mut backfill_yielded = 0u32;
             let mut name_attempts: std::collections::HashMap<[u8; 20], (u8, u64)> =
                 std::collections::HashMap::new();
+            let mut dating = LogDating::default();
             loop {
                 tick.tick().await;
                 let Some(reader) = weak.upgrade() else {
@@ -3533,6 +3537,7 @@ impl ElReader {
                     .log_index_backfill_step(ticks, &mut backfill_ok, &mut backfill_yielded)
                     .await;
                 reader.log_index_name_tick(&mut name_attempts, ticks).await;
+                reader.log_index_date_tick(&mut dating, ticks).await;
                 ticks = ticks.wrapping_add(1);
             }
         }));
@@ -3610,6 +3615,112 @@ impl ElReader {
         }
         // NoRecord / Offchain / errors: leave unnamed (attempt bookkeeping
         // above bounds the churn).
+    }
+
+    /// Date the stored logs that have no timestamp (#940): logs restored from
+    /// an index written before logs carried one (MLIX v1-v3) or from a seed.
+    /// Every log indexed by this build is dated as it is stored, from the
+    /// verified header of its block; this pass closes the rest.
+    ///
+    /// A stored log names its block by number AND hash, and the hash was
+    /// verified when the log was indexed. A header whose keccak256 is that hash
+    /// is that block's header, from whichever peer it comes, so the pass asks
+    /// the snap pool for headers by number and takes the timestamp of each one
+    /// that hashes to a stored hash at its number: no window, no anchor, and a
+    /// peer can withhold a date but never forge one. (A seeded log's hash is
+    /// its publisher's word, as the rest of that log is: its date is the date
+    /// of the block the seed names.) Headers that match nothing are dropped.
+    ///
+    /// Newest blocks first, as a wallet shows them. Undated blocks close
+    /// together go in one request ([`dating_requests`]). A block no peer
+    /// served is retried a few times with growing spacing, then left for the
+    /// next run; one below the deep-read floor (Gnosis Chain's AuRa blocks,
+    /// whose headers this engine does not decode) is never asked for and
+    /// stays undated, as the rule is never to guess. Held on a metered
+    /// network, as the backfill walk is.
+    async fn log_index_date_tick(&self, dating: &mut LogDating, ticks: u64) {
+        // A checkpoint owed for dates applied earlier, on the walk's throttle.
+        if dating.unpersisted && self.persist_log_index(self.finalized_block_number(), true) {
+            dating.unpersisted = false;
+        }
+        if !self.with_log_index(|ix| ix.config().enabled).unwrap_or(false)
+            || self.log_index_metered_hold()
+        {
+            return;
+        }
+        let wanted = self
+            .with_log_index(|ix| {
+                if ix.undated_block_count() == 0 {
+                    return Vec::new();
+                }
+                ix.undated_blocks(DATE_BLOCKS_PER_TICK, |n| {
+                    self.deep.below_floor(n) || !dating.eligible(n, ticks)
+                })
+            })
+            .unwrap_or_default();
+        if wanted.is_empty() {
+            return;
+        }
+        let peers = self.pool.snap_peers().await;
+        if peers.is_empty() {
+            return;
+        }
+        let requests = dating_requests(&wanted, DATE_REQUESTS_PER_TICK);
+        let fetches = requests.iter().enumerate().map(|(i, &(start, count))| {
+            // Rotated by the tick, so a block one peer did not serve is asked
+            // of another next time.
+            let peer = peers[(i + ticks as usize) % peers.len()].clone();
+            async move {
+                tokio::time::timeout(
+                    DATE_REQUEST_TIMEOUT,
+                    peer.get_block_headers_by_number_raw(start, count),
+                )
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default()
+            }
+        });
+        let headers: Vec<crate::el::eth::messages::VerifiedHeader> =
+            futures::future::join_all(fetches).await.into_iter().flatten().collect();
+        let asked: Vec<(u64, [u8; 32])> = wanted
+            .iter()
+            .copied()
+            .filter(|(n, _)| requests.iter().any(|&(s, c)| *n >= s && *n < s + c))
+            .collect();
+        let dates = dates_from_headers(&asked, &headers);
+        let mut dated_logs = 0usize;
+        let mut left = 0usize;
+        if let Ok(mut slot) = self.log_index.lock() {
+            if let Some(ix) = slot.as_mut() {
+                for &(n, hash, timestamp) in &dates {
+                    dated_logs += ix.date_block(n, &hash, timestamp);
+                }
+                left = ix.undated_block_count();
+            }
+        }
+        for (n, hash) in &asked {
+            if dates.iter().any(|(m, h, _)| m == n && h == hash) {
+                dating.attempts.remove(n);
+            } else {
+                dating.failed(*n, ticks);
+            }
+        }
+        if dated_logs > 0 {
+            dating.unpersisted = true;
+            tracing::debug!(
+                blocks = dates.len(),
+                logs = dated_logs,
+                undated_blocks_left = left,
+                "log index: dated stored logs from their blocks' headers"
+            );
+            if left == 0 {
+                tracing::info!("log index: every stored log now carries its block's timestamp");
+            }
+            if self.persist_log_index(self.finalized_block_number(), true) {
+                dating.unpersisted = false;
+            }
+        }
     }
 
     /// One appender tick: record finalized blocks from the append edge up to
@@ -10908,6 +11019,7 @@ fn build_one_receipt(
         tx_index,
         block_hash,
         block_number: header.number,
+        block_timestamp: header.timestamp,
         gas_used: decoded.cumulative_gas_used.saturating_sub(prev_cum),
         log_index_base,
         receipt: decoded,
@@ -14690,6 +14802,104 @@ mod tests {
     }
 }
 
+/// Undated blocks the dating pass takes on per appender tick (#940).
+const DATE_BLOCKS_PER_TICK: usize = 256;
+/// Header requests per dating tick, spread over the snap pool. Small ones: a
+/// lone undated block is one header.
+const DATE_REQUESTS_PER_TICK: usize = 32;
+/// The widest one dating request is: a run of undated blocks spanning more
+/// is split. Well under every client's header-serving cap (geth's 1024).
+const DATE_MAX_SPAN: u64 = 192;
+/// The largest distance between two undated blocks that one request still
+/// spans: past it, the headers in between cost more than a request of their
+/// own.
+const DATE_MAX_GAP: u64 = 16;
+/// The bound on one dating request.
+const DATE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How often one run asks for a block no peer served before leaving it
+/// undated until the next run.
+const DATE_MAX_ATTEMPTS: u8 = 5;
+
+/// The dating pass's memory of one run: which blocks went unserved, and
+/// whether dates applied since the last checkpoint are still unwritten.
+#[derive(Debug, Default)]
+struct LogDating {
+    /// Block number → (failed attempts, tick of the last one).
+    attempts: std::collections::HashMap<u64, (u8, u64)>,
+    unpersisted: bool,
+}
+
+impl LogDating {
+    /// May block `n` be asked for at tick `now`? After a failure it waits
+    /// ten ticks per failure so far, and after [`DATE_MAX_ATTEMPTS`] not at
+    /// all.
+    fn eligible(&self, n: u64, now: u64) -> bool {
+        match self.attempts.get(&n) {
+            None => true,
+            Some(&(tries, last)) => {
+                tries < DATE_MAX_ATTEMPTS && now.saturating_sub(last) >= 10 * u64::from(tries)
+            }
+        }
+    }
+
+    fn failed(&mut self, n: u64, now: u64) {
+        let entry = self.attempts.entry(n).or_insert((0, now));
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = now;
+    }
+}
+
+/// The header requests that cover `wanted` (block numbers newest first, as
+/// [`crate::el::logindex::LogIndex::undated_blocks`] lists them), as
+/// `(start, count)` ascending ranges, at most `max` of them: undated blocks at
+/// most [`DATE_MAX_GAP`] apart share a request, up to [`DATE_MAX_SPAN`]
+/// headers. Pure.
+fn dating_requests(wanted: &[(u64, [u8; 32])], max: usize) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    // (low, high) of the request being built, high first since `wanted`
+    // descends.
+    let mut current: Option<(u64, u64)> = None;
+    for &(n, _) in wanted {
+        current = match current {
+            Some((low, high)) if n <= low && low - n <= DATE_MAX_GAP && high - n < DATE_MAX_SPAN => {
+                Some((n, high))
+            }
+            Some((low, high)) if n >= low && n <= high => Some((low, high)),
+            Some((low, high)) => {
+                out.push((low, high - low + 1));
+                if out.len() >= max {
+                    return out;
+                }
+                Some((n, n))
+            }
+            None => Some((n, n)),
+        };
+    }
+    if let Some((low, high)) = current {
+        if out.len() < max {
+            out.push((low, high - low + 1));
+        }
+    }
+    out
+}
+
+/// The dates `headers` prove for `wanted` blocks: `(number, hash, timestamp)`
+/// for each wanted block a header hashes to at that number. A header that
+/// hashes to nothing wanted proves nothing and is dropped. Pure.
+fn dates_from_headers(
+    wanted: &[(u64, [u8; 32])],
+    headers: &[crate::el::eth::messages::VerifiedHeader],
+) -> Vec<(u64, [u8; 32], u64)> {
+    let mut out: Vec<(u64, [u8; 32], u64)> = Vec::new();
+    for vh in headers {
+        let n = vh.header.number;
+        if wanted.contains(&(n, vh.hash)) && !out.iter().any(|(m, h, _)| *m == n && *h == vh.hash) {
+            out.push((n, vh.hash, vh.header.timestamp));
+        }
+    }
+    out
+}
+
 /// Convert one block's [`VerifiedReceipt`]s into stored logs — strictly:
 /// `None` on any field that does not have its canonical width, so a caller
 /// never records a block whose stored shape differs from what was verified.
@@ -14704,6 +14914,7 @@ fn stored_logs_for_block(receipts: &[VerifiedReceipt]) -> Option<Vec<crate::el::
             out.push(crate::el::logindex::StoredLog {
                 block_number: r.block_number,
                 block_hash: r.block_hash,
+                block_timestamp: Some(r.block_timestamp),
                 tx_hash: r.tx_hash,
                 tx_index: u32::try_from(r.tx_index).ok()?,
                 log_index: u32::try_from(r.log_index_base).ok()?.checked_add(u32::try_from(k).ok()?)?,
@@ -16859,6 +17070,19 @@ mod candidate_chunk_tests {
     }
 
     #[test]
+    fn a_stored_log_carries_its_verified_headers_timestamp() {
+        // #940: every log the index stores is dated from the header its
+        // receipts were verified against.
+        let mut b = hit(200);
+        b.vh.header.timestamp = 1_700_002_400;
+        let blocks = [b];
+        let got = chunk(&blocks, 1, |i| Some(&blocks[i].body)).unwrap();
+        let logs = &got.logs[&200];
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].block_timestamp, Some(1_700_002_400));
+    }
+
+    #[test]
     fn receipts_verify_against_the_header_without_a_body() {
         let b = hit(200);
         let canonical = verify_receipts_alone(&b.vh.header, &b.receipts).unwrap();
@@ -18186,6 +18410,7 @@ mod persist_cadence_tests {
                 vec![StoredLog {
                     block_number: b,
                     block_hash: [b as u8; 32],
+                    block_timestamp: None,
                     tx_hash: [0xcc; 32],
                     tx_index: 0,
                     log_index: 0,
@@ -18489,6 +18714,7 @@ mod restart_claim_reader_tests {
         StoredLog {
             block_number: n,
             block_hash: hash(n),
+            block_timestamp: None,
             tx_hash: [0xcc; 32],
             tx_index: 0,
             log_index: 0,
@@ -19813,5 +20039,79 @@ mod pre_broadcast_tests {
         // A follower record whose root the anchor does not attest answers nothing.
         reader.activity.lock().unwrap().install(vec![record(100, [4; 32], [5; 32], [7; 32])], 100);
         assert!(reader.followed_account(a, 0, None).is_none());
+    }
+}
+
+#[cfg(test)]
+mod log_dating_tests {
+    use super::{dates_from_headers, dating_requests, LogDating, DATE_MAX_ATTEMPTS, DATE_MAX_GAP, DATE_MAX_SPAN};
+    use crate::el::eth::messages::VerifiedHeader;
+    use myotis_core::header::BlockHeader;
+
+    fn h(n: u64) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out[..8].copy_from_slice(&n.to_be_bytes());
+        out
+    }
+
+    fn wanted(ns: &[u64]) -> Vec<(u64, [u8; 32])> {
+        ns.iter().map(|&n| (n, h(n))).collect()
+    }
+
+    fn header(n: u64, hash: [u8; 32], timestamp: u64) -> VerifiedHeader {
+        VerifiedHeader { hash, raw_rlp: Vec::new(), header: BlockHeader { number: n, timestamp, ..Default::default() } }
+    }
+
+    #[test]
+    fn close_blocks_share_a_request_and_far_ones_do_not() {
+        // Newest first, as the index lists them.
+        assert_eq!(dating_requests(&wanted(&[110, 105, 100]), 8), vec![(100, 11)]);
+        let far = 100 - DATE_MAX_GAP - 1;
+        assert_eq!(dating_requests(&wanted(&[110, 100, far]), 8), vec![(100, 11), (far, 1)]);
+        // A lone block is one header.
+        assert_eq!(dating_requests(&wanted(&[7]), 8), vec![(7, 1)]);
+        // A dense run is cut at the span.
+        let dense: Vec<u64> = (0..DATE_MAX_SPAN + 5).rev().map(|i| 1_000 + i).collect();
+        let reqs = dating_requests(&wanted(&dense), 8);
+        assert_eq!(reqs[0], (1_005, DATE_MAX_SPAN));
+        assert_eq!(reqs[1], (1_000, 5));
+        // Two hashes at one height: one request.
+        let twice = vec![(50, h(50)), (50, [0xee; 32])];
+        assert_eq!(dating_requests(&twice, 8), vec![(50, 1)]);
+        // At most `max` requests.
+        let spread: Vec<u64> = (0..10).rev().map(|i| i * 1_000).collect();
+        assert_eq!(dating_requests(&wanted(&spread), 3).len(), 3);
+        assert!(dating_requests(&[], 3).is_empty());
+    }
+
+    #[test]
+    fn only_a_header_that_hashes_to_the_stored_hash_dates_a_block() {
+        let want = wanted(&[100, 102]);
+        let headers = [
+            header(100, h(100), 1_000),
+            // Another block at height 102 (a sibling, or a lie): dates nothing.
+            header(102, [0xee; 32], 2_000),
+            // The right hash at the wrong height: nothing either.
+            header(101, h(102), 3_000),
+            // Not asked for.
+            header(103, h(103), 4_000),
+            // A repeat (two requests overlapping) is counted once.
+            header(100, h(100), 1_000),
+        ];
+        assert_eq!(dates_from_headers(&want, &headers), vec![(100, h(100), 1_000)]);
+    }
+
+    #[test]
+    fn an_unserved_block_is_retried_later_and_then_left() {
+        let mut d = LogDating::default();
+        assert!(d.eligible(5, 0));
+        d.failed(5, 0);
+        assert!(!d.eligible(5, 9));
+        assert!(d.eligible(5, 10));
+        for t in 1..DATE_MAX_ATTEMPTS {
+            d.failed(5, u64::from(t) * 100);
+        }
+        assert!(!d.eligible(5, u64::MAX), "left for the next run");
+        assert!(d.eligible(6, 0), "per block");
     }
 }
