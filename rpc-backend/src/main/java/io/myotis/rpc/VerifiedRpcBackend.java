@@ -3480,6 +3480,9 @@ public final class VerifiedRpcBackend implements io.myotis.api.VerifiedReads,
             sb.append("],\"data\":\"").append(log.data().toHexString()).append("\"");
             sb.append(",\"blockNumber\":\"").append(hexQuantity(h.number)).append("\"");
             sb.append(",\"blockHash\":\"").append(blockHash.toHexString()).append("\"");
+            // The block's timestamp, from the same verified header (#940): what
+            // dates the log. The Rust engine's receipt_json writes it here too.
+            sb.append(",\"blockTimestamp\":\"").append(hexQuantity(h.timestamp)).append("\"");
             sb.append(",\"transactionHash\":\"").append(txHashHex).append("\"");
             sb.append(",\"transactionIndex\":\"").append(hexQuantity(idx)).append("\"");
             sb.append(",\"logIndex\":\"").append(hexQuantity(logBase + k)).append("\"");

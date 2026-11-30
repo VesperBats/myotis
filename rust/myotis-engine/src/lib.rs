@@ -443,7 +443,19 @@ uniffi::setup_scaffolding!();
 ///      is a chain id or a setting given twice. `"importer"` is unchanged. A payload extension,
 ///      no signature change — bumped, as v61 was, so a host that sets a key per chain is
 ///      never paired with an engine that refuses the map as an unknown setting.
-pub const ABI_VERSION: i32 = 62;
+/// v63: "blockTimestamp" on logs and activity touches (#940). Every log of
+///      `get_logs_json` and of the receipt shapes (`get_transaction_receipt_json`,
+///      `get_block_receipts_json`) carries the block's timestamp as a hex quantity, after
+///      `blockHash`, as geth writes it on logs; every touch of `address_activity_json`
+///      carries it as a number. Each from the block's verified header. A log the index
+///      restored from a snapshot written before v63 (or from a seed) has none until the
+///      engine has dated it from the header its stored `blockHash` names, and leaves the
+///      field out until then; so has a log of an imported or dropped-in file, whose dates
+///      are dropped on load and re-derived the same way. The index's snapshot becomes MLIX v4 once a log in it is
+///      dated, which engines before v63 do not load. A payload extension, no signature
+///      change — bumped, as v61 was, so a host that dates logs and touches is never paired
+///      with an engine that omits the field.
+pub const ABI_VERSION: i32 = 63;
 
 // Keep the workspace edge alive so `cargo build -p myotis-engine` type-checks the
 // consensus crate too.

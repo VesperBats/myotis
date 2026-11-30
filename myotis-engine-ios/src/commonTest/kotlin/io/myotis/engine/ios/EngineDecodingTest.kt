@@ -513,7 +513,8 @@ class EngineDecodingTest {
             """"gasUsed":"0xc738","from":"0x${"cc".repeat(20)}","to":"0x${"bb".repeat(20)}","contractAddress":null,""" +
             """"effectiveGasPrice":"0x2cb417800","status":"0x1","type":"0x2","logsBloom":"0x${"00".repeat(256)}",""" +
             """"logs":[{"address":"0x${"aa".repeat(20)}","topics":["0x${"11".repeat(32)}"],"data":"0xdead",""" +
-            """"blockNumber":"0x1406f40","blockHash":"0x${"99".repeat(32)}","transactionHash":"0x${"a1".repeat(32)}",""" +
+            """"blockNumber":"0x1406f40","blockHash":"0x${"99".repeat(32)}","blockTimestamp":"0x671db480",""" +
+            """"transactionHash":"0x${"a1".repeat(32)}",""" +
             """"transactionIndex":"0x2","logIndex":"0x7","removed":false}]}"""
         assertEquals(receipt, EngineDecoding.objectOrNullLiteral(receipt, "receipt"))
         assertEquals("null", EngineDecoding.objectOrNullLiteral("null", "receipt"))

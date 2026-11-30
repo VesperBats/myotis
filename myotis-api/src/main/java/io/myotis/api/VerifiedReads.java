@@ -283,7 +283,10 @@ public interface VerifiedReads {
      * index: the log-array JSON, an {@code {"error": ...}} object carrying
      * coverage/config detail, or {@code null} when the engine has no index
      * (the default — the Java engine does not implement the index yet and
-     * answers with the strict retryable error).
+     * answers with the strict retryable error). From ABI 63 each log carries
+     * {@code blockTimestamp} (hex), its block's from the verified header; a
+     * log the index restored from a snapshot written before it leaves the
+     * field out until the engine has dated it (#940).
      */
     default String getLogs(String filterJson) {
         return null;

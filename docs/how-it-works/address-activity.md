@@ -35,14 +35,16 @@ On `ChainHandle` (`io.myotis.api`), in the style of the log index config:
   "base": {"block": 11959149, "hash": "0x0173…"},
   "gaps": {"account": [[11959150, 11959171]], "log": []},
   "touched": [
-    {"address": "0x1c7d…", "block": 11959151, "blockHash": "0x…", "via": ["log"]}
+    {"address": "0x1c7d…", "block": 11959151, "blockHash": "0x…",
+     "blockTimestamp": 1764001812, "via": ["log"]}
   ],
   "watching": ["0x1c7d…", "0x7b79…"]
 }
 ```
 
 C: `myotis_set_activity_watch` and `myotis_address_activity_json`. iOS:
-`io.myotis.engine.ios.ChainHandle`, with the same names. ABI 51.
+`io.myotis.engine.ios.ChainHandle`, with the same names. ABI 51; a touch's
+`blockTimestamp` (unix seconds, from the block's verified header) since ABI 63 (#940).
 
 ## What a report promises
 

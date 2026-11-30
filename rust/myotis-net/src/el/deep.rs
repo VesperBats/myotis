@@ -167,7 +167,17 @@ impl DeepAnchors {
     /// Whether `n` is below the table's floor: a deep read there is refused with
     /// [`BEFORE_THE_FLOOR`]. False without a table (today's refusal stands).
     pub(crate) fn below_floor(&self, n: u64) -> bool {
-        self.table.is_some() && n < self.floor
+        n < self.served_floor()
+    }
+
+    /// The lowest block a deep read is served for: the table's floor, or 0 without a table
+    /// (no floor is known then, and [`Self::below_floor`] holds for no block).
+    pub(crate) fn served_floor(&self) -> u64 {
+        if self.table.is_some() {
+            self.floor
+        } else {
+            0
+        }
     }
 
     /// What a read at `n` needs, given the attested finalized block `fin` (`n <= fin.0`).

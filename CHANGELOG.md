@@ -19,6 +19,34 @@ its trust anchors and release checks.
 
 ## [Unreleased]
 
+### Added
+
+- Logs and activity touches carry their block's timestamp (#940). Every log
+  of `eth_getLogs` and of a receipt (`eth_getTransactionReceipt`,
+  `eth_getBlockReceipts`) has `blockTimestamp` (a hex quantity, after
+  `blockHash`, as geth writes it), and every touch of the address activity
+  has `blockTimestamp` (unix seconds), each from the block's verified header,
+  so a wallet can date the rows it builds from them. The Java engine's
+  receipts carry it too.
+- The log index dates the logs it already holds: a log indexed before this
+  release, or restored from a seed, has no timestamp, and neither has a log
+  of an imported or dropped-in file (its dates are only its writer's word,
+  so they are dropped on load). The engine now reads the header of the block
+  each one names in the background (headers by number from the snap pool,
+  newest blocks first, held on a metered network and while the backfill
+  walk is paused) and takes the timestamp of the one whose hash is the log's
+  stored `blockHash`. Until then such a log leaves the field out; a block
+  before Gnosis Chain's merge (an AuRa header) stays undated. Myotis never
+  guesses a date.
+
+### Changed
+
+- Engine ABI 63 (0.1.25 shipped 62): `blockTimestamp` on logs and activity
+  touches (#940).
+- The log index's snapshot is written as MLIX v4 once a log in it carries a
+  timestamp; v1-v3 files still load. An engine before ABI 63 does not load a
+  v4 file (it re-indexes).
+
 ### Fixed
 
 - ENS ownership on mainnet: ENSv2 has been live there since block 26,284,289

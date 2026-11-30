@@ -36,7 +36,7 @@ extern "C" {
  * rust/myotis-engine/src/lib.rs and is pinned to it by a capi.rs unit test
  * (header_pins_the_current_abi_version), so a bump that forgets this file
  * fails `cargo test`. Gate on this macro — do not copy the number. */
-#define MYOTIS_ABI_VERSION 62
+#define MYOTIS_ABI_VERSION 63
 
 /* Availability + ABI handshake. Installs the log ring subscriber (idempotent)
  * and returns the engine's ABI version; refuse to call anything else if it
@@ -422,7 +422,10 @@ void myotis_string_free(char *s);
  * that fails to parse (malformed, a `safe` or hash selector, no address and
  * no topic 1-3 pinned to one value) carries "code": -32602 as well, like
  * eth_call's refusals; a refusal that depends on the index (coverage, the
- * watch-list) stays plain and retryable.
+ * watch-list) stays plain and retryable. v63: each log carries "blockTimestamp"
+ * (hex quantity, after "blockHash"), its block's from the verified header; a
+ * log restored from an index written before v63 leaves it out until the engine
+ * has dated it from the header its blockHash names (#940).
  *
  * set_log_index_config takes {"enabled":bool,"watch":[{"address","fromBlock",
  * "topic0s"?,"name"?}],"unwatch":["0x..",..]?}. v48: an entry may name a
@@ -459,7 +462,8 @@ char *myotis_log_index_status_json(int64_t handle);
  * address_activity_json answers, with no I/O, which watched addresses the
  * verified blocks (after_block, head] touched:
  * {"from","to","base":{"block","hash"|null},"gaps":{"account":[[a,b]..],
- * "log":[[a,b]..]},"touched":[{"address","block","blockHash","via":["account"?,"log"?]}..],
+ * "log":[[a,b]..]},"touched":[{"address","block","blockHash","blockTimestamp" (v63),
+ * "via":["account"?,"log"?]}..],
  * "watching":["0x..",..]}. Every block of [from, to] is covered or in a gap,
  * per kind. "log" is the header's logs bloom: an address absent from `touched`
  * for a log-covered block is named by no log of it as emitter or indexed topic

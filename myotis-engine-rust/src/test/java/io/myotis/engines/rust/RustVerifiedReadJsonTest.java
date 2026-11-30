@@ -676,6 +676,7 @@ class RustVerifiedReadJsonTest {
                 + ",\"logs\":[{\"address\":\"0x" + "aa".repeat(20) + "\""
                 + ",\"topics\":[\"0x" + "11".repeat(32) + "\"],\"data\":\"0xdead\""
                 + ",\"blockNumber\":\"0x1406f40\",\"blockHash\":\"0x" + "99".repeat(32) + "\""
+                + ",\"blockTimestamp\":\"0x671db480\""
                 + ",\"transactionHash\":\"0x" + "a1".repeat(32) + "\""
                 + ",\"transactionIndex\":\"0x2\",\"logIndex\":\"0x7\",\"removed\":false}]}";
         assertEquals(receipt, RustChainHandle.receiptJsonOrThrow(receipt));
