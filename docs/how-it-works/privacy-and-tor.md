@@ -520,15 +520,20 @@ possibly alongside.** Arti stays the embedded transport; Gnosis VPN is worth
 recommending to desktop users as a system-level complement once it is
 generally available; direct HOPR integration is a dead end today.
 
+> **Update, 2026-12-01 (§10.1 below):** an embeddable HOPR client library now
+> exists (`edgli`), and Gnosis VPN's own client is built on it. "Not
+> embeddable" no longer holds on desktop; the license, its trusted indexer,
+> on-chain funding and mobile keep direct integration off the table for now.
+
 ### The facts (as of 2026-08)
 
 **HOPR** — incentivized Sphinx mixnet; relays are paid in tickets settled on
 Gnosis Chain:
 
-- No embeddable client library exists. Using the mixnet means running a
-  `hoprd` node: operator onboarding is permissioned (waitlist), with a 30k
-  wxHOPR minimum stake (10k with an early-supporter NFT) behind a Safe, per
-  HOPR's node docs.
+- No embeddable client library exists *(superseded, see §10.1)*. Using the
+  mixnet means running a `hoprd` node: operator onboarding is permissioned
+  (waitlist), with a 30k wxHOPR minimum stake (10k with an early-supporter
+  NFT) behind a Safe, per HOPR's node docs.
 - The Sessions API — TCP **and UDP** tunneling over 0–3 hops — is the right
   shape for a wallet, but it is an API *of a running hoprd*, not a library.
 - HOPR's own productization of exactly this use case — **RPCh**, "private RPC
@@ -551,12 +556,52 @@ Gnosis Chain:
   privacy; six exit locations; **on-chain metered payments**; broader
   platform/OS support is a 2027 milestone ("Xanadu").
 
+### 10.1 Update (2026-12-01): an embeddable edge client
+
+Checked against `hoprnet/hoprnet` `bcef3eb3e09f`, `hoprnet/edge-client`
+`dcf91033a48d` and `gnosis/gnosis_vpn-client` `4d3c8c617a71`:
+
+- **`hopr-lib` is a library now** (`crate-type = ["rlib"]`, `5.0.0-rc.6` on
+  `master`): a `Hopr<Chain, Graph, Net, TMgr>` object generic over its chain
+  connector, network graph, libp2p transport and ticket manager, with
+  `session-client` and `explicit-path` features. On its own it is a framework;
+  the concrete parts are separate crates (`hoprnet/hopr-impls`).
+- **`edgli` (`hoprnet/edge-client`) is the embeddable client**: "a light
+  client implementing the minimum HOPR protocol to serve as an entry node into
+  the mixnet", meant to be consumed as a library by a host application. It
+  assembles `hopr-lib` with those parts and offers Sessions (entry side only),
+  exit discovery (`list_exit_nodes`, `watch_exit_nodes`), and runtime control
+  of probing (`Dial::HIGH` by default) and cover traffic (off by default).
+- **Gnosis VPN's client embeds it**: `gnosis_vpn-client` depends on `edgli`
+  (git, `main`) and runs WireGuard in userspace (`neptun`) over a HOPR
+  Session. So the "not a library" bullet above still holds for Gnosis VPN as a
+  product, but the HOPR layer under it is a library.
+
+What still keeps it out of the engine:
+
+| Obstacle | Detail | Whose call |
+|---|---|---|
+| License | `hopr-lib` and `edgli` are **GPL-3.0-only**; Myotis is Apache-2.0. A shipped engine linking them is distributed under GPL-3. | Owner |
+| Trusted indexer | The concrete `Edgli` client requires the `blokli` feature, a "Blokli-backed **trustful** blockchain connector" reached over HTTP (system DNS, or a pinned address) for HOPR's channel, Safe and exit-node state. That is an indexer and a clear-IP HTTP dependency, against *Trust* and *Data sources*. The alternative, a chain connector over Myotis's own verified Gnosis Chain reads (`hopr-lib` is generic over it), is a project of its own. | Owner (a data-source carve-out) |
+| On-chain funding | The entry node needs a Safe (deployed at onboarding), xDai for gas, wxHOPR to stake and top up channels, and PIX deposits that pay the exit per byte. With the default `pix-curvy` the deposits go through the Curvy privacy pool; the Safe and its channels stay public and tied to the node key. The payment-bootstrap circularity below is unchanged. Whether the old 30k wxHOPR stake or the waitlist still applies to an edge node, the README does not say. | — |
+| Platforms | Published artifacts are `lib-edgli-{x86_64,aarch64}-{linux,darwin}`; Android and iOS are not mentioned, and an NDK build is untested. | — |
+| Maturity and pinning | Not on crates.io (`hopr-lib`, `edgli` are git dependencies on a branch); `hopr-api` is at its sixth major; the bundled binary "lacks a complete operator interface". A git dependency pins a commit in `Cargo.lock`, not a version and hash as `reproducibility.md` asks. | Owner (pinning rule) |
+
+One transport note for when this is picked up: a HOPR Session forwards to one
+fixed `host:port` (TCP or UDP), so a client that talks to many peers (devp2p,
+the CL's libp2p, the Swarm reader `ant`) needs a Session per peer, or a
+transport that opens one per dial behind the stream seam of §3. Discovery
+(discv4/discv5) stays a poor fit even over UDP Sessions: the remote side's
+endpoint-proof and handshake timeouts (geth: 500 ms for a discv4 reply,
+700 ms for a discv5 reply, a discv5 handshake kept 1 s) are shorter than
+multi-hop mixnet round trips.
+
 ### Why neither replaces the embedded Arti path
 
 | Axis | Arti/Tor (embedded) | HOPR direct | Gnosis VPN |
 |---|---|---|---|
-| Embeddable in the engine | Yes — in-process library (§3) | No — needs a staked, waitlisted hoprd | No — root-owned system service |
-| Mobile | Compiles for the same NDK/iOS targets (§3) | No | No (2027 roadmap) |
+| Embeddable in the engine | Yes — in-process library (§3) | Desktop, as of 2026-12-01 (`edgli`, §10.1) — but GPL-3.0, a trusted indexer and on-chain funding | No — root-owned system service |
+| Mobile | Compiles for the same NDK/iOS targets (§3) | No published mobile build (§10.1) | No (2027 roadmap) |
 | Per-address unlinkability | Yes — one `IsolationToken` per address (§3) | Conceivable via per-address Sessions | **No — current interface is one tunnel, one exit identity** |
 | Anonymity set | ~7–8k relays, millions of users | Hundreds of nodes | Its (beta) user base |
 | Cost to use | Free | On-chain ticket payments | On-chain metered payments; planned Circles-identity onboarding |
@@ -611,7 +656,9 @@ Re-evaluate when any of these becomes true:
    generic `RlpxConnection<S>`/`EthSession<S>` seam (§3), same as Arti did.
 2. **HOPR Sessions become permissionless** — usable without a staked,
    waitlisted hoprd, with a payment story that doesn't leave an on-chain
-   trail.
+   trail. *Partly met (2026-12-01, §10.1):* `edgli` runs an entry node
+   in-process; its payments still go through a public Safe, and it depends on
+   a trusted indexer (Blokli).
 3. **§8.9 proves fatal at scale** — if the synced-and-Tor-accepting peer
    population cannot sustain a fail-closed pool, Gnosis VPN's exit fleet is
    the first alternative to measure.
