@@ -530,11 +530,12 @@ generally available; direct HOPR integration is a dead end today.
 **HOPR** — incentivized Sphinx mixnet; relays are paid in tickets settled on
 Gnosis Chain:
 
-- No embeddable client library exists *(superseded, see §10.1)*. Using the
+- *(Superseded, see §10.1.)* No embeddable client library exists. Using the
   mixnet means running a `hoprd` node: operator onboarding is permissioned
   (waitlist), with a 30k wxHOPR minimum stake (10k with an early-supporter
   NFT) behind a Safe, per HOPR's node docs.
-- The Sessions API — TCP **and UDP** tunneling over 0–3 hops — is the right
+- *(Superseded in part, see §10.1: `edgli` opens Sessions in-process.)* The
+  Sessions API — TCP **and UDP** tunneling over 0–3 hops — is the right
   shape for a wallet, but it is an API *of a running hoprd*, not a library.
 - HOPR's own productization of exactly this use case — **RPCh**, "private RPC
   for wallets" — is officially paused (the `hoprnet/RPCh` repo is flagged
@@ -585,7 +586,7 @@ What still keeps it out of the engine:
 | Trusted indexer | The concrete `Edgli` client requires the `blokli` feature, a "Blokli-backed **trustful** blockchain connector" reached over HTTP (system DNS, or a pinned address) for HOPR's channel, Safe and exit-node state. That is an indexer and a clear-IP HTTP dependency, against *Trust* and *Data sources*. The alternative, a chain connector over Myotis's own verified Gnosis Chain reads (`hopr-lib` is generic over it), is a project of its own. | Owner (a data-source carve-out) |
 | On-chain funding | The entry node needs a Safe (deployed at onboarding), xDai for gas, wxHOPR to stake and top up channels, and PIX deposits that pay the exit per byte. With the default `pix-curvy` the deposits go through the Curvy privacy pool; the Safe and its channels stay public and tied to the node key. The payment-bootstrap circularity below is unchanged. Whether the old 30k wxHOPR stake or the waitlist still applies to an edge node, the README does not say. | — |
 | Platforms | Published artifacts are `lib-edgli-{x86_64,aarch64}-{linux,darwin}`; Android and iOS are not mentioned, and an NDK build is untested. | — |
-| Maturity and pinning | Not on crates.io (`hopr-lib`, `edgli` are git dependencies on a branch); `hopr-api` is at its sixth major; the bundled binary "lacks a complete operator interface". A git dependency pins a commit in `Cargo.lock`, not a version and hash as `reproducibility.md` asks. | Owner (pinning rule) |
+| Maturity and pinning | Not on crates.io (`hopr-lib`, `edgli` are git dependencies on a branch); `hopr-api` is at its sixth major; the bundled binary "lacks a complete operator interface". A git dependency pins a commit in `Cargo.lock` with no registry checksum, and every build fetches the repository; the one off-registry crate so far, ant, was vendored for that reason (`rust/vendor/ant/VENDORED.md`, owner's decision 2026-11-20) and is watched by a workflow of its own (owner's decision 2026-11-24), because no advisory database covers it. | Owner (vendoring, as for ant) |
 
 One transport note for when this is picked up: a HOPR Session forwards to one
 fixed `host:port` (TCP or UDP), so a client that talks to many peers (devp2p,
@@ -657,8 +658,9 @@ Re-evaluate when any of these becomes true:
 2. **HOPR Sessions become permissionless** — usable without a staked,
    waitlisted hoprd, with a payment story that doesn't leave an on-chain
    trail. *Partly met (2026-12-01, §10.1):* `edgli` runs an entry node
-   in-process; its payments still go through a public Safe, and it depends on
-   a trusted indexer (Blokli).
+   in-process, so no hoprd is needed; whether a stake or the waitlist still
+   applies is unknown (its README does not say); its payments still go
+   through a public Safe, and it depends on a trusted indexer (Blokli).
 3. **§8.9 proves fatal at scale** — if the synced-and-Tor-accepting peer
    population cannot sustain a fail-closed pool, Gnosis VPN's exit fleet is
    the first alternative to measure.
