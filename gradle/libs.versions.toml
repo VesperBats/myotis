@@ -41,12 +41,12 @@ tuweni = "2.7.2"
 discovery = "26.4.0-android.1"
 # Upstream Netty (NIO-only usage; Android-safe). Replaces the netty-kotlin
 # transpile PoC — same io.netty.* FQCNs, so this is a coordinate swap.
-netty = "4.2.20.Final"  # every netty module of a graph that holds these follows it, via netty-bom (FamilyAlignment in the root build)
+netty = "4.2.21.Final"  # every netty module of a graph that holds these follows it, via netty-bom (FamilyAlignment in the root build)
 bouncycastle = "1.87"
 junit = "6.1.3"
 slf4j = "2.0.20"
 log4j = "2.25.3"  # matches Besu 26.4's log4j-bom; bump in lockstep with Besu
-logback = "1.6.6"
+logback = "1.6.8"
 # Held at 0.4 (#859 review): 0.5 is a rewrite that requires sun.misc.Unsafe's
 # object copyMemory(Object, long, Object, long, long), which ART does not
 # provide, and drops 0.4's pure-Java fallback. RLPx frames and libp2p req/resp
@@ -84,7 +84,7 @@ jna = "5.18.1"
 # (com.android.kotlin.multiplatform.library) for :ui and :myotis-engine. Its
 # bundled R8 and lint read Kotlin 2.4 metadata and sources, so the R8 classpath
 # pin and the lint-version override the 8.7 build needed are gone.
-agp = "9.5.2"
+agp = "9.5.3"
 # Android NATIVE toolchain, pinned exactly (#734, Part 2). The single source for
 # Gradle (ndkVersion/buildToolsVersion in :android-app, and the
 # root cargoNdkAndroid gate), for CI (.github/actions/android-native-toolchain

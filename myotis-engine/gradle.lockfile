@@ -2,8 +2,10 @@
 # Manual edits can break the build and are not advised.
 # This file is expected to be part of source control.
 # To regenerate this file, run: ./gradlew :myotis-engine:dependencies --write-locks
-ch.qos.logback:logback-classic:1.6.6=jvmTestRuntimeClasspath,jvmTestRuntimeClasspathForLint,testLintChecksClasspath
-ch.qos.logback:logback-core:1.6.6=jvmTestRuntimeClasspath,jvmTestRuntimeClasspathForLint,testLintChecksClasspath
+ch.qos.logback:logback-classic:1.6.6=jvmTestRuntimeClasspathForLint,testLintChecksClasspath
+ch.qos.logback:logback-classic:1.6.8=jvmTestRuntimeClasspath
+ch.qos.logback:logback-core:1.6.6=jvmTestRuntimeClasspathForLint,testLintChecksClasspath
+ch.qos.logback:logback-core:1.6.8=jvmTestRuntimeClasspath
 com.android.tools.analytics-library:protos:32.5.2=androidLintTool
 com.android.tools.analytics-library:shared:32.5.2=androidLintTool
 com.android.tools.analytics-library:tracker:32.5.2=androidLintTool
