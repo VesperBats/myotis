@@ -522,7 +522,7 @@ generally available; direct HOPR integration is a dead end today.
 
 > **Update, 2026-12-01 (§10.1 below):** an embeddable HOPR client library now
 > exists (`edgli`), and Gnosis VPN's own client is built on it. "Not
-> embeddable" no longer holds on desktop; the license, its trusted indexer,
+> embeddable" no longer holds on Linux and macOS; the license, its trusted indexer,
 > on-chain funding and mobile keep direct integration off the table for now.
 
 ### The facts (as of 2026-08)
@@ -585,23 +585,29 @@ What still keeps it out of the engine:
 | License | `hopr-lib` and `edgli` are **GPL-3.0-only**; Myotis is Apache-2.0. A shipped engine linking them is distributed under GPL-3. | Owner |
 | Trusted indexer | The concrete `Edgli` client requires the `blokli` feature, a "Blokli-backed **trustful** blockchain connector" reached over HTTP (system DNS, or a pinned address) for HOPR's channel, Safe and exit-node state. That is an indexer and a clear-IP HTTP dependency, against *Trust* and *Data sources*. The alternative, a chain connector over Myotis's own verified Gnosis Chain reads (`hopr-lib` is generic over it), is a project of its own. | Owner (a data-source carve-out) |
 | On-chain funding | The entry node needs a Safe (deployed at onboarding), xDai for gas, wxHOPR to stake and top up channels, and PIX deposits that pay the exit per byte. With the default `pix-curvy` the deposits go through the Curvy privacy pool; the Safe and its channels stay public and tied to the node key. The payment-bootstrap circularity below is unchanged. Whether the old 30k wxHOPR stake or the waitlist still applies to an edge node, the README does not say. | — |
-| Platforms | Published artifacts are `lib-edgli-{x86_64,aarch64}-{linux,darwin}`; Android and iOS are not mentioned, and an NDK build is untested. | — |
+| Platforms | Published artifacts are `lib-edgli-{x86_64,aarch64}-{linux,darwin}`: Linux and macOS only. Windows (whose msi bundles the Rust engine), Android and iOS are not mentioned upstream; a Windows or NDK build is untested. | — |
 | Maturity and pinning | Not on crates.io (`hopr-lib`, `edgli` are git dependencies on a branch); `hopr-api` is at its sixth major; the bundled binary "lacks a complete operator interface". A git dependency pins a commit in `Cargo.lock` with no registry checksum, and every build fetches the repository; the one off-registry crate so far, ant, was vendored for that reason (`rust/vendor/ant/VENDORED.md`, owner's decision 2026-11-20) and is watched by a workflow of its own (owner's decision 2026-11-24), because no advisory database covers it. | Owner (vendoring, as for ant) |
 
 One transport note for when this is picked up: a HOPR Session forwards to one
 fixed `host:port` (TCP or UDP), so a client that talks to many peers (devp2p,
 the CL's libp2p, the Swarm reader `ant`) needs a Session per peer, or a
 transport that opens one per dial behind the stream seam of §3. Discovery
-(discv4/discv5) stays a poor fit even over UDP Sessions: the remote side's
-endpoint-proof and handshake timeouts (geth: 500 ms for a discv4 reply,
-700 ms for a discv5 reply, a discv5 handshake kept 1 s) are shorter than
-multi-hop mixnet round trips.
+may be a poor fit even over UDP Sessions, because the remote side sets two
+windows a client that only dials must meet (go-ethereum `p2p/discover`):
+for discv4, geth PINGs us back before it serves our FINDNODE and waits
+500 ms (`respTimeout`) for our PONG; for discv5, geth holds the WHOAREYOU it
+sent for 1 s (`handshakeTimeout`), so our handshake packet must arrive within
+that. (Its 700 ms `V5RespTimeout` is its wait for answers to its own
+requests: it decides whether we stay in its table, not whether our queries
+are answered.) That a multi-hop round trip exceeds these windows is
+**expected, not measured**: to be measured per hop count before discovery is
+routed over HOPR. A 0- or 1-hop path may fit, discv5 more easily than discv4.
 
 ### Why neither replaces the embedded Arti path
 
 | Axis | Arti/Tor (embedded) | HOPR direct | Gnosis VPN |
 |---|---|---|---|
-| Embeddable in the engine | Yes — in-process library (§3) | Desktop, as of 2026-12-01 (`edgli`, §10.1) — but GPL-3.0, a trusted indexer and on-chain funding | No — root-owned system service |
+| Embeddable in the engine | Yes — in-process library (§3) | Linux and macOS, as of 2026-12-01 (`edgli`, §10.1) — but GPL-3.0, a trusted indexer and on-chain funding | No — root-owned system service |
 | Mobile | Compiles for the same NDK/iOS targets (§3) | No published mobile build (§10.1) | No (2027 roadmap) |
 | Per-address unlinkability | Yes — one `IsolationToken` per address (§3) | Conceivable via per-address Sessions | **No — current interface is one tunnel, one exit identity** |
 | Anonymity set | ~7–8k relays, millions of users | Hundreds of nodes | Its (beta) user base |
@@ -630,6 +636,9 @@ Run *underneath* Myotis by the user, a system VPN covers, with zero Myotis
 code, everything the embedded Tor path does not:
 
 - **The UDP surfaces** — discv4/discv5 discovery can never cross Tor (§2).
+  Gnosis VPN carries WireGuard over a HOPR Session (§10.1), so this holds
+  as long as its path fits geth's discovery windows (§10.1, transport note):
+  expected at 0 or 1 hop, to be measured once multi-hop ships.
 - **Every not-yet-routed flow** — storage/token reads, `eth_call`, receipt
   polling, the CL fetch, and the host-side HTTP/DNS surfaces (DNS ENR walk,
   CCIP-Read, the tx-history debug fetch) — on both engines, plus the tx
