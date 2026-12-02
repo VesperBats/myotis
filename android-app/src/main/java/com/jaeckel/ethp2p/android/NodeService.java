@@ -2547,11 +2547,14 @@ public final class NodeService extends Service {
      */
     private final DnsTxtLookup dnsTxtLookup = this::rawTxtQuery;
 
-    /** One TXT lookup through {@link android.net.DnsResolver}. The name form is
-     *  used, but its reply is the raw response message: minSdk 29 has no
-     *  {@code DnsResolver.TYPE_TXT} (the TYPE_* constants arrived later), so the
-     *  record type travels as its IANA number and the answers are read out of the
-     *  message here. */
+    /** One TXT lookup through {@link android.net.DnsResolver}. The reply is the
+     *  raw response message, so the answers are read out of it here.
+     *
+     *  <p>The record type goes in as its IANA number, which is what the API takes
+     *  ({@code rrType}); the {@code TYPE_*} constants cover only A, AAAA and HTTPS
+     *  — even at compileSdk 37 — so the {@code QueryType} IntDef rejects 16 and
+     *  lint has to be told it is intended. */
+    @android.annotation.SuppressLint("WrongConstant")
     private List<String> rawTxtQuery(String name) throws DnsTxtLookup.Refused {
         java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
         android.os.CancellationSignal cancel = new android.os.CancellationSignal();
