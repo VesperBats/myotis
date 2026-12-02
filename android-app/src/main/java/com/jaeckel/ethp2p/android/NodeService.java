@@ -2550,11 +2550,14 @@ public final class NodeService extends Service {
     /** One TXT lookup through {@link android.net.DnsResolver}. The reply is the
      *  raw response message, so the answers are read out of it here.
      *
-     *  <p>Arguments are {@code (network, name, nsClass, nsType, flags, …)} — the class
-     *  comes first, and the only class constant the API has is {@code CLASS_IN}. The
-     *  type goes in as its IANA number ({@code rrType}): the {@code TYPE_*} constants
-     *  cover only A, AAAA and HTTPS — even at compileSdk 37 — so the {@code QueryType}
-     *  IntDef rejects 16 and lint has to be told it is intended. */
+     *  <p>The platform's parameters are {@code (network, domain, nsClass, nsType, flags,
+     *  …)} — class first, and the only class constant it has is {@code CLASS_IN}, so
+     *  that position is right by name. The type goes in as its IANA number: the
+     *  {@code TYPE_*} constants cover only A, AAAA and HTTPS — even at compileSdk 37 —
+     *  so the {@code QueryType} IntDef rejects 16 in the {@code nsType} position and
+     *  lint has to be told it is intended. It is a method-wide suppression, so it also
+     *  covers {@code nsClass}; {@code CLASS_IN} is what makes that position trustworthy
+     *  rather than the annotation. */
     @android.annotation.SuppressLint("WrongConstant")
     private List<String> rawTxtQuery(String name) throws DnsTxtLookup.Refused {
         java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
