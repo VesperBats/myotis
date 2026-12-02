@@ -271,6 +271,7 @@ pub fn set_dns_txt_lookup(
             Some(std::sync::Arc::new(built))
         }
     };
+    let generation = TXT_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let installed = {
         let mut slot = TXT_TSFN.get_or_init(Default::default).lock().unwrap();
         *slot = made;
@@ -280,19 +281,31 @@ pub fn set_dns_txt_lookup(
     // an empty slot, the walk would prefer it over the desktop's system
     // resolvers and find nothing.
     let on = match installed {
-        // No `user_data`: the state is the global slot above. The release clears
-        // it, so the function (and its environment handle) goes as soon as no
-        // walk can still call it, rather than at the next registration.
-        true => myotis_set_dns_txt_lookup(Some(txt_cb), Some(drop_txt_tsfn), std::ptr::null_mut()),
+        // The state is the global slot above, so `user_data` only carries this
+        // registration's generation. The release clears the slot, which drops the
+        // function and the environment handle it holds, as soon as no walk can
+        // still call it — rather than at the next registration.
+        true => myotis_set_dns_txt_lookup(
+            Some(txt_cb),
+            Some(release_txt_tsfn),
+            generation as *mut std::ffi::c_void,
+        ),
         false => myotis_set_dns_txt_lookup(None, None, std::ptr::null_mut()),
     };
     Ok(on)
 }
 
+/// Registration counter: a release must only clear a slot that still holds *its*
+/// function. A replaced one has already been overwritten by the newer
+/// registration, whose release comes later.
+static TXT_GEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The lookup's release (see `set_dns_txt_lookup`): the engine is done with this
-/// registration, so the threadsafe function can go. The slot may already hold a
-/// newer one — that is the caller's own, and it is left alone.
-extern "C" fn drop_txt_tsfn(_user_data: *mut std::ffi::c_void) {
+/// registration, so the threadsafe function can go.
+extern "C" fn release_txt_tsfn(user_data: *mut std::ffi::c_void) {
+    if TXT_GEN.load(std::sync::atomic::Ordering::SeqCst) != user_data as usize {
+        return; // a newer registration owns the slot
+    }
     let _ = TXT_TSFN
         .get_or_init(Default::default)
         .lock()
