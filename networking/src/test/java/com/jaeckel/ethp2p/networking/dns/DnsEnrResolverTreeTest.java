@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -216,15 +217,16 @@ class DnsEnrResolverTreeTest {
                 java.time.Duration.ofSeconds(5));
         assertTrue(result.isEmpty(), "no walk");
         assertEquals(1, asked.get(), "the root is asked once and nothing else follows");
-        assertTrue(resolver.lastFailure() != null && resolver.lastFailure().contains("SERVFAIL"),
-                "the refusal is reported: " + resolver.lastFailure());
+        assertEquals("the DNS resolver did not answer the root query", resolver.lastFailure(),
+                "the refusal is reported");
     }
 
     @Test
     void oneFailureStandsForTheWholeWalkAndIsResetByTheNext() {
         // Two trees, both refused: the status must carry ONE reason (the first),
         // not whichever tree finished last — the hosts warn on a change, so a
-        // per-tree text would make it warn on every walk.
+        // per-tree text would make it warn on every walk. It is the reason's
+        // fixed words, not the resolver's message (that one is in the log).
         DnsEnrResolver.TxtResolver refusing = name -> {
             throw new DnsEnrResolver.RefusedText("SERVFAIL: no TXT at " + name);
         };
@@ -235,11 +237,12 @@ class DnsEnrResolverTreeTest {
         assertTrue(resolver.resolveAllFromStrings(twoTrees, java.time.Duration.ofSeconds(5)).isEmpty());
         String first = resolver.lastFailure();
         assertNotNull(first);
-        // A second walk reports the same shape again; the domain inside is the
-        // first tree's whichever order the pool ran in, so compare the prefix.
+        // A second walk reports the same reason, word for word (so no flicker);
+        // the resolver's own message (SERVFAIL) stays out of it.
+        assertEquals("the DNS resolver did not answer the root query", first);
+        assertFalse(first.contains("SERVFAIL"));
         assertTrue(resolver.resolveAllFromStrings(twoTrees, java.time.Duration.ofSeconds(5)).isEmpty());
-        assertTrue(resolver.lastFailure().startsWith("the DNS resolver did not answer the tree: "));
-        assertTrue(resolver.lastFailure().contains("SERVFAIL"));
+        assertEquals(first, resolver.lastFailure());
 
         // A walk that refuses nothing leaves no failure behind.
         DnsEnrResolver.TxtResolver answering = name -> List.of("v=spf1 -all");

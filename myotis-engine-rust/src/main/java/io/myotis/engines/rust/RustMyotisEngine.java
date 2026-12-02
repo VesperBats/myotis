@@ -300,7 +300,9 @@ public final class RustMyotisEngine implements MyotisEngine {
      * The host's {@link DnsTxtLookup} as the generated callback interface the
      * engine calls (blocking, on an engine worker): a refusal crosses as null,
      * which is what the engine reads as "no answer from this resolver" — it then
-     * asks nobody else.
+     * asks nobody else. Both the refusal and a host fault are logged, because on
+     * the engine side they collapse into one word ("the host's TXT lookup
+     * failed"); the reason (rcode, timeout, exception) is only here.
      */
     static final class PortTxtLookup implements uniffi.myotis_engine.DnsTxtLookup {
         private final DnsTxtLookup port;
@@ -312,14 +314,37 @@ public final class RustMyotisEngine implements MyotisEngine {
         @Override
         public List<String> txt(String name) {
             try {
-                return port.txt(name);
+                List<String> answer = port.txt(name);
+                if (answer == null) return null;
+                // The shim marshals this list after the method has returned, so a
+                // null element would be an NPE there, past every catch below.
+                List<String> clean = new ArrayList<>(answer.size());
+                for (String txt : answer) {
+                    if (txt != null) clean.add(txt);
+                }
+                return clean;
             } catch (DnsTxtLookup.Refused e) {
+                log.debug("the DNS resolver refused the TXT query for {}: {}", name, e.getMessage());
                 return null;
-            } catch (RuntimeException e) {
-                // A host bug must not escape into the native callback: no answer.
-                return null;
+            } catch (Throwable t) {
+                // Only HostTxtException is lifted across the FFI; anything else (a
+                // checked exception from a Kotlin host, an Error) would surface as an
+                // unexpected-error panic. Report it as the failure it is.
+                log.debug("the host's TXT lookup for {} failed: {}", name, t.toString(), t);
+                throw txtFailure(String.valueOf(t.getMessage()));
             }
         }
+    }
+
+    /**
+     * A {@link uniffi.myotis_engine.HostTxtException} as an unchecked throw. The
+     * interface method it leaves from declares no {@code throws}, so Java may not
+     * throw a checked exception itself — Kotlin, which generates and consumes this
+     * API, has no such rule and reads the type normally.
+     */
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> RuntimeException txtFailure(String reason) throws T {
+        throw (T) new uniffi.myotis_engine.HostTxtException.Host(reason);
     }
 
     /** A native metering code (or the status JSON's name's ordinal) → the API enum;

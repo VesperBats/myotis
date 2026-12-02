@@ -106,8 +106,7 @@ class DnsEnrResolverSystemPathTest {
 
         assertTrue(enrs.isEmpty(), "a refusal means no walk");
         assertNotNull(resolver.lastFailure(), "and the reason is reported");
-        assertTrue(resolver.lastFailure().contains("the DNS resolver did not answer the tree"),
-                resolver.lastFailure());
+        assertEquals("the DNS resolver did not answer the root query", resolver.lastFailure());
         // Only the root name was asked (dnsjava retries the same server, which a
         // stub resolver would too); no subnode query followed.
         assertTrue(server.asked.get() > before, "the configured server was asked");

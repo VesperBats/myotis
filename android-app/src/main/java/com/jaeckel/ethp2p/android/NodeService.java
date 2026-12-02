@@ -2550,10 +2550,11 @@ public final class NodeService extends Service {
     /** One TXT lookup through {@link android.net.DnsResolver}. The reply is the
      *  raw response message, so the answers are read out of it here.
      *
-     *  <p>The record type goes in as its IANA number, which is what the API takes
-     *  ({@code rrType}); the {@code TYPE_*} constants cover only A, AAAA and HTTPS
-     *  — even at compileSdk 37 — so the {@code QueryType} IntDef rejects 16 and
-     *  lint has to be told it is intended. */
+     *  <p>Arguments are {@code (network, name, nsClass, nsType, flags, …)} — the class
+     *  comes first, and the only class constant the API has is {@code CLASS_IN}. The
+     *  type goes in as its IANA number ({@code rrType}): the {@code TYPE_*} constants
+     *  cover only A, AAAA and HTTPS — even at compileSdk 37 — so the {@code QueryType}
+     *  IntDef rejects 16 and lint has to be told it is intended. */
     @android.annotation.SuppressLint("WrongConstant")
     private List<String> rawTxtQuery(String name) throws DnsTxtLookup.Refused {
         java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
@@ -2564,7 +2565,7 @@ public final class NodeService extends Service {
         java.util.concurrent.atomic.AtomicReference<String> failure =
                 new java.util.concurrent.atomic.AtomicReference<>();
         try {
-            DnsResolver.getInstance().rawQuery(null, name, DnsTxtCodec.RR_TYPE_TXT, DnsTxtCodec.RR_CLASS_IN,
+            DnsResolver.getInstance().rawQuery(null, name, DnsResolver.CLASS_IN, DnsTxtCodec.RR_TYPE_TXT,
                     DnsResolver.FLAG_NO_CACHE_LOOKUP,
                     // The executor only parses a message; one answer message per query,
                     // and the latch (not the executor) is what blocks the caller.

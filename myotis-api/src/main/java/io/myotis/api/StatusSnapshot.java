@@ -88,7 +88,10 @@ import java.util.List;
  *                              the Rust engine, which asks one resolver for every
  *                              network, it is engine-wide; on the Java engine it is
  *                              read from that handle's last walk, so a second network
- *                              does not inherit it. null = discovery works, was never
+ *                              does not inherit it. A closed set of reasons, not the
+ *                              record as received, so an answering resolver cannot put
+ *                              its own text in a trusted surface; the received text is
+ *                              in the engine log. null = discovery works, was never
  *                              started, or the engine does not walk at all.
  */
 public record StatusSnapshot(

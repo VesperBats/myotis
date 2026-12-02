@@ -20,9 +20,9 @@ import java.util.List;
  */
 final class DnsTxtCodec {
 
-    /** TXT's IANA record type and the internet class. */
+    /** TXT's IANA record type. (The class is {@code DnsResolver.CLASS_IN}, which the
+     *  platform does have at minSdk 29 — only a type constant is missing.) */
     static final int RR_TYPE_TXT = 16;
-    static final int RR_CLASS_IN = 1;
 
     private DnsTxtCodec() {}
 

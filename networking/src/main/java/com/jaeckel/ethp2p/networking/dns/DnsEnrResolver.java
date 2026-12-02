@@ -105,6 +105,47 @@ public final class DnsEnrResolver {
         return lastFailure.get();
     }
 
+    /**
+     * Why a tree failed at its root — the status' closed set of reasons, the
+     * Rust twin's ({@code WalkErrorKind}) word for word. Received text stays in
+     * the log.
+     */
+    enum Reason {
+        /** The resolver answered no TXT at the tree's apex. */
+        NO_ROOT("the tree's apex carries no enrtree-root TXT record"),
+        /** No answer to the root query at all: refused, timed out, no resolver. */
+        LOOKUP("the DNS resolver did not answer the root query"),
+        /** A root record that does not parse. */
+        MALFORMED("the tree's root record is malformed"),
+        /** A root record that does not verify against the tree's key. */
+        BAD_SIGNATURE("the tree's root record does not verify");
+
+        private final String status;
+
+        Reason(String status) {
+            this.status = status;
+        }
+
+        String status() {
+            return status;
+        }
+    }
+
+    /**
+     * Classify a walk failure. The messages are {@code parseAndVerifyRoot}'s, so
+     * they must not drift out from under the prefixes here (the Rust twin
+     * {@code root_failure} does the same; {@code ReasonTest} pins it). Anything
+     * that is not one of them is the root query itself failing: a host port's
+     * refusal reaches the walk as its own exception, as does dnsjava's.
+     */
+    static Reason reasonOf(Throwable e) {
+        if (e instanceof RefusedText) return Reason.LOOKUP;
+        String message = String.valueOf(e.getMessage());
+        if (message.startsWith("no enrtree-root")) return Reason.NO_ROOT;
+        if (message.startsWith("root sig")) return Reason.BAD_SIGNATURE;
+        return Reason.MALFORMED;
+    }
+
     /** A host's TXT lookups: the records at a name (empty when it has none), and a
      *  throw when the resolver refused. Tests inject one; production passes the
      *  host's port. */
@@ -120,6 +161,10 @@ public final class DnsEnrResolver {
 
         public RefusedText(String message) {
             super(message);
+        }
+
+        public RefusedText(String message, Throwable cause) {
+            super(message, cause);
         }
     }
 
@@ -145,9 +190,11 @@ public final class DnsEnrResolver {
                     } catch (Exception e) {
                         // A root that is missing or unverifiable: no walk, and the
                         // hosts hear why once (nothing else is asked — the resolver
-                        // in front of us answered). The first failure stands.
-                        lastFailure.compareAndSet(
-                                null, "the DNS resolver did not answer the tree: " + e.getMessage());
+                        // in front of us answered). The first failure stands, and it
+                        // is the reason's fixed words, not the message: that one
+                        // carries the record as received, i.e. a stranger's text, and
+                        // this ends up on the wallet's status — only the log gets it.
+                        lastFailure.compareAndSet(null, reasonOf(e).status());
                         log.warn("[dns] {} failed: {}", url.domain(), e.getMessage());
                     }
                 });
@@ -183,7 +230,15 @@ public final class DnsEnrResolver {
      * subtree fetch failure is logged and the walk continues with remaining nodes.
      */
     public List<Enr> resolve(EnrTreeUrl url, long deadlineNanos) throws Exception {
-        String rootTxt = pickRootRecord(txtResolver.lookup(url.domain()));
+        String rootTxt;
+        try {
+            rootTxt = pickRootRecord(txtResolver.lookup(url.domain()));
+        } catch (RefusedText e) {
+            throw e; // already the resolver's refusal
+        } catch (Exception e) {
+            // Whatever else a port (or dnsjava) throws, the root query failed.
+            throw new RefusedText(String.valueOf(e.getMessage()), e);
+        }
         if (rootTxt == null) throw new IllegalStateException("no enrtree-root TXT record at " + url.domain());
         Root root = parseAndVerifyRoot(rootTxt, url.publicKey());
 

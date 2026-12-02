@@ -73,7 +73,13 @@ static HOST_LOOKUP: RwLock<Option<Arc<dyn TxtLookup>>> = RwLock::new(None);
 /// Engine-wide, said ONCE per outage: why DNS discovery cannot run (no
 /// resolver at all, or the resolver refuses TXT). Host-visible
 /// ([`unavailable`] → the status), cleared by the next walk that gets a
-/// verified root. An outage is a property of the resolver, not of a network.
+/// verified root — and retried at [`DNS_REFRESH_INTERVAL`] even with a full
+/// pool, so a verdict that passed cannot stand on the status for good. An
+/// outage is a property of the resolver, not of a network.
+///
+/// The texts are a closed set the engine authors ([`WalkErrorKind::status`],
+/// [`NO_RESOLVER`]): never the record as received, which would let whoever
+/// answers the root query put their own words on the wallet's status.
 static UNAVAILABLE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 fn unavailable_slot() -> &'static Mutex<Option<String>> {
@@ -87,8 +93,7 @@ const NO_RESOLVER: &str = "this host supplies no DNS TXT lookup, and this platfo
                             system resolver configuration to read";
 
 /// Why DNS discovery is unavailable right now — `None` while it works or was
-/// never started. The hosts show it (the reason is the engine's, the wording
-/// theirs).
+/// never started. The hosts show it as it is; the wording is the engine's.
 pub fn unavailable() -> Option<String> {
     unavailable_slot().lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
@@ -136,7 +141,10 @@ pub fn set_host_lookup(lookup: Option<Arc<dyn TxtLookup>>) {
     };
     if had {
         ENABLED.store(true, Ordering::SeqCst);
-        clear_unavailable();
+        // No clear here: hosts install the lookup on every create, so clearing
+        // would make each restart's next failure a fresh "unavailable again".
+        // The walk that follows (and now also the refresh interval, see
+        // `begin_walk_if_due`) is what settles it.
         tracing::info!("dns discovery: ENABLED (EIP-1459 trees over the host's TXT lookup)");
     } else if was {
         // Only on a change: desktop registers nothing at create, and "is gone"
@@ -155,12 +163,6 @@ fn note_no_resolver() {
         return;
     }
     note_unavailable(&format!("no DNS resolver to walk with: {NO_RESOLVER}"));
-}
-
-/// A walk error without its leading `domain: ` — the reason is the resolver's,
-/// so the status reads the same whichever tree hit it.
-fn without_domain(e: &str) -> &str {
-    e.split_once(": ").map_or(e, |(_, rest)| rest)
 }
 
 /// Allow or forbid DNS discovery for every network this process runs.
@@ -513,6 +515,72 @@ pub struct WalkReport {
     pub cut_short: bool,
 }
 
+/// Why a tree failed at its root — and so why the walk of it did not happen.
+///
+/// The status shows [`WalkErrorKind::status`], a closed set of the engine's own
+/// words; the received text (`parse_root`'s excerpts, a resolver's message) is
+/// only in [`WalkError::detail`] and stays in the log. Otherwise whoever answers
+/// the root query — an on-path party on plain DNS, a captive portal, a hostile
+/// resolver — would put text of their choosing in the wallet's status, under the
+/// app's own label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalkErrorKind {
+    /// The resolver answered no TXT records at the tree's apex.
+    NoRoot,
+    /// No answer to the root query at all: refused, timed out, no resolver.
+    Lookup,
+    /// A root record that does not parse.
+    Malformed,
+    /// A root record that does not verify against the tree's key.
+    BadSignature,
+}
+
+impl WalkErrorKind {
+    /// The status' words for it.
+    pub fn status(self) -> &'static str {
+        match self {
+            WalkErrorKind::NoRoot => "the tree's apex carries no enrtree-root TXT record",
+            WalkErrorKind::Lookup => "the DNS resolver did not answer the root query",
+            WalkErrorKind::Malformed => "the tree's root record is malformed",
+            WalkErrorKind::BadSignature => "the tree's root record does not verify",
+        }
+    }
+}
+
+/// A walk's failure: what the log says (domain and received text) and what the
+/// status may show ([`WalkErrorKind`]).
+#[derive(Debug)]
+pub struct WalkError {
+    /// The tree it happened at.
+    pub domain: String,
+    /// The long form, received text included — the log only.
+    pub detail: String,
+    /// The short, engine-authored reason.
+    pub kind: WalkErrorKind,
+}
+
+impl std::fmt::Display for WalkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.domain, self.detail)
+    }
+}
+
+/// `parse_root`'s messages are its own; which family one belongs to (a record
+/// that does not parse vs. a signature that does not verify) is decided here, so
+/// it can stay a plain string for the log. Pinned by `parseRootErrorsHaveAKind`.
+fn root_failure(domain: &str, detail: String) -> WalkError {
+    let kind = if detail.starts_with("root sig") {
+        WalkErrorKind::BadSignature
+    } else {
+        WalkErrorKind::Malformed
+    };
+    WalkError {
+        domain: domain.to_string(),
+        detail,
+        kind,
+    }
+}
+
 /// Walk `url`'s `e=` subtree depth-first in random order within `limits`,
 /// judging each leaf's `eth` entry with `filter` at `now_secs`, and stop
 /// once `abort_if` says so — checked before every lookup, the root's
@@ -528,7 +596,7 @@ pub async fn walk(
     filter: &ForkFilter,
     now_secs: u64,
     abort_if: &(dyn Fn() -> bool + Sync),
-) -> Result<WalkReport, String> {
+) -> Result<WalkReport, WalkError> {
     let started = tokio::time::Instant::now();
     // The policy before the root lookup too: the walk was claimed under it,
     // but its task can start after Tor (or the host) turned it off — and the
@@ -542,14 +610,22 @@ pub async fn walk(
     let records = resolver
         .txt(&url.domain)
         .await
-        .map_err(|e| format!("{}: root lookup failed: {e}", url.domain))?;
+        .map_err(|detail| WalkError {
+            domain: url.domain.clone(),
+            detail: format!("root lookup failed: {detail}"),
+            kind: WalkErrorKind::Lookup,
+        })?;
     // The apex may carry other TXT records: the root is the one that says so.
     let root_txt = records
         .iter()
         .map(|r| r.trim())
         .find(|r| r.starts_with(ROOT_PREFIX))
-        .ok_or_else(|| format!("{}: no enrtree-root TXT record", url.domain))?;
-    let root = parse_root(root_txt, &url.pubkey).map_err(|e| format!("{}: {e}", url.domain))?;
+        .ok_or_else(|| WalkError {
+            domain: url.domain.clone(),
+            detail: "no enrtree-root TXT record".to_string(),
+            kind: WalkErrorKind::NoRoot,
+        })?;
+    let root = parse_root(root_txt, &url.pubkey).map_err(|e| root_failure(&url.domain, e))?;
     let mut report = WalkReport {
         seq: root.seq,
         ..WalkReport::default()
@@ -842,9 +918,13 @@ impl DnsSeeder {
     }
 
     /// Claim the next walk if one is due: never two at once, never while the
-    /// policy forbids it, the first at once, later ones only while the pool
-    /// is below target and [`DNS_REFRESH_INTERVAL`] has passed. The caller
-    /// that gets `true` must run [`walk_once`](Self::walk_once).
+    /// policy forbids it, the first at once, later ones only after
+    /// [`DNS_REFRESH_INTERVAL`] — and then only while the pool is below target,
+    /// or while an outage of DNS discovery stands: that verdict is the last
+    /// walk's, and a full pool otherwise means no walk ever comes to revise a
+    /// failure that passed (offline at start, one lost callback), so it would
+    /// stand as "off" for good. The caller that gets `true` must run
+    /// [`walk_once`](Self::walk_once).
     pub fn begin_walk_if_due(&self, now: tokio::time::Instant, below_target: bool) -> bool {
         if !(self.policy)() {
             return false;
@@ -855,7 +935,10 @@ impl DnsSeeder {
         }
         let due = match st.last_walk {
             None => true,
-            Some(last) => below_target && now.duration_since(last) >= DNS_REFRESH_INTERVAL,
+            Some(last) => {
+                (below_target || unavailable().is_some())
+                    && now.duration_since(last) >= DNS_REFRESH_INTERVAL
+            }
         };
         if due {
             st.walking = true;
@@ -918,24 +1001,24 @@ impl DnsSeeder {
                 Err(e) => {
                     // A root that is missing, unverifiable, or refused: no walk,
                     // and the hosts hear once why (see below). Nothing else is
-                    // asked: the resolver in front of us answered.
+                    // asked: the resolver in front of us answered. The log gets
+                    // the received text, the status only the kind's words.
                     tracing::warn!("dns tree: {e}");
-                    failure.get_or_insert_with(|| {
-                        format!("the DNS resolver did not answer the tree: {}", without_domain(&e))
-                    });
+                    failure.get_or_insert_with(|| e.kind.status().to_string());
                     continue;
                 }
             };
-            walked = true;
             if report.cut_short && report.lookups == 0 {
                 // Stopped before it asked for anything below the root — or for
-                // the root itself: nothing was walked, so nothing is merged.
+                // the root itself: nothing was walked, so nothing is merged and
+                // the verdict is not the walk's to settle.
                 tracing::info!(
                     domain = %url.domain,
                     "dns tree walk not run: the policy changed (Tor on, or DNS discovery withdrawn)"
                 );
                 break;
             }
+            walked = true;
             let fresh: Vec<Enode> = report
                 .candidates
                 .iter()
@@ -1647,8 +1730,10 @@ mod tests {
         set_host_lookup(Some(Arc::clone(&refusing) as Arc<dyn TxtLookup>));
         assert_eq!(seeder.walk_once(None).await, 0);
         assert_eq!(refusing.calls.load(std::sync::atomic::Ordering::SeqCst), 1, "one root query only");
+        // The status carries the engine's own words, not the resolver's: a refusal
+        // and a timeout read the same, the rcode stays in the log.
         let warning = unavailable().expect("the refusal is reported");
-        assert!(warning.contains("refused"), "{warning}");
+        assert_eq!(warning, "the DNS resolver did not answer the root query");
 
         // A later answer clears it.
         set_host_lookup(Some(Arc::new(HostLookup { zone: answering.zone.clone_zone(), calls: Default::default(), refuse: false })
@@ -1658,10 +1743,37 @@ mod tests {
         reset_globals();
     }
 
+    /// `root_failure` decides a `parse_root` message's kind by prefix; the
+    /// messages are `parse_root`'s, so they must not drift out from under it.
+    #[test]
+    fn parse_root_errors_have_a_kind() {
+        // `root_failure` decides by prefix; the messages are `parse_root`'s, so
+        // they must not drift out from under it.
+        for detail in [
+            "not an enrtree-root:v1 record: x",
+            "root record without a sig= field",
+            "root record missing e=, l= or seq=: x",
+            "root seq is not a number: x",
+        ] {
+            assert_eq!(
+                root_failure("t.test", detail.to_string()).kind,
+                WalkErrorKind::Malformed,
+                "{detail}"
+            );
+        }
+        for detail in ["root sig: bad base64", "root sig is 3 bytes, not 65"] {
+            assert_eq!(
+                root_failure("t.test", detail.to_string()).kind,
+                WalkErrorKind::BadSignature,
+                "{detail}"
+            );
+        }
+    }
+
     /// One broken tree among working ones must not make the status flicker: the
-    /// failure is reduced to one resolver-level reason (the domain prefix goes),
-    /// the first one stands for the whole walk, and only a walk in which no tree
-    /// fails clears it.
+    /// failure is reduced to one closed, engine-authored reason (no domain, no
+    /// received text), the first one stands for the whole walk, and only a walk
+    /// in which no tree fails clears it.
     #[tokio::test]
     async fn the_warning_is_one_per_walk_and_does_not_flicker_between_trees() {
         let _globals = globals();
@@ -1688,10 +1800,10 @@ mod tests {
         set_host_lookup(Some(Arc::new(HostLookup { zone, calls: Default::default(), refuse: false }) as Arc<dyn TxtLookup>));
 
         // The working tree is walked, and the status names the reason without the
-        // domain it came from.
+        // domain it came from — and without the received text.
         assert_eq!(seeder.walk_once(None).await, 1);
         let first = unavailable().expect("the broken tree is reported");
-        assert!(first.contains("no enrtree-root TXT record"), "{first}");
+        assert_eq!(first, "the tree's apex carries no enrtree-root TXT record");
         assert!(!first.contains(".test"), "the domain prefix must be gone: {first}");
 
         // A second walk, same shape: one reason, unchanged text.

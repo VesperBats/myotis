@@ -82,7 +82,8 @@ internal object StatusJson {
         val alarm = s.checkpointAlarm()
         if (alarm == null) put("checkpointAlarm", JsonNull) else put("checkpointAlarm", alarm)
         // Why EIP-1459 DNS discovery cannot run (#809): no resolver or one that
-        // answers no TXT. Display-only — bootnodes and discv4 still seed peers.
+        // answers no TXT — one of a few engine-authored reasons. Display-only:
+        // bootnodes and discv4 still seed peers.
         val dns = s.dnsDiscoveryWarning()
         if (dns == null) put("dnsDiscovery", JsonNull) else put("dnsDiscovery", dns)
     }

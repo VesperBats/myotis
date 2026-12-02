@@ -291,8 +291,10 @@ public final class ChainStack implements io.myotis.api.NodeLifecycle {
         this.dnsTxtLookup = lookup;
     }
 
-    /** Why DNS discovery is unavailable right now, or null. Engine-side text, shown
-     *  by the hosts (status). */
+    /** Why DNS discovery is unavailable right now, or null. Engine-side words, and
+     *  a closed set of them ({@code DnsEnrResolver.Reason}) — never the record as
+     *  received — shown by the hosts as an informational status. The verdict is the
+     *  last walk's: a walk that fails again leaves it, one that walks clears it. */
     public String dnsDiscoveryWarning() {
         return dnsUnavailable;
     }
@@ -1631,9 +1633,13 @@ public final class ChainStack implements io.myotis.api.NodeLifecycle {
                 }
             }
             // 3) Grow/refresh the candidate pool — only while still below target and no
-            //    more often than DNS_REFRESH_INTERVAL_MS.
+            //    more often than DNS_REFRESH_INTERVAL_MS. While an outage of DNS
+            //    discovery stands (dnsUnavailable) the interval alone is enough: the
+            //    verdict is the last walk's, and a full pool would otherwise mean no
+            //    walk ever comes to revise a failure that passed (offline at start,
+            //    one lost lookup), leaving it on the status for good.
             long refreshInterval = hunting ? DNS_REFRESH_HUNT_INTERVAL_MS : DNS_REFRESH_INTERVAL_MS;
-            if (conn.activeSnapHandlers().size() < targetSnapPeers
+            if ((conn.activeSnapHandlers().size() < targetSnapPeers || dnsUnavailable != null)
                     && !dnsResolving.get()
                     && System.currentTimeMillis() - lastDnsResolveMs > refreshInterval) {
                 Thread t = new Thread(this::refreshDnsPool, "dns-el-refresh-" + network.name());

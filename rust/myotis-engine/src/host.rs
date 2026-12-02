@@ -358,10 +358,12 @@ pub fn set_dns_txt_lookup(lookup: Option<TxtLookupFn>) -> bool {
     myotis_net::el::dnsdisco::is_enabled()
 }
 
-/// Why DNS discovery is unavailable right now — the resolver answers no TXT,
-/// or there is no resolver at all — or `None` while it works. Engine-wide (the
-/// resolver is), shown by the hosts as a warning; the walk itself carries on
-/// with bootnodes and discv4 regardless.
+/// Why DNS discovery is unavailable right now — the resolver answers no TXT at
+/// a tree, or there is no resolver at all — or `None` while it works. One of a
+/// few engine-authored reasons (the record as received stays in the log), and
+/// the last walk's verdict. Engine-wide (the resolver is), shown by the hosts
+/// as an informational status; the walk itself carries on with bootnodes and
+/// discv4 regardless.
 pub fn dns_discovery_unavailable() -> Option<String> {
     myotis_net::el::dnsdisco::unavailable()
 }
@@ -1132,7 +1134,7 @@ pub fn status_json(handle: i64) -> String {
     }
     // Where the handle's deep-anchor state is kept: the checkpoint table's alarm is read
     // from it while no reader runs (a paused handle), so it does not come and go.
-    let mut deep_store: Option<std::path::PathBuf> = None;
+    let deep_store: Option<std::path::PathBuf>;
     let snap = {
         let map = match engine.handles.lock() {
             Ok(m) => m,
@@ -4196,7 +4198,7 @@ fn parse_hex_bytes(hex: &str) -> Option<Vec<u8>> {
     // Cap before allocating: a real tx is well under this (~1 MB), and the workspace
     // builds with panic=abort, so an unbounded `with_capacity` on a hostile giant
     // input could OOM-abort the JVM. Reject rather than allocate.
-    if hex.len() > 2 * 1024 * 1024 || hex.len() % 2 != 0 || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+    if hex.len() > 2 * 1024 * 1024 || !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return None;
     }
@@ -7275,9 +7277,9 @@ mod call_target_tests {
 
     #[test]
     fn an_address_selects_an_ordinary_call() {
-        let a = call_target("0x00000000219ab540356cBB839Cbe05303d7705Fa").unwrap();
+        let a = call_target("0x00000000219ab540356cbb839cbe05303d7705fa").unwrap();
         assert_eq!(a.map(|x| x[0]), Some(0x00));
-        assert_eq!(a.map(|x| x[19]), Some(0xFa));
+        assert_eq!(a.map(|x| x[19]), Some(0xfa));
     }
 
     #[test]
@@ -7523,7 +7525,7 @@ mod get_logs_filter_tests {
         for bad in [
             format!("{{\"topics\":[{t}]}}"),
             format!("{{\"topics\":[null,[{t},{u}]]}}"),
-            format!("{{\"topics\":[null,null]}}"),
+            "{\"topics\":[null,null]}".to_string(),
             format!("{{\"topics\":[null,null,null,null,{t}]}}"),
         ] {
             assert!(f(&bad).unwrap_err().contains("without an address"), "{bad}");

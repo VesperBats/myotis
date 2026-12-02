@@ -234,9 +234,12 @@ fn parse_txt_answer(ptr: *mut c_char) -> Option<Vec<String>> {
 }
 
 /// Hand the engine the host's TXT lookups (`set_dns_txt_lookup` twin), or take
-/// them back with a NULL `lookup`. Supplying one also allows DNS discovery. The
-/// host's `user_data` must stay alive while registered. Returns the state now
-/// in force.
+/// them back with a NULL `lookup`. Supplying one also allows DNS discovery.
+/// Returns the state now in force.
+///
+/// # Safety
+/// `user_data` is passed through to `lookup` untouched and must stay alive —
+/// and valid for the callback — until a `NULL` `lookup` takes it back.
 #[no_mangle]
 pub extern "C" fn myotis_set_dns_txt_lookup(lookup: Option<TxtLookupFn>, user_data: *mut c_void) -> bool {
     match lookup {
@@ -1241,6 +1244,9 @@ mod tests {
 
 /// eth_getLogs over the watch-list index (see ffi::get_logs_json).
 /// Returned string must be freed with `myotis_string_free`.
+///
+/// # Safety
+/// `filter_json` must be null or a valid, NUL-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn myotis_get_logs_json(
     handle: i64,
@@ -1253,6 +1259,9 @@ pub unsafe extern "C" fn myotis_get_logs_json(
 }
 
 /// Install the log-index watch-list config (see ffi::set_log_index_config).
+///
+/// # Safety
+/// `config_json` must be null or a valid, NUL-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn myotis_set_log_index_config(
     handle: i64,
@@ -1303,6 +1312,9 @@ pub extern "C" fn myotis_set_listen_ports(
 
 /// Log-index status JSON (see ffi::log_index_status_json).
 /// Returned string must be freed with `myotis_string_free`.
+///
+/// # Safety
+/// Nothing is passed in: the handle is a plain `i64`.
 #[no_mangle]
 pub unsafe extern "C" fn myotis_log_index_status_json(handle: i64) -> *mut std::os::raw::c_char {
     into_c(crate::host::log_index_status_json(handle))
@@ -1325,6 +1337,9 @@ pub unsafe extern "C" fn myotis_set_activity_watch(
 
 /// Address-activity JSON (see ffi::address_activity_json).
 /// Returned string must be freed with `myotis_string_free`.
+///
+/// # Safety
+/// Nothing is passed in: the handle is a plain `i64`.
 #[no_mangle]
 pub unsafe extern "C" fn myotis_address_activity_json(handle: i64, after_block: i64) -> *mut std::os::raw::c_char {
     into_c(crate::host::address_activity_json(handle, after_block))
@@ -1386,6 +1401,9 @@ pub unsafe extern "C" fn myotis_set_address_history_config_json(
 
 /// Read-fetch shadow-cache counters JSON (see ffi::read_stats_json).
 /// Returned string must be freed with `myotis_string_free`.
+///
+/// # Safety
+/// Nothing is passed in: the handle is a plain `i64`.
 #[no_mangle]
 pub unsafe extern "C" fn myotis_read_stats_json(handle: i64) -> *mut std::os::raw::c_char {
     into_c(crate::host::read_stats_json(handle))
@@ -1393,6 +1411,9 @@ pub unsafe extern "C" fn myotis_read_stats_json(handle: i64) -> *mut std::os::ra
 
 /// Import portable log-index snapshots (see ffi::import_log_index_files).
 /// Returned string must be freed with `myotis_string_free`.
+///
+/// # Safety
+/// `paths_json` must be null or a valid, NUL-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn myotis_import_log_index_files(
     handle: i64,
@@ -1406,6 +1427,9 @@ pub unsafe extern "C" fn myotis_import_log_index_files(
 
 /// Export the log index as a portable snapshot (see ffi::export_log_index).
 /// Returned string must be freed with `myotis_string_free`.
+///
+/// # Safety
+/// `path` must be null or a valid, NUL-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn myotis_export_log_index(
     handle: i64,
