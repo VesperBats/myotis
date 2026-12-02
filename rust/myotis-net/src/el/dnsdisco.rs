@@ -121,6 +121,13 @@ fn has_host_lookup() -> bool {
     HOST_LOOKUP.read().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
+/// The host's lookups, when it supplied any, as a shared reference — the same
+/// kind a walk holds per lookup. Public so a test can keep a use alive across a
+/// replacement (the C ABI's release callback is only correct if it waits).
+pub fn host_lookup_shared() -> Option<Arc<dyn TxtLookup>> {
+    host_lookup()
+}
+
 /// The host's lookups, when it supplied any.
 fn host_lookup() -> Option<Arc<dyn TxtLookup>> {
     HOST_LOOKUP.read().unwrap_or_else(|e| e.into_inner()).clone()

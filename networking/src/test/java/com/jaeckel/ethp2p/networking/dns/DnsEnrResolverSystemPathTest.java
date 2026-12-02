@@ -114,6 +114,68 @@ class DnsEnrResolverSystemPathTest {
                 "no subnode query after the refusal");
     }
 
+    /**
+     * Two configured resolvers, the first one refuses: the refusal is the
+     * resolver's verdict, so the second is not asked (#809). Routing around a
+     * refusal would let a filtered network be quietly answered from elsewhere.
+     */
+    @Test
+    void aRefusalIsNotRoutedAroundToTheNextConfiguredServer() throws Exception {
+        try (FakeDns second = new FakeDns()) {
+            server.refuseAll(true);
+            second.refuseAll(false);
+            SECP256K1.KeyPair kp = SECP256K1.KeyPair.random();
+            String domain = "two-refusing.test";
+            String root = signRoot(kp, DnsEnrResolver.labelOf(LEAF_ENR), 3L);
+            second.answer(domain, root);
+            second.answer(DnsEnrResolver.labelOf(LEAF_ENR) + "." + domain, LEAF_ENR);
+            pinServers(server, second); // refusing first, answering second
+
+            DnsEnrResolver resolver = new DnsEnrResolver();
+            List<Enr> enrs = resolver.resolveAllFromStrings(
+                    List.of("enrtree://" + base32(kp) + "@" + domain), Duration.ofSeconds(5));
+
+            assertTrue(enrs.isEmpty(), "the refusal stands, the second server is not asked");
+            assertEquals(0, second.asked.get(), "nothing was routed around");
+            assertEquals("the DNS resolver did not answer the root query", resolver.lastFailure());
+        } finally {
+            server.refuseAll(false);
+        }
+    }
+
+    /** The other way round: a server that never answers has no verdict, so the
+     *  next configured one is asked (a dead first nameserver must not disable the
+     *  walk). Costs one {@code LOOKUP_TIMEOUT} per lookup. */
+    @Test
+    void aSilentServerIsSkippedForTheNextConfiguredOne() throws Exception {
+        try (FakeDns first = new FakeDns()) {
+            first.silent(true);
+            server.refuseAll(false);
+            SECP256K1.KeyPair kp = SECP256K1.KeyPair.random();
+            String domain = "silent-first.test";
+            server.answer(domain, signRoot(kp, DnsEnrResolver.labelOf(LEAF_ENR), 4L));
+            server.answer(DnsEnrResolver.labelOf(LEAF_ENR) + "." + domain, LEAF_ENR);
+            pinServers(first, server); // silent first, answering second
+
+            List<Enr> enrs = new DnsEnrResolver().resolve(new EnrTreeUrl(kp.publicKey(), domain));
+
+            assertEquals(1, enrs.size(), "the answering server was reached");
+            assertTrue(first.asked.get() >= 1, "the silent one had its turn first");
+        }
+    }
+
+    /** Pin the given servers as the resolver list, in the order given: the
+     *  system's own order is what the loop follows. */
+    private static void pinServers(FakeDns... order) {
+        StringBuilder list = new StringBuilder();
+        for (FakeDns s : order) {
+            if (list.length() > 0) list.append(',');
+            list.append("127.0.0.1:").append(s.port());
+        }
+        System.setProperty("dns.server", list.toString());
+        ResolverConfig.refresh();
+    }
+
     // ---- fixtures ----
 
     /** The tree's URL key: the compressed public key, RFC 4648 base32, no padding.
@@ -155,6 +217,7 @@ class DnsEnrResolverSystemPathTest {
         final AtomicInteger asked = new AtomicInteger();
         final List<String> askedNames = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
         private volatile boolean refusing;
+        private volatile boolean silent;
 
         FakeDns() throws Exception {
             socket = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
@@ -177,12 +240,21 @@ class DnsEnrResolverSystemPathTest {
             refusing = on;
         }
 
+        /** Swallow every query: the server never answers, as a dead one would. */
+        void silent(boolean on) {
+            silent = on;
+        }
+
         private void serve() {
             byte[] buf = new byte[2048];
             while (!socket.isClosed()) {
                 DatagramPacket in = new DatagramPacket(buf, buf.length);
                 try {
                     socket.receive(in);
+                    if (silent) {
+                        asked.incrementAndGet();
+                        continue; // received, never answered
+                    }
                     byte[] query = java.util.Arrays.copyOfRange(in.getData(), 0, in.getLength());
                     byte[] reply = respond(query);
                     socket.send(new DatagramPacket(reply, reply.length, in.getAddress(), in.getPort()));

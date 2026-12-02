@@ -196,17 +196,32 @@ pub extern "C" fn myotis_set_dns_discovery(on: bool) -> bool {
 /// `myotis_string_free` uses; a Kotlin/Native `toCString()` pointer qualifies).
 pub type TxtLookupFn = extern "C" fn(user_data: *mut c_void, name: *const c_char) -> *mut c_char;
 
-/// The registered callback and its opaque `user_data`. Raw pointers, so the
-/// pair is declared Send+Sync: the host keeps the pointed-to state alive for as
-/// long as it stays registered (until the next call or `NULL`).
-#[derive(Clone, Copy)]
+/// The registered callback, its opaque `user_data`, and the host's release
+/// function, which fires when the last reference to it is gone.
+///
+/// Replacing or withdrawing the lookup swaps the engine's `Arc`, but walks in
+/// flight (and their blocking calls) hold clones of it: freeing `user_data`
+/// inside `myotis_set_dns_txt_lookup` would be a use-after-free. `Drop` runs
+/// when the last clone goes — the newest registration has long replaced it by
+/// then — and only there does the host hear that it may free.
 struct RegisteredTxt {
     f: TxtLookupFn,
+    release: Option<extern "C" fn(*mut c_void)>,
     user_data: *mut c_void,
 }
 
+// Raw pointers: the host keeps the pointed-to state alive until `release` says
+// otherwise, so the pair can be shared with the walk's worker threads.
 unsafe impl Send for RegisteredTxt {}
 unsafe impl Sync for RegisteredTxt {}
+
+impl Drop for RegisteredTxt {
+    fn drop(&mut self) {
+        if let Some(release) = self.release {
+            release(self.user_data);
+        }
+    }
+}
 
 /// Parse one callback answer (JSON) into the host adapter's shape. Every
 /// surprise — NULL, invalid UTF-8, unparsable JSON, an `error` object — is
@@ -237,18 +252,27 @@ fn parse_txt_answer(ptr: *mut c_char) -> Option<Vec<String>> {
 /// them back with a NULL `lookup`. Supplying one also allows DNS discovery.
 /// Returns the state now in force.
 ///
+/// `release` (optional, may be NULL) is called with `user_data` once the last
+/// lookup using this registration has finished — after the replacement is
+/// installed, never before — and is where the host frees it.
+///
 /// # Safety
-/// `user_data` is passed through to `lookup` untouched and must stay alive —
-/// and valid for the callback — until a `NULL` `lookup` takes it back.
+/// `user_data` is passed through to `lookup` untouched and must stay valid for
+/// the callback until `release` says it may go (or, with a NULL `release`, for
+/// the lifetime of the process).
 #[no_mangle]
-pub extern "C" fn myotis_set_dns_txt_lookup(lookup: Option<TxtLookupFn>, user_data: *mut c_void) -> bool {
+pub extern "C" fn myotis_set_dns_txt_lookup(
+    lookup: Option<TxtLookupFn>,
+    release: Option<extern "C" fn(*mut c_void)>,
+    user_data: *mut c_void,
+) -> bool {
     match lookup {
         Some(f) => {
-            let reg = RegisteredTxt { f, user_data };
+            let reg = Arc::new(RegisteredTxt { f, release, user_data });
             crate::host::set_dns_txt_lookup(Some(Arc::new(move |name: String| {
-                // Captured whole: the `RegisteredTxt` wrapper is what makes the
-                // raw pointers Send+Sync, not the fields on their own.
-                let reg = reg;
+                // Cloned per lookup: the closure is shared by concurrent walks and
+                // the `RegisteredTxt` (its `Drop`) must outlive every one of them.
+                let reg = Arc::clone(&reg);
                 let Ok(c_name) = CString::new(name) else {
                     return None;
                 };
@@ -949,17 +973,51 @@ mod tests {
     /// The registration accepts a C callback and reports the state in force
     /// (enabled — a host that implements the port wants the walk). The engine
     /// stays on the host lookup afterwards, which the process-global switch keeps.
+    /// The host lookup is process-global state: tests that swap it take turns.
+    fn txt_globals() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn the_host_lookup_registers_through_the_c_abi() {
+        let _globals = txt_globals();
         extern "C" fn answer(user_data: *mut c_void, name: *const c_char) -> *mut c_char {
             assert!(!user_data.is_null() && !name.is_null());
             host_alloc(r#"["enr:-x"]"#)
         }
         let mut marker = 0u8;
         let marker_ptr = &mut marker as *mut u8 as *mut c_void;
-        assert!(myotis_set_dns_txt_lookup(Some(answer), marker_ptr));
+        assert!(myotis_set_dns_txt_lookup(Some(answer), None, marker_ptr));
         // Taking it back leaves the switch as it was.
-        assert!(myotis_set_dns_txt_lookup(None, std::ptr::null_mut()));
+        assert!(myotis_set_dns_txt_lookup(None, None, std::ptr::null_mut()));
+    }
+
+    /// The release callback is what lets a host free its `user_data` safely: it
+    /// must fire only after the last registration's lookups are done, never
+    /// while one can still call in (the walk clones the adapter per lookup).
+    #[test]
+    fn the_release_callback_fires_after_the_last_use() {
+        let _globals = txt_globals();
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static RELEASED: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn answer(_user_data: *mut c_void, _name: *const c_char) -> *mut c_char {
+            host_alloc(r#"["enr:-x"]"#)
+        }
+        extern "C" fn release(_user_data: *mut c_void) {
+            RELEASED.fetch_add(1, Ordering::SeqCst);
+        }
+        RELEASED.store(0, Ordering::SeqCst);
+        let mut marker = 0u8;
+        let marker_ptr = &mut marker as *mut u8 as *mut c_void;
+        assert!(myotis_set_dns_txt_lookup(Some(answer), Some(release), marker_ptr));
+        assert_eq!(RELEASED.load(Ordering::SeqCst), 0, "still registered");
+        // A clone outlives the replacement, as a walk's in-flight lookup does.
+        let held = myotis_net::el::dnsdisco::host_lookup_shared();
+        assert!(myotis_set_dns_txt_lookup(None, None, std::ptr::null_mut()));
+        assert_eq!(RELEASED.load(Ordering::SeqCst), 0, "a use is still open");
+        drop(held);
+        assert_eq!(RELEASED.load(Ordering::SeqCst), 1, "released once, not twice");
     }
 
     #[test]

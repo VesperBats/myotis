@@ -16,7 +16,9 @@ import java.util.List;
  * so once, carrying on with bootnodes and discv4.
  *
  * <p>BLOCKING, FFI-portable shape: one lookup per call, bounded by the host's
- * own DNS timeout. Called on engine worker threads, and concurrently for the EL
+ * own DNS timeout — which must stay well under the engine's shutdown grace
+ * (10 s: a walk is waited for that long after its deadline to hand back what it
+ * collected, and the call cannot be interrupted). Called on engine worker threads, and concurrently for the EL
  * and CL trees — an implementation keeps no per-lookup state in a field without
  * guarding it.
  */

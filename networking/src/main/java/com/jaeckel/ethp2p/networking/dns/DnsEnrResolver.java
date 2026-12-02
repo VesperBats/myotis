@@ -7,9 +7,13 @@ import org.apache.tuweni.crypto.Hash;
 import org.apache.tuweni.crypto.SECP256K1;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.xbill.DNS.Lookup;
+import org.xbill.DNS.DClass;
+import org.xbill.DNS.Message;
+import org.xbill.DNS.Name;
+import org.xbill.DNS.Rcode;
 import org.xbill.DNS.ResolverConfig;
 import org.xbill.DNS.Record;
+import org.xbill.DNS.Section;
 import org.xbill.DNS.TXTRecord;
 import org.xbill.DNS.Type;
 
@@ -67,8 +71,11 @@ public final class DnsEnrResolver {
     static final int DEFAULT_MAX_DEPTH = 16;
     /** Grace beyond the deadline to let an in-flight tree walk return its partial
      *  results before we snapshot them. Covers one last lookup (which may try a few
-     *  servers). Without it, results collected right at the deadline are dropped. */
-    private static final Duration SHUTDOWN_GRACE = Duration.ofSeconds(5);
+     *  servers), so it must exceed the longest a single one can block: a host lookup
+     *  — {@code DnsResolver.rawQuery} is bounded at 8 s on Android — or a few
+     *  {@link #LOOKUP_TIMEOUT} server attempts on the dnsjava path. Without it, the
+     *  ENRs collected right at the deadline are dropped by {@code shutdownNow}. */
+    private static final Duration SHUTDOWN_GRACE = Duration.ofSeconds(10);
 
     private final TxtResolver txtResolver;
     private final int maxNodes;
@@ -434,34 +441,56 @@ public final class DnsEnrResolver {
         for (var server : servers) {
             try {
                 return txtLookupVia(name, server);
-            } catch (Exception e) {
-                last = e; // the system's own order, no other server in between
-                log.debug("[dns] TXT {} via {} failed: {}", name, server, e.getMessage());
+            } catch (Silent e) {
+                // This server never answered at all (a timeout, a dead socket). The
+                // resolver has not spoken yet, so the next one in the system's own
+                // order is asked.
+                last = e;
+                log.debug("[dns] TXT {} via {}: no answer: {}", name, server, e.getMessage());
+            } catch (RefusedText e) {
+                // The server answered and said no (REFUSED, FORMERR, SERVFAIL): the
+                // resolver has a verdict, and asking a sibling would route around
+                // it (#809). The host port path behaves the same — it throws.
+                log.debug("[dns] TXT {} via {} refused: {}", name, server, e.getMessage());
+                throw e;
             }
         }
         throw last != null ? last : new RefusedText("no DNS server answered " + name);
     }
 
+    /** A nameserver that neither answered nor refused: no reply at all. */
+    private static final class Silent extends Exception {
+        private static final long serialVersionUID = 1L;
+
+        Silent(String message) {
+            super(message);
+        }
+    }
+
     private static List<String> txtLookupVia(String name, java.net.InetSocketAddress server)
             throws Exception {
-        Lookup lookup = new Lookup(name, Type.TXT);
         org.xbill.DNS.SimpleResolver resolver = new org.xbill.DNS.SimpleResolver(server);
         resolver.setTimeout(LOOKUP_TIMEOUT);
-        lookup.setResolver(resolver);
-        Record[] records = lookup.run();
-        List<String> out = new ArrayList<>();
-        if (lookup.getResult() != Lookup.SUCCESSFUL || records == null) {
-            // A missing name and a name without a TXT record both count as "no
-            // record" — the resolver answered, the answer is just empty. Anything
-            // else (SERVFAIL, a dead server, a timeout) is the resolver saying no,
-            // a refusal the caller must not route around.
-            if (lookup.getResult() == Lookup.HOST_NOT_FOUND
-                    || lookup.getResult() == Lookup.TYPE_NOT_FOUND) {
-                return out;
-            }
-            throw new IllegalStateException(
-                    "TXT lookup failed for " + name + ": " + lookup.getErrorString());
+        Message answer;
+        try {
+            // The query is asked directly, not through `Lookup`: that class folds a
+            // timeout and a SERVFAIL into the same result code, and the difference
+            // decides whether a sibling server may be asked.
+            Name qname = Name.fromString(name, Name.root);
+            answer = resolver.send(Message.newQuery(Record.newRecord(qname, Type.TXT, DClass.IN)));
+        } catch (java.io.IOException e) {
+            throw new Silent(String.valueOf(e.getMessage()));
         }
+        int rcode = answer.getHeader().getRcode();
+        // A name that is not there and a name without TXT records both count as "no
+        // record": the resolver answered, the answer is just empty.
+        if (rcode == Rcode.NXDOMAIN) return new ArrayList<>();
+        if (rcode != Rcode.NOERROR) {
+            throw new RefusedText("TXT lookup for " + name + " answered " + Rcode.string(rcode));
+        }
+        List<String> out = new ArrayList<>();
+        List<Record> records = answer.getSection(Section.ANSWER);
+        if (records == null) return out;
         // One string per TXT record, its segments concatenated in order (TXT
         // strings are at most 255 bytes; a long ENR is split over several).
         for (Record r : records) {

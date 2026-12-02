@@ -276,9 +276,11 @@ final class GoEngineNative {
     static boolean nativeSetDnsTxtLookup(boolean registered) {
         // JNA cannot wrap the host's Java Function as a C function pointer, so a
         // non-null placeholder says "one was registered": the Go side only checks
-        // whether the pointer is NULL, it never calls through it.
+        // whether the pointer is NULL, it never calls through it. No release
+        // function either — the Go walk never invokes the callback, and the
+        // placeholder has nothing to free.
         Pointer placeholder = registered ? new Pointer(1) : Pointer.NULL;
-        return LIB.myotis_set_dns_txt_lookup(placeholder, Pointer.NULL) != 0;
+        return LIB.myotis_set_dns_txt_lookup(placeholder, Pointer.NULL, Pointer.NULL) != 0;
     }
 
     static boolean nativeSetNetworkMetering(int code) {
@@ -317,7 +319,7 @@ final class GoEngineNative {
         byte myotis_accept_stale_anchor(long handle);
         byte myotis_set_stale_anchor_policy(long handle, int policy);
         byte myotis_set_dns_discovery(byte on);
-        byte myotis_set_dns_txt_lookup(Pointer lookup, Pointer userData);
+        byte myotis_set_dns_txt_lookup(Pointer lookup, Pointer release, Pointer userData);
         byte myotis_set_network_metering(int code);
         int myotis_network_metering();
         void myotis_string_free(Pointer s);

@@ -26,7 +26,8 @@ use std::ffi::{c_char, CStr, CString};
 use napi::bindgen_prelude::Object;
 mod scheduler;
 mod admission;
-use napi::{Env, Result};
+use napi::sys;
+use napi::{Env, Error, Result};
 use napi_derive::napi;
 
 // The C ABI of myotis-engine (capi.rs / rust/include/myotis_engine.h; the
@@ -246,16 +247,29 @@ pub fn network_metering() -> i32 {
 /// callback driven through `Atomics.wait`).
 #[napi]
 pub fn set_dns_txt_lookup(
+    env: Env,
     lookup: Option<napi::bindgen_prelude::Function<String, Option<Vec<String>>>>,
 ) -> Result<bool> {
     let made = match &lookup {
         None => None,
-        Some(f) => Some(std::sync::Arc::new(
-            f.build_threadsafe_function::<String>()
+        Some(f) => {
+            let built = f
+                .build_threadsafe_function::<String>()
                 .build_callback(|ctx: napi::threadsafe_function::ThreadsafeCallContext<String>| {
                     Ok((ctx.value,))
-                })?,
-        )),
+                })?;
+            // An idle addon does not keep the Node process alive: a registration
+            // must not outlive the engine's own work as a reason to stay up
+            // (`txt_cb`'s wait is a plain condvar, so nothing needs the ref).
+            // Same rule as the scheduler's completion function.
+            let status = unsafe { sys::napi_unref_threadsafe_function(env.raw(), built.raw()) };
+            if status != sys::Status::napi_ok {
+                return Err(Error::from_reason(format!(
+                    "napi_unref_threadsafe_function: {status}"
+                )));
+            }
+            Some(std::sync::Arc::new(built))
+        }
     };
     let installed = {
         let mut slot = TXT_TSFN.get_or_init(Default::default).lock().unwrap();
@@ -266,10 +280,23 @@ pub fn set_dns_txt_lookup(
     // an empty slot, the walk would prefer it over the desktop's system
     // resolvers and find nothing.
     let on = match installed {
-        true => myotis_set_dns_txt_lookup(Some(txt_cb), std::ptr::null_mut()),
-        false => myotis_set_dns_txt_lookup(None, std::ptr::null_mut()),
+        // No `user_data`: the state is the global slot above. The release clears
+        // it, so the function (and its environment handle) goes as soon as no
+        // walk can still call it, rather than at the next registration.
+        true => myotis_set_dns_txt_lookup(Some(txt_cb), Some(drop_txt_tsfn), std::ptr::null_mut()),
+        false => myotis_set_dns_txt_lookup(None, None, std::ptr::null_mut()),
     };
     Ok(on)
+}
+
+/// The lookup's release (see `set_dns_txt_lookup`): the engine is done with this
+/// registration, so the threadsafe function can go. The slot may already hold a
+/// newer one — that is the caller's own, and it is left alone.
+extern "C" fn drop_txt_tsfn(_user_data: *mut std::ffi::c_void) {
+    let _ = TXT_TSFN
+        .get_or_init(Default::default)
+        .lock()
+        .map(|mut slot| slot.take());
 }
 
 /// Allow or forbid EIP-1459 DNS discovery (the engine's process-global switch).

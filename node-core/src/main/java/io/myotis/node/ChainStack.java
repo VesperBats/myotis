@@ -1572,7 +1572,13 @@ public final class ChainStack implements io.myotis.api.NodeLifecycle {
                         + "— busy means full-not-dead)", network.name(), EL_HUNT_STALL_MS / 1000,
                         busySeenCount(), BUSY_SEEN_WINDOW_MS / 60_000);
             }
-            if (snapPeers >= targetSnapPeers) return;
+            if (snapPeers >= targetSnapPeers) {
+                // The pool is full, so the pass stops here — but a DNS verdict that
+                // stood must still be revisited (see below), or it would stay on the
+                // status for good as soon as enough cached peers fill the pool.
+                scheduleDnsRefresh(conn, hunting);
+                return;
+            }
             log.info("[{}][peers] {} snap peer(s) < target {}; re-dialing cached + DNS pool",
                     network.name(), snapPeers, targetSnapPeers);
             // 1) Re-dial known snap peers from the cache, proven snap-servers first.
@@ -1632,23 +1638,31 @@ public final class ChainStack implements io.myotis.api.NodeLifecycle {
                             network.name(), dialed, pool.size());
                 }
             }
-            // 3) Grow/refresh the candidate pool — only while still below target and no
-            //    more often than DNS_REFRESH_INTERVAL_MS. While an outage of DNS
-            //    discovery stands (dnsUnavailable) the interval alone is enough: the
-            //    verdict is the last walk's, and a full pool would otherwise mean no
-            //    walk ever comes to revise a failure that passed (offline at start,
-            //    one lost lookup), leaving it on the status for good.
-            long refreshInterval = hunting ? DNS_REFRESH_HUNT_INTERVAL_MS : DNS_REFRESH_INTERVAL_MS;
-            if ((conn.activeSnapHandlers().size() < targetSnapPeers || dnsUnavailable != null)
-                    && !dnsResolving.get()
-                    && System.currentTimeMillis() - lastDnsResolveMs > refreshInterval) {
-                Thread t = new Thread(this::refreshDnsPool, "dns-el-refresh-" + network.name());
-                t.setDaemon(true);
-                t.start();
-            }
+            // 3) Grow/refresh the candidate pool (the below-target half; a full pool
+            //    only refreshes while a failure stands — see scheduleDnsRefresh).
+            scheduleDnsRefresh(conn, hunting);
         } catch (Throwable t) {
             log.warn("[{}][peers] maintenance loop error: {}", network.name(), t.toString());
         }
+    }
+
+    /**
+     * Start a DNS re-walk when one is due: below the snap target, or — at the
+     * interval alone — while an outage verdict stands. The verdict is the last
+     * walk's, so a full pool would otherwise mean no walk ever comes to revise a
+     * failure that passed (offline at start, one lost lookup), leaving it on the
+     * status for good. Guarded to one walk at a time, and never more often than the
+     * interval.
+     */
+    private void scheduleDnsRefresh(RLPxConnector conn, boolean hunting) {
+        long refreshInterval = hunting ? DNS_REFRESH_HUNT_INTERVAL_MS : DNS_REFRESH_INTERVAL_MS;
+        boolean dueForPool = conn.activeSnapHandlers().size() < targetSnapPeers;
+        if (!dueForPool && dnsUnavailable == null) return;
+        if (dnsResolving.get()) return;
+        if (System.currentTimeMillis() - lastDnsResolveMs <= refreshInterval) return;
+        Thread t = new Thread(this::refreshDnsPool, "dns-el-refresh-" + network.name());
+        t.setDaemon(true);
+        t.start();
     }
 
     /** Re-walk the EL ENR trees, fork-filter, and merge into the rolling candidate pool

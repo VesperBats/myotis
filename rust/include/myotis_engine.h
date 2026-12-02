@@ -115,13 +115,23 @@ bool myotis_set_dns_discovery(bool on);
  * user_data pointer stays owned by the host. */
 typedef char *(*myotis_txt_lookup_fn)(void *user_data, const char *name);
 
+/* Where the host frees a lookup's user_data: called once the last lookup that
+ * used it has finished — after a replacement is installed, and after the walk
+ * holding it is done, never while one can still call in. NULL for a
+ * registration that outlives the process. */
+typedef void (*myotis_txt_release_fn)(void *user_data);
+
 /* Hand the engine the host's TXT lookups (Android: DnsResolver.rawQuery, iOS:
  * DNSServiceQueryRecord) — the OS API honours Private DNS, VPN DNS and per-app
  * rules, which reading the server list would not. Supplying one also allows
  * DNS discovery; NULL takes it back and leaves the walk to the system's
- * configured servers where the platform has them. `user_data` must outlive the
- * registration. Returns the state now in force. Process-global, not per-handle. */
-bool myotis_set_dns_txt_lookup(myotis_txt_lookup_fn lookup, void *user_data);
+ * configured servers where the platform has them. `user_data` must stay valid
+ * until `release` (may be NULL, for state that lives as long as the process)
+ * is called with it — which the engine does once no lookup can still use it.
+ * Returns the state now in force. Process-global, not per-handle. */
+bool myotis_set_dns_txt_lookup(myotis_txt_lookup_fn lookup,
+                               myotis_txt_release_fn release,
+                               void *user_data);
 
 /* The host's word on the device's current network, for the status JSON's
  * data-usage figures (docs/how-it-works/data-usage.md): 0 unknown, 1 unmetered, 2 metered.
@@ -439,8 +449,8 @@ void myotis_string_free(char *s);
  * no topic 1-3 pinned to one value) carries "code": -32602 as well, like
  * eth_call's refusals; a refusal that depends on the index (coverage, the
  * watch-list) stays plain and retryable. v64 adds the host TXT lookup
- * (myotis_set_dns_txt_lookup, #809) and the status JSON's "dnsDiscovery"
- * reason. v63: each log carries "blockTimestamp"
+ * (myotis_set_dns_txt_lookup with its release callback, #809) and the status
+ * JSON's "dnsDiscovery" reason. v63: each log carries "blockTimestamp"
  * (hex quantity, after "blockHash"), its block's from the verified header; a
  * log restored from an index written before v63 leaves it out until the engine
  * has dated it from the header its blockHash names (#940).

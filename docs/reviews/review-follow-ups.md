@@ -348,10 +348,10 @@ complete on its own.
   documented as synchronous today, so nothing is silently dropped — an
   async function is just useless.
 - [ ] **The Go engine has no `DnsTxtLookup` port** (#809 review). Its c-shared
-  export of `myotis_set_dns_txt_lookup` records the registration and reports
-  the state in force (satisfying the C header and
-  `go/scripts/check_capi_symbols.sh`), but never calls back: the Go sweep
-  reads the system's configured resolvers in-process. Fine while Go is a
+  export of `myotis_set_dns_txt_lookup` records the registration, reports the
+  state in force and calls the release callback at once (satisfying the C
+  header and `go/scripts/check_capi_symbols.sh`), but never calls the lookup
+  back: the Go sweep reads the system's configured resolvers in-process. Fine while Go is a
   desktop-only engine; if it is ever offered where Private DNS / VPN DNS
   must be honoured (Android), it needs the callback and a blocking JNA
   `Callback` marshalled onto the Go side. `GoMyotisEngine` warns when it is

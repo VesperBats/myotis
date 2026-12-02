@@ -53,9 +53,10 @@ its trust anchors and release checks.
 ### Changed
 
 - Engine ABI 64 (0.1.25 shipped 62): the host's TXT lookup
-  (`set_dns_txt_lookup`, `myotis_set_dns_txt_lookup`) and the status JSON's
-  `dnsDiscovery` reason (#809); ABI 63's `blockTimestamp` on logs and activity
-  touches (#940).
+  (`set_dns_txt_lookup`, and `myotis_set_dns_txt_lookup` with its release
+  callback — a replaced lookup's `user_data` may be freed only once the engine
+  says so) and the status JSON's `dnsDiscovery` reason (#809); ABI 63's
+  `blockTimestamp` on logs and activity touches (#940).
 - The log index's snapshot is written as MLIX v4 once a log in it carries a
   timestamp; v1-v3 files still load. An engine before ABI 63 does not load a
   v4 file (it re-indexes).

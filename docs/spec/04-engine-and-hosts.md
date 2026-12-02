@@ -117,7 +117,9 @@ traits/callback interfaces exactly as written there):
   seed/listener shapes internally.)
 - `DnsTxtLookup`: `txt(name) -> [String]` — the records at `name`, empty when there are
   none, a `Refused` throw when the resolver answered no TXT (or none is configured). A
-  null port → the system's configured resolvers. Never a public fallback.
+  null port → the system's configured resolvers. Never a public fallback, and a refusal
+  is never routed around to a sibling resolver either. BLOCKING, one lookup per call,
+  bounded well under the engine's 10 s shutdown grace (it cannot be interrupted).
 - `HttpGateway`: `request(method, url, body?) -> String` — **BLOCKING**, throws on any
   transport failure. The implementation bounds the whole request (~15 s) and the response
   size (~1 MiB): the Java engine wraps it into its internal async shape, where its ENS

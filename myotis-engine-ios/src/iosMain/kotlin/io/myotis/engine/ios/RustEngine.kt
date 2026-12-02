@@ -56,6 +56,7 @@ import io.myotis.engine.capi.myotis_status_json
 import io.myotis.engine.capi.myotis_stop
 import io.myotis.engine.capi.myotis_string_free
 import io.myotis.engine.capi.myotis_txt_lookup_fn
+import io.myotis.engine.capi.myotis_txt_release_fn
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.COpaquePointer
 import platform.posix.strdup
@@ -257,18 +258,16 @@ object RustEngine {
      */
     fun setDnsTxtLookup(owner: TxtLookupOwner?): Boolean {
         requireAbi()
-        LOCK.lock()
-        val previous = try {
-            val old = txtOwner
-            txtOwner = null
-            old
-        } finally {
-            LOCK.unlock()
-        }
         if (owner == null) {
-            val on = myotis_set_dns_txt_lookup(null, null)
-            retire(previous)
-            return on
+            // The engine calls RELEASE_TXT_CALLBACK with the pointer once no
+            // lookup can still use it; that is what disposes it.
+            LOCK.lock()
+            try {
+                txtOwner = null
+            } finally {
+                LOCK.unlock()
+            }
+            return myotis_set_dns_txt_lookup(null, null, null)
         }
         val ref = StableRef.create(owner)
         LOCK.lock()
@@ -277,11 +276,7 @@ object RustEngine {
         } finally {
             LOCK.unlock()
         }
-        val on = myotis_set_dns_txt_lookup(TXT_CALLBACK, ref.asCPointer())
-        // Only now: a lookup that started before the swap still holds the old
-        // `user_data` on an engine worker, and the pointer must stay valid.
-        retire(previous)
-        return on
+        return myotis_set_dns_txt_lookup(TXT_CALLBACK, RELEASE_TXT_CALLBACK, ref.asCPointer())
     }
 
     /** Allow or forbid the EIP-1459 walk (under Tor, or on the user's wish). */
@@ -459,39 +454,29 @@ object RustEngine {
      *  `user_data` pointer stays valid. */
     private var txtOwner: StableRef<TxtLookupOwner>? = null
 
-    /** Replaced lookups, oldest first: retired rather than disposed at once, since
-     *  an in-flight lookup may still be using the old `user_data` and the engine
-     *  has no release callback. Bounded — a host that replaces its lookup a few
-     *  times keeps a few objects alive, and the engine is replaced on swap. */
-    private val retired = ArrayList<StableRef<TxtLookupOwner>>()
+    private val TXT_CALLBACK: myotis_txt_lookup_fn = staticCFunction(::onTxtLookup)
 
-    /** Dispose a replaced lookup once enough newer ones exist that no walk of
-     *  that age can still be running (a walk is bounded at 15 s). */
-    private fun retire(old: StableRef<TxtLookupOwner>?) {
-        if (old == null) return
-        LOCK.lock()
-        val drop = try {
-            retired.add(old)
-            if (retired.size > RETAINED_LOOKUPS) retired.removeAt(0) else null
-        } finally {
-            LOCK.unlock()
-        }
-        drop?.dispose()
-    }
+    private val RELEASE_TXT_CALLBACK: myotis_txt_release_fn =
+        staticCFunction(::onReleaseTxtLookup)
 
-    private val TXT_CALLBACK = staticCFunction(::onTxtLookup)
-
-    /** Replaced lookups kept alive (see [retired]). */
-    private const val RETAINED_LOOKUPS = 4
-
-    /** Guards [txtOwner] and [retired]: state changed from host threads (a
-     *  settings switch, a test) as well as from the one that boots. */
+    /** Guards [txtOwner]: state changed from host threads (a settings switch, a
+     *  test) as well as from the one that boots. */
     private val LOCK = platform.Foundation.NSLock()
 
     private inline fun jsonCall(call: () -> CPointer<ByteVar>?): String {
         requireAbi()
         return take(call()) ?: """{"error":"engine returned no result"}"""
     }
+}
+
+/**
+ * The C ABI's `myotis_txt_release_fn` (top level for the same reason): the engine
+ * is done with this registration — a newer one is in place and no walk can still
+ * call it — so the owner and its ref may go. Without this a replaced lookup's
+ * `StableRef` would have to be guessed at and kept around.
+ */
+private fun onReleaseTxtLookup(userData: COpaquePointer?) {
+    userData?.asStableRef<TxtLookupOwner>()?.dispose()
 }
 
 /**
