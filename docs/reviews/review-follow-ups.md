@@ -363,3 +363,11 @@ complete on its own.
   but `ChainStack` has no harness that builds one, so the three lines that
   log remain uncovered. Worth a small constructor seam if a second stack
   field ever needs a unit test.
+
+- **An instrumented test for the Android TXT lookup (#809, PR #946).** The port
+  answers through `DnsResolver.rawQuery`, whose argument order is
+  `(network, name, nsClass, nsType, flags, …)` — a swap there is silent in every
+  unit test and costs the whole walk on every device. Lint type-checks the class
+  argument now (`DnsResolver.CLASS_IN` against its `@QueryType` IntDef), but only
+  a device or emulator can prove a known TXT name comes back non-empty through
+  the port; the API-29 boot smoke in `android-apk` is the natural place.
