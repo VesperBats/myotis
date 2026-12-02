@@ -140,9 +140,11 @@ inbound UDP is dropped.
 - Walk from `eRoot`: fetch each node as TXT at `<hash>.<domain>`; `enrtree-branch:` → push
   children; `enr:` → parse. Only the `e=` ENR subtree is walked (the `l=` link subtree is ignored).
   Caps: 512 nodes, depth 16, per-lookup 2 s, overall deadline + grace.
-- DNS transport tries last-good server → host-supplied DNS IPs (mobile) → system resolver →
-  public fallbacks `1.1.1.1`/`8.8.8.8` **over TCP** (SLIRP NAT on emulators forwards TCP DNS when
-  UDP is broken). Parallelized over a small fixed pool.
+- DNS transport asks the host's TXT-lookup port where the host has one (Android:
+  `DnsResolver.rawQuery`, iOS: `DNSServiceQueryRecord` — the OS API honours Private DNS,
+  VPN DNS and per-app rules), else the system's configured resolvers. Nothing else, ever:
+  a resolver that answers no TXT is a refusal the walk respects (#809). Parallelized over a
+  small fixed pool.
 
 The engine refreshes the resolved ENR pool periodically (rate-capped) and fork-filters it; it's the
 candidate pool the snap-peer maintainer dials from. Chains with no DNS tree (Gnosis) instead carry

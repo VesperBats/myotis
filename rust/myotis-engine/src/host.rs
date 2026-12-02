@@ -290,13 +290,80 @@ pub fn tor_status() -> i32 {
 
 /// `nativeSetDnsDiscovery`: allow or forbid the EIP-1459 DNS tree walk (#539,
 /// `el::dnsdisco`) for every network this process runs. Off until a host
-/// switches it on: the hosts that resolve through the system resolver do
-/// (desktop, daemon); a host that supplies its own DNS servers has no port for
-/// them in this engine yet and leaves it off (mobile). The walk never runs
-/// while Tor is enabled, whatever this says. Returns the state now in force.
+/// switches it on — every host with a resolver does. The walk never runs while
+/// Tor is enabled, whatever this says, and never asks a public server: only the
+/// resolvers the device is configured with (#809). Returns the state now in
+/// force.
 pub fn set_dns_discovery(on: bool) -> bool {
     myotis_net::el::dnsdisco::set_enabled(on);
     myotis_net::el::dnsdisco::is_enabled()
+}
+
+/// A host's TXT lookups: BLOCKING (the FFI-portable shape), `name` → the texts
+/// of its TXT records (empty when it has none), `None` when the resolver
+/// refused or the lookup failed. The engine never re-asks another server.
+pub type TxtLookupFn = Arc<dyn Fn(String) -> Option<Vec<String>> + Send + Sync>;
+
+/// How long one host lookup may take. The host bounds its own query; this is
+/// the backstop for a host that does not (a lost callback, a stuck platform
+/// API), so one lookup can never hold the walk past its deadline or pin a
+/// blocking thread for good. A lookup that overruns keeps running on its
+/// thread — `spawn_blocking` work cannot be cancelled — but the walk moves on
+/// and treats it as refused.
+const HOST_TXT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// [`TxtLookupFn`] as the walk's async [`TxtLookup`]: the blocking call runs on
+/// a blocking thread, never on a runtime worker, under [`HOST_TXT_TIMEOUT`].
+struct HostTxt(TxtLookupFn);
+
+impl myotis_net::el::dnsdisco::TxtLookup for HostTxt {
+    fn txt<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<String>, String>> + Send + 'a>,
+    > {
+        let f = Arc::clone(&self.0);
+        let name = name.to_string();
+        Box::pin(async move {
+            let call = tokio::task::spawn_blocking(move || f(name));
+            match tokio::time::timeout(HOST_TXT_TIMEOUT, call).await {
+                Ok(Ok(Some(records))) => Ok(records),
+                Ok(Ok(None)) => Err("the host's TXT lookup failed".to_string()),
+                // The workspace aborts on panic, so this is the runtime's own
+                // refusal (a shut-down runtime), not a host fault.
+                Ok(Err(e)) => Err(format!("the host's TXT lookup could not run: {e}")),
+                Err(_) => Err("the host's TXT lookup did not answer in time".to_string()),
+            }
+        })
+    }
+}
+
+/// `nativeSetDnsTxtLookup` (#809): hand the engine the host's own TXT lookups
+/// (Android's `DnsResolver.rawQuery`, iOS's `DNSServiceQueryRecord`), or take
+/// them back with `None`. Supplying one also allows DNS discovery — the host
+/// that implements the port wants the walk, and the port is the only way its
+/// resolver settings (Private DNS, VPN, per-app rules) are honoured. Without
+/// one, a walk falls back to the system's configured servers where the platform
+/// has them (desktop) and is unavailable, with a warning, where it doesn't.
+/// Process-global, like the switch. Returns the state now in force.
+pub fn set_dns_txt_lookup(lookup: Option<TxtLookupFn>) -> bool {
+    match lookup {
+        Some(f) => {
+            myotis_net::el::dnsdisco::set_host_lookup(Some(Arc::new(HostTxt(f))));
+            myotis_net::el::dnsdisco::set_enabled(true);
+        }
+        None => myotis_net::el::dnsdisco::set_host_lookup(None),
+    }
+    myotis_net::el::dnsdisco::is_enabled()
+}
+
+/// Why DNS discovery is unavailable right now — the resolver answers no TXT,
+/// or there is no resolver at all — or `None` while it works. Engine-wide (the
+/// resolver is), shown by the hosts as a warning; the walk itself carries on
+/// with bootnodes and discv4 regardless.
+pub fn dns_discovery_unavailable() -> Option<String> {
+    myotis_net::el::dnsdisco::unavailable()
 }
 
 /// `nativeCreate`: allocate a handle for a hosted network (mainnet, gnosis,
@@ -4234,6 +4301,16 @@ fn status_object(
     // LC hunt engaged (starved of light-client servers) — drives the hosts'
     // hunt banner on the Status screen.
     obj.insert("lcHunting".into(), s.hunting.into());
+    // #809: why EIP-1459 DNS discovery cannot run (the resolver refuses TXT, or
+    // there is none), or null while it works. ENGINE-wide — the resolver is —
+    // and never a reason to stop: bootnodes and discv4 carry on. A string, so a
+    // host shows the reason instead of guessing one.
+    obj.insert(
+        "dnsDiscovery".into(),
+        crate::host::dns_discovery_unavailable()
+            .map(serde_json::Value::from)
+            .unwrap_or(serde_json::Value::Null),
+    );
     // Weak-subjectivity bound (periods) the engine enforces. While beaconState
     // is STALE_ANCHOR, currentPeriod is the refused anchor's period, so
     // targetPeriod - currentPeriod is the anchor age judged against this.
@@ -4335,12 +4412,54 @@ const NOT_STARTED_FALLBACK: &str = concat!(
     r#""finalizedBlockNumber":0,"executionBlockNumber":0,"elHunting":false,"#,
     r#""peerHeaderRequests":0,"peerHeaderRequestsServed":0,"#,
     r#""peerBodyRequests":0,"peerBodyRequestsServed":0,"upgradeAdvisory":null,"checkpointAlarm":null,"#,
-    r#""dataUsage":null,"networkMetering":"UNKNOWN"}"#,
+    r#""dataUsage":null,"networkMetering":"UNKNOWN","dnsDiscovery":null}"#,
 );
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- the host's TXT lookup (#809) -------------------------------------
+
+    /// The walk's shape for the host port: an answer crosses, an empty answer is
+    /// not a refusal, and a host that says no is one.
+    #[tokio::test]
+    async fn a_host_lookup_answers_emptily_or_refuses() {
+        use myotis_net::el::dnsdisco::TxtLookup;
+        let answers: TxtLookupFn = Arc::new(|name| Some(vec![format!("enrtree-root:{name}")]));
+        assert_eq!(
+            TxtLookup::txt(&HostTxt(answers), "t.example").await.unwrap(),
+            vec!["enrtree-root:t.example".to_string()]
+        );
+        let empty: TxtLookupFn = Arc::new(|_| Some(Vec::new()));
+        assert_eq!(
+            TxtLookup::txt(&HostTxt(empty), "t.example").await.unwrap(),
+            Vec::<String>::new()
+        );
+        let refused: TxtLookupFn = Arc::new(|_| None);
+        assert!(TxtLookup::txt(&HostTxt(refused), "t.example").await.is_err());
+    }
+
+    /// A host that never answers is bounded: the port is blocking and a lost
+    /// platform callback would otherwise pin the lookup for the rest of the walk.
+    /// The clock is paused and advanced past the cap rather than waited out; the
+    /// blocking call itself still sleeps for real (the runtime joins it at
+    /// shutdown), so it only sleeps briefly.
+    #[tokio::test(start_paused = true)]
+    async fn a_host_lookup_that_never_answers_is_bounded() {
+        use myotis_net::el::dnsdisco::TxtLookup;
+        let stuck: TxtLookupFn = Arc::new(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Some(vec!["too late".to_string()])
+        });
+        let host = HostTxt(stuck);
+        let (answer, ()) = tokio::join!(TxtLookup::txt(&host, "t.example"), async {
+            tokio::task::yield_now().await; // let the timer register first
+            tokio::time::advance(std::time::Duration::from_secs(11)).await;
+        });
+        let err = answer.expect_err("the cap must fire before the answer");
+        assert_eq!(err, "the host's TXT lookup did not answer in time");
+    }
 
     // ---- the eth_estimateGas transaction object (#509) --------------------
 

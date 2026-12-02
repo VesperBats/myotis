@@ -11,6 +11,7 @@ license = "MIT OR Apache-2.0"
 crate-type = ["cdylib"]
 
 [dependencies]
+libc = "0.2"
 # Linked for its exported C-ABI symbols (capi.rs) — the same seam the iOS
 # cinterop consumes, JSON shapes pinned by the cross-engine golden tests.
 myotis-engine = { path = "../myotis-engine" }

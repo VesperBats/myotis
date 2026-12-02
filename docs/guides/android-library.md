@@ -146,9 +146,12 @@ check(Myotis.isAvailable()) { "no Rust engine on this device" }
 val engine = Myotis.newEngine()           // one per process
 val dataDir = context.filesDir.resolve("myotis").toPath()   // engine-owned private state
 // The library's default ports for this network: the node key and the peer caches
-// under dataDir, the CCIP-Read gateway, and the DNS servers a mobile host must
-// supply (ConnectivityManager's, for EIP-1459 resolution; null on a desktop).
-val defaults = Myotis.defaultPorts(engine, dataDir, dataDir, "mainnet") { activeNetworkDnsServers() }
+// under dataDir, the CCIP-Read gateway, and the DNS TXT lookup a mobile host must
+// supply — DnsResolver.rawQuery, so Private DNS, VPN DNS and per-app rules apply
+// (null on a desktop, where the engine reads the system's resolvers itself).
+// The port refuses with DnsTxtLookup.Refused when the resolver answers no TXT;
+// nothing falls back to a public resolver.
+val defaults = Myotis.defaultPorts(engine, dataDir, dataDir, "mainnet", dnsTxtLookup)
 val config = EngineConfig(
     "mainnet",                            // or "gnosis", "sepolia": engine.availableNetworks()
     0, 0, 0,                              // EL port, discv5 port, rpcPort: the network's defaults

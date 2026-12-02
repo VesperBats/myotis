@@ -70,3 +70,6 @@ myotis-core = { path = "../myotis-core" }
 # The recorded RelayAdapt7702 shield (rust/testdata/evm): its request must parse
 # here exactly as the replay reads it.
 myotis-evm = { path = "../myotis-evm", features = ["fixture"] }
+# `start_paused` for the tests that must not wait real time (the host lookup's
+# 10 s cap); a feature only, no crate of its own.
+tokio = { version = "=1.54.1", features = ["test-util", "macros", "time"] }

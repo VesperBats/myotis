@@ -169,18 +169,18 @@ complete on its own.
   that re-dial is a refusal and a cache strike — while the Java
   `ChainStack.maintainSnapPeers` still does. Aligning the Java twin is the
   owner's call.
-- EIP-1459 in the Rust engine (#539 part 3, `el/dnsdisco.rs`) is desktop-first:
-  the walk runs over the system resolver where a host switched it on
-  (`myotis_set_dns_discovery`: the JVM desktop and daemon, `myotis-rpcd`) and
-  never under Tor. Open: a `DnsServers`-style port taking explicit server IPs
-  would bring it to Android (hickory's `builder_with_config`), and whether a
-  phone should spend the lookups at all; the Node addon exposes no
-  `setDnsDiscovery` yet (nor a Tor switch), so Electron/Node hosts stay off; the walk's lookups are sequential (~330 records per 15 s
+- EIP-1459 in the Rust engine (#539 part 3, `el/dnsdisco.rs`; on every platform
+  since #809): the walk runs over the host's TXT-lookup port where there is one
+  (Android `DnsResolver.rawQuery`, iOS `DNSServiceQueryRecord`) and over the
+  system's configured resolvers where there is not, and never under Tor. Open:
+  the Node addon exposes no Tor switch, so an Electron host walks while Tor runs;
+  the Go engine has no TXT port and stays on its own path; the walk's lookups are sequential (~330 records per 15 s
   walk on the dev host, of trees with far more — random order spreads the
   walks); the seeder restarts with the reader on resume, where the Java twin
   keeps its DNS pool across pause; the Java twin's public DNS fallbacks
-  (`1.1.1.1`/`8.8.8.8`) are left out on purpose (a third party learning the
-  network).
+  (`1.1.1.1`/`8.8.8.8`) are gone since #809 — only the device's own resolvers
+  are asked, so a user's DNS-over-TLS, `dnscrypt-proxy` or Tor `DNSPort` set-up
+  is never routed around.
 - A warm resume's first read on an eth/68-only pool still needs one head
   probe round-trip (eth/69 peers prove at the handshake), but no longer waits
   for the maintainer's first 10 s tick: the pool's start-up prober runs it
@@ -332,3 +332,34 @@ complete on its own.
   connection would carry every request until it closed. It is now closed on
   its first request timeout (`reqresp::demote_stalled_quic`), and the peer is
   redialed TCP first.
+
+## From PR #809 — EIP-1459 discovery through the host's own resolvers
+
+- [ ] **The Node addon's TXT lookup must be called synchronously** (#809
+  review). `set_dns_txt_lookup` in `rust/myotis-node` takes a
+  `Function<String, Option<Vec<String>>>` and blocks a worker thread on it;
+  only the return value is read, so a `Promise` converts to `null` and reads
+  as a refusal. Node has no synchronous DNS API (`dns.resolveTxt` is
+  promise-based), so a real Electron host cannot implement the port without
+  a `spawnSync` helper or an `Atomics.wait` wrapper. Options: await a
+  `Promise`-returning function inside the callback (napi-rs
+  `ThreadsafeFunction` with a `Promise<T>` return, and a second wait), or
+  document the `spawnSync` shape in the desktop host's docs. The lookup is
+  documented as synchronous today, so nothing is silently dropped — an
+  async function is just useless.
+- [ ] **The Go engine has no `DnsTxtLookup` port** (#809 review). Its c-shared
+  export of `myotis_set_dns_txt_lookup` records the registration and reports
+  the state in force (satisfying the C header and
+  `go/scripts/check_capi_symbols.sh`), but never calls back: the Go sweep
+  reads the system's configured resolvers in-process. Fine while Go is a
+  desktop-only engine; if it is ever offered where Private DNS / VPN DNS
+  must be honoured (Android), it needs the callback and a blocking JNA
+  `Callback` marshalled onto the Go side. `GoMyotisEngine` warns when it is
+  handed a port, so a host is not left believing its lookups are consulted.
+- [ ] **No unit test for `ChainStack.noteDnsOutcome`** (#809 review). The rule
+  (one warning per distinct reason, cleared only by a walk that found ENRs)
+  is tested on the resolver side (`DnsEnrResolverTreeTest`, and the Rust
+  twin's `the_warning_is_one_per_walk_and_does_not_flicker_between_trees`),
+  but `ChainStack` has no harness that builds one, so the three lines that
+  log remain uncovered. Worth a small constructor seam if a second stack
+  field ever needs a unit test.

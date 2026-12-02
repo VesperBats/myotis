@@ -21,24 +21,31 @@
 //! another chain never costs a dial — the point of #539), and the eth Status
 //! check at the handshake stays the authority.
 //!
-//! Where it runs. Only on hosts that allow DNS ([`set_enabled`]: the JVM
-//! desktop and daemon, which resolve through the system resolver; a mobile
-//! host supplies its own DNS servers and the engine has no port for those yet,
-//! so it stays off there) and never under Tor (`el::tor`): a system-resolver
-//! query for `all.mainnet.ethdisco.net` tells the local resolver which network
-//! this node is on, which is what Tor is switched on to hide. The walk is
-//! bounded (lookups, depth, deadline) and its order random, so a tree larger
-//! than one walk's budget is seen in a different part each time. Its result is
-//! a pool of candidates the peer pool dials from in small batches while below
-//! target, and the walk is repeated every few minutes while the pool stays
-//! short.
+//! Where it runs. On every platform, and only through the resolvers the user's
+//! SYSTEM is configured with — never a public fallback (`1.1.1.1`, `8.8.8.8`),
+//! so a walk never asks a server the user did not authorize on the device
+//! (#809). The lookups come from the host, through the `DnsTxtLookup` port
+//! ([`set_host_lookup`]: Android's `DnsResolver.rawQuery`, iOS's
+//! `DNSServiceQueryRecord`), which honours Private DNS, VPN DNS and per-app
+//! network rules; a host that supplies no lookup falls back to [`SystemResolver`]
+//! (the desktop's configured servers, which is the whole of its configuration),
+//! and a host with neither gets no walk and a single warning. A resolver that
+//! refuses TXT queries is respected, never routed around: no answer means no
+//! walk ([`unavailable`] is the host-visible half, once). And never under Tor
+//! (`el::tor`): a resolver query for `all.mainnet.ethdisco.net` tells the local
+//! resolver which network this node is on, which is what Tor is switched on to
+//! hide. The walk is bounded (lookups, depth, deadline) and its order random,
+//! so a tree larger than one walk's budget is seen in a different part each
+//! time. Its result is a pool of candidates the peer pool dials from in small
+//! batches while below target, and the walk is repeated every few minutes while
+//! the pool stays short.
 
 use std::collections::HashSet;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use discv5::enr::{CombinedKey, Enr, EnrPublicKey};
@@ -54,15 +61,114 @@ use crate::el::pool::Enode;
 // ---------------------------------------------------------------------------
 
 /// Process-wide: whether the host allows DNS discovery (default off; the
-/// hosts that resolve through the system resolver switch it on —
-/// `myotis_set_dns_discovery`).
+/// hosts switch it on — `myotis_set_dns_discovery`).
 static ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Process-wide: the host's own TXT lookups ([`set_host_lookup`]). Present on
+/// the hosts whose OS lookup API is the only way to honour the user's resolver
+/// settings (Android, iOS); absent on desktop, where [`SystemResolver`] reads
+/// the configured servers itself.
+static HOST_LOOKUP: RwLock<Option<Arc<dyn TxtLookup>>> = RwLock::new(None);
+
+/// Engine-wide, said ONCE per outage: why DNS discovery cannot run (no
+/// resolver at all, or the resolver refuses TXT). Host-visible
+/// ([`unavailable`] → the status), cleared by the next walk that gets a
+/// verified root. An outage is a property of the resolver, not of a network.
+static UNAVAILABLE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn unavailable_slot() -> &'static Mutex<Option<String>> {
+    UNAVAILABLE.get_or_init(|| Mutex::new(None))
+}
+
+/// What a mobile build says when the host registered no lookup: hickory is not
+/// compiled in there, so there is no second way to the resolver. One text, used
+/// by both the switch and the walk, so the reason cannot be reported twice.
+const NO_RESOLVER: &str = "this host supplies no DNS TXT lookup, and this platform has no \
+                            system resolver configuration to read";
+
+/// Why DNS discovery is unavailable right now — `None` while it works or was
+/// never started. The hosts show it (the reason is the engine's, the wording
+/// theirs).
+pub fn unavailable() -> Option<String> {
+    unavailable_slot().lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Record an outage once (a second, unchanged reason is not logged again) and
+/// hand it to the hosts.
+fn note_unavailable(reason: &str) {
+    let mut slot = unavailable_slot().lock().unwrap_or_else(|e| e.into_inner());
+    if slot.as_deref() != Some(reason) {
+        tracing::warn!("dns discovery unavailable: {reason}");
+        *slot = Some(reason.to_string());
+    }
+}
+
+/// The resolver answered a tree's root again: forget the outage.
+fn clear_unavailable() {
+    let mut slot = unavailable_slot().lock().unwrap_or_else(|e| e.into_inner());
+    if slot.take().is_some() {
+        tracing::info!("dns discovery: available again");
+    }
+}
+
+/// Whether a host performs the TXT lookups itself.
+fn has_host_lookup() -> bool {
+    HOST_LOOKUP.read().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+/// The host's lookups, when it supplied any.
+fn host_lookup() -> Option<Arc<dyn TxtLookup>> {
+    HOST_LOOKUP.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Hand the engine the host's TXT lookups (the `DnsTxtLookup` port), or take
+/// them back with `None`. Process-wide, like the switch: it is the device's
+/// resolver. Supplying a lookup also allows DNS discovery — a host that
+/// implements the port wants the walk. Never routed around a refusal, and
+/// never used under Tor.
+pub fn set_host_lookup(lookup: Option<Arc<dyn TxtLookup>>) {
+    let had = lookup.is_some();
+    let was = {
+        let mut slot = HOST_LOOKUP.write().unwrap_or_else(|e| e.into_inner());
+        let was = slot.is_some();
+        *slot = lookup;
+        was
+    };
+    if had {
+        ENABLED.store(true, Ordering::SeqCst);
+        clear_unavailable();
+        tracing::info!("dns discovery: ENABLED (EIP-1459 trees over the host's TXT lookup)");
+    } else if was {
+        // Only on a change: desktop registers nothing at create, and "is gone"
+        // on every network would read like a fault.
+        tracing::info!("dns discovery: the host's TXT lookup is gone");
+        note_no_resolver();
+    }
+}
+
+/// Say once that this host has no resolver to walk with: no host lookup, and
+/// no system resolver either — which is the mobile builds, where hickory is not
+/// even compiled in ([`SystemResolver::new`]). On desktop a missing host lookup
+/// is the normal case and the configured servers are read instead.
+fn note_no_resolver() {
+    if has_host_lookup() || !cfg!(any(target_os = "android", target_os = "ios")) {
+        return;
+    }
+    note_unavailable(&format!("no DNS resolver to walk with: {NO_RESOLVER}"));
+}
+
+/// A walk error without its leading `domain: ` — the reason is the resolver's,
+/// so the status reads the same whichever tree hit it.
+fn without_domain(e: &str) -> &str {
+    e.split_once(": ").map_or(e, |(_, rest)| rest)
+}
 
 /// Allow or forbid DNS discovery for every network this process runs.
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::SeqCst);
     if on {
         tracing::info!("dns discovery: ENABLED (EIP-1459 trees over the system resolver)");
+        note_no_resolver();
     } else {
         tracing::info!("dns discovery: disabled");
     }
@@ -569,23 +675,17 @@ impl SystemResolver {
     /// discovery is simply unavailable and says so once.
     ///
     /// Always `Err` on Android and iOS, where hickory is not even a dependency
-    /// (Cargo.toml). Neither host walks a tree through the system resolver (the
-    /// Android app supplies its own DNS servers, which turns the walk off in
-    /// `RustMyotisEngine`; iOS never turns it on), but an embedding app with no
-    /// `DnsServers` port reaches here on Android. hickory 0.26 reads Android's
-    /// configuration over JNI through `ndk_context::android_context()`, which
-    /// PANICS when no host registered a context, and nothing here does, so under
-    /// the release profile's `panic = "abort"` it would kill the app; 0.25 found
-    /// no `/etc/resolv.conf` (gone since Oreo, see `reqresp.rs`) and returned
+    /// (Cargo.toml) and the host's own lookup ([`set_host_lookup`]) is the way
+    /// in. hickory 0.26 reads Android's configuration over JNI through
+    /// `ndk_context::android_context()`, which PANICS when no host registered a
+    /// context, and nothing here does, so under the release profile's
+    /// `panic = "abort"` it would kill the app; 0.25 found no
+    /// `/etc/resolv.conf` (gone since Oreo, see `reqresp.rs`) and returned
     /// `Err`. iOS has no `SCDynamicStore`, which 0.26 reads on Apple targets.
     pub fn new() -> Result<SystemResolver, String> {
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
-            Err(
-                "system resolver: not used on Android or iOS (the engine takes no host \
-                 DNS servers yet, so EIP-1459 discovery stays off here)"
-                    .to_string(),
-            )
+            Err(NO_RESOLVER.to_string())
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
@@ -668,8 +768,11 @@ pub const DNS_DIAL_BATCH: usize = 10;
 /// the DHT walk too — the discv4-independent source #414 and #422 lacked.
 pub const DNS_PROBE_MAX: usize = 32;
 
-/// Where a walk's TXT lookups go: the system resolver, built fresh per walk so
-/// a changed network configuration is picked up, or a fixed one (tests).
+/// Where a walk's TXT lookups go: the system's configured resolvers — through
+/// the host's port when it supplied one (the only way Private DNS, VPN DNS and
+/// per-app rules are honoured), else through [`SystemResolver`], freshly built
+/// per walk so a changed network configuration is picked up — or a fixed one
+/// (tests).
 pub enum ResolverSource {
     System,
     Fixed(Arc<dyn TxtLookup>),
@@ -681,8 +784,6 @@ struct SeedState {
     cursor: usize,
     last_walk: Option<tokio::time::Instant>,
     walking: bool,
-    /// The system resolver was found unusable (no configuration): said once.
-    resolver_unavailable: bool,
 }
 
 /// The network's trees, the filter that judges their leaves, and the
@@ -775,21 +876,27 @@ impl DnsSeeder {
 
     async fn walk_all(&self, probe: Option<&tokio::sync::mpsc::Sender<SocketAddr>>) -> usize {
         let system;
+        let host;
         let resolver: &dyn TxtLookup = match &self.source {
             ResolverSource::Fixed(r) => r.as_ref(),
-            ResolverSource::System => match SystemResolver::new() {
-                Ok(r) => {
-                    system = r;
-                    &system
+            // The host's own lookups first: on a phone they are the only way the
+            // user's resolver (Private DNS, VPN, per-app rules) is honoured.
+            ResolverSource::System => match host_lookup() {
+                Some(r) => {
+                    host = r;
+                    host.as_ref()
                 }
-                Err(e) => {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if !st.resolver_unavailable {
-                        st.resolver_unavailable = true;
-                        tracing::warn!("dns discovery unavailable on this host: {e}");
+                None => match SystemResolver::new() {
+                    Ok(r) => {
+                        system = r;
+                        &system
                     }
-                    return 0;
-                }
+                    Err(e) => {
+                        // No resolver to ask: no walk, one warning, no fallback.
+                        note_unavailable(&format!("no DNS resolver to walk with: {e}"));
+                        return 0;
+                    }
+                },
             },
         };
         let now_secs = std::time::SystemTime::now()
@@ -798,6 +905,10 @@ impl DnsSeeder {
             .unwrap_or(0);
         let mut found = 0usize;
         let mut endpoints: Vec<SocketAddr> = Vec::new();
+        // The walk's failures, reduced to one reason: they are the resolver's, not
+        // the tree's, so the status must not flicker between per-domain texts.
+        let mut failure: Option<String> = None;
+        let mut walked = false;
         for url in &self.urls {
             // The policy is read again before every lookup: a walk that Tor
             // (or the host) overtakes stops there, with what it has.
@@ -805,10 +916,17 @@ impl DnsSeeder {
             let report = match walk(resolver, url, self.limits, &self.filter, now_secs, &forbidden).await {
                 Ok(r) => r,
                 Err(e) => {
+                    // A root that is missing, unverifiable, or refused: no walk,
+                    // and the hosts hear once why (see below). Nothing else is
+                    // asked: the resolver in front of us answered.
                     tracing::warn!("dns tree: {e}");
+                    failure.get_or_insert_with(|| {
+                        format!("the DNS resolver did not answer the tree: {}", without_domain(&e))
+                    });
                     continue;
                 }
             };
+            walked = true;
             if report.cut_short && report.lookups == 0 {
                 // Stopped before it asked for anything below the root — or for
                 // the root itself: nothing was walked, so nothing is merged.
@@ -847,6 +965,15 @@ impl DnsSeeder {
                 tracing::info!("dns tree walk stopped: the policy changed while it ran");
                 break;
             }
+        }
+        // One verdict for the whole walk, not one per tree: the first failure
+        // stands for all of it (so a sibling that works does not clear it, and a
+        // second failing tree does not add a second warning), and only a walk in
+        // which no tree fails clears it.
+        match failure {
+            Some(reason) => note_unavailable(&reason),
+            None if walked => clear_unavailable(),
+            None => {}
         }
         if let Some(probe) = probe {
             shuffle(&mut endpoints);
@@ -929,6 +1056,11 @@ pub fn merge_candidates(held: Vec<Enode>, fresh: &[Enode]) -> (Vec<Enode>, usize
 
 #[cfg(test)]
 mod tests {
+    // The global lock is a std `Mutex` (the state it guards is not async) and the
+    // tests run on tokio's current-thread runtime, where holding it across an
+    // await cannot deadlock — it only makes the tests that walk take turns.
+    #![allow(clippy::await_holding_lock)]
+
     use super::*;
     use myotis_core::nodekey::NodeKey;
     use std::collections::HashMap;
@@ -1408,6 +1540,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_walk_fills_the_pool_and_probes_the_endpoints() {
+        let _globals = globals();
         use crate::el::enrfilter::eth_entry_rlp;
         let signer = key(9);
         let ours = eth_entry_rlp([1, 2, 3, 4], 0);
@@ -1444,6 +1577,184 @@ mod tests {
         }
     }
 
+    /// A host lookup over a fixed zone that says how often it was asked and can
+    /// refuse TXT outright (a Tor `DNSPort`, a filter, a captive portal).
+    struct HostLookup {
+        zone: Zone,
+        calls: std::sync::atomic::AtomicUsize,
+        refuse: bool,
+    }
+
+    impl TxtLookup for HostLookup {
+        fn txt<'a>(
+            &'a self,
+            name: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.refuse {
+                return Box::pin(async move { Err("refused: no TXT".to_string()) });
+            }
+            TxtLookup::txt(&self.zone, name)
+        }
+    }
+
+    /// The globals are process-wide, so the tests that touch them reset first.
+    fn reset_globals() {
+        *HOST_LOOKUP.write().unwrap() = None;
+        *unavailable_slot().lock().unwrap() = None;
+    }
+
+    /// Serializes the tests that walk through a seeder: every walk writes the
+    /// process-global warning slot (set on a failure, cleared on a clean walk),
+    /// and the harness runs tests concurrently — without this, one test's
+    /// assertion can read a sibling's verdict. The walks that call `walk`
+    /// directly touch nothing global and need no guard.
+    fn globals() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// #809: the host's lookup is what a walk asks, and a resolver that refuses
+    /// TXT is respected — no other server is tried, and the refusal is a status
+    /// the hosts get once.
+    #[tokio::test]
+    async fn a_host_lookup_is_asked_and_a_refusal_means_no_walk_and_a_warning() {
+        let _globals = globals();
+        reset_globals();
+        let signer = key(9);
+        let leaf = record(&key(51), "10.0.0.51".parse().unwrap(), Some(30303), None, None);
+        let (zone, url) = make_zone(&signer, "host.test", &label_of(&leaf), &[leaf.as_str()]);
+        let url_text = format!("enrtree://{}@{}", base32_encode(&myotis_core::nodekey::compress_public_key(&signer.public_key_bytes()).unwrap()), url.domain);
+        let seeder = DnsSeeder::with_source(
+            &[url_text],
+            filter(),
+            ResolverSource::System,
+            WalkLimits::default(),
+            Box::new(|| true),
+        )
+        .unwrap();
+
+        // Answering: the walk runs over the port and nothing is reported.
+        let answering = Arc::new(HostLookup { zone, calls: Default::default(), refuse: false });
+        set_host_lookup(Some(Arc::clone(&answering) as Arc<dyn TxtLookup>));
+        assert_eq!(seeder.walk_once(None).await, 1);
+        assert!(answering.calls.load(std::sync::atomic::Ordering::SeqCst) >= 2, "the root and the leaf");
+        assert_eq!(unavailable(), None);
+
+        // Refusing: the root is asked once of the host, the walk stops there, and
+        // the hosts are told why. Nothing else is consulted.
+        let refusing = Arc::new(HostLookup { zone: Zone(HashMap::new()), calls: Default::default(), refuse: true });
+        set_host_lookup(Some(Arc::clone(&refusing) as Arc<dyn TxtLookup>));
+        assert_eq!(seeder.walk_once(None).await, 0);
+        assert_eq!(refusing.calls.load(std::sync::atomic::Ordering::SeqCst), 1, "one root query only");
+        let warning = unavailable().expect("the refusal is reported");
+        assert!(warning.contains("refused"), "{warning}");
+
+        // A later answer clears it.
+        set_host_lookup(Some(Arc::new(HostLookup { zone: answering.zone.clone_zone(), calls: Default::default(), refuse: false })
+            as Arc<dyn TxtLookup>));
+        assert_eq!(seeder.walk_once(None).await, 1);
+        assert_eq!(unavailable(), None);
+        reset_globals();
+    }
+
+    /// One broken tree among working ones must not make the status flicker: the
+    /// failure is reduced to one resolver-level reason (the domain prefix goes),
+    /// the first one stands for the whole walk, and only a walk in which no tree
+    /// fails clears it.
+    #[tokio::test]
+    async fn the_warning_is_one_per_walk_and_does_not_flicker_between_trees() {
+        let _globals = globals();
+        reset_globals();
+        let signer = key(9);
+        let leaf = record(&key(61), "10.0.0.61".parse().unwrap(), Some(30303), None, None);
+        let (zone, good) = make_zone(&signer, "host.test", &label_of(&leaf), &[leaf.as_str()]);
+        let (_, broken) = make_zone(&signer, "broken.test", &label_of(&leaf), &[leaf.as_str()]);
+        let key32 = base32_encode(&myotis_core::nodekey::compress_public_key(&signer.public_key_bytes()).unwrap());
+        // Both trees point at the one zone, so the "broken" domain's root is
+        // missing while the other tree walks — a sibling that works.
+        let urls = [
+            format!("enrtree://{key32}@{}", good.domain),
+            format!("enrtree://{key32}@{}", broken.domain),
+        ];
+        let seeder = DnsSeeder::with_source(
+            &urls,
+            filter(),
+            ResolverSource::System,
+            WalkLimits::default(),
+            Box::new(|| true),
+        )
+        .unwrap();
+        set_host_lookup(Some(Arc::new(HostLookup { zone, calls: Default::default(), refuse: false }) as Arc<dyn TxtLookup>));
+
+        // The working tree is walked, and the status names the reason without the
+        // domain it came from.
+        assert_eq!(seeder.walk_once(None).await, 1);
+        let first = unavailable().expect("the broken tree is reported");
+        assert!(first.contains("no enrtree-root TXT record"), "{first}");
+        assert!(!first.contains(".test"), "the domain prefix must be gone: {first}");
+
+        // A second walk, same shape: one reason, unchanged text.
+        assert_eq!(seeder.walk_once(None).await, 1);
+        assert_eq!(unavailable().as_deref(), Some(first.as_str()));
+
+        // Every tree working now: cleared.
+        let only_good = DnsSeeder::with_source(
+            &[format!("enrtree://{key32}@{}", good.domain)],
+            filter(),
+            ResolverSource::System,
+            WalkLimits::default(),
+            Box::new(|| true),
+        )
+        .unwrap();
+        assert_eq!(only_good.walk_once(None).await, 1);
+        assert_eq!(unavailable(), None);
+        reset_globals();
+    }
+
+    /// Tor hides the network from a system resolver, so a walk under it asks
+    /// nothing — the host lookup included, which is the one a mobile host
+    /// supplies and would otherwise answer through the clearnet.
+    #[cfg(feature = "tor")]
+    #[tokio::test]
+    async fn no_host_lookup_under_tor() {
+        let _globals = globals();
+        reset_globals();
+        let signer = key(9);
+        let leaf = record(&key(71), "10.0.0.71".parse().unwrap(), Some(30303), None, None);
+        let (zone, url) = make_zone(&signer, "tor.test", &label_of(&leaf), &[leaf.as_str()]);
+        let url_text = format!("enrtree://{}@{}", base32_encode(&myotis_core::nodekey::compress_public_key(&signer.public_key_bytes()).unwrap()), url.domain);
+        let seeder = DnsSeeder::with_source(
+            &[url_text],
+            filter(),
+            ResolverSource::System,
+            WalkLimits::default(),
+            // The pool's own policy: the switches, Tor read live.
+            Box::new(allowed),
+        )
+        .unwrap();
+        let host = Arc::new(HostLookup { zone, calls: Default::default(), refuse: false });
+        set_host_lookup(Some(Arc::clone(&host) as Arc<dyn TxtLookup>));
+
+        crate::el::tor::set_enabled(true);
+        assert_eq!(seeder.walk_once(None).await, 0);
+        assert_eq!(host.calls.load(std::sync::atomic::Ordering::SeqCst), 0, "not even the root");
+
+        // With Tor off again the same walk asks and finds.
+        crate::el::tor::set_enabled(false);
+        assert_eq!(seeder.walk_once(None).await, 1);
+        assert!(host.calls.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        assert_eq!(unavailable(), None);
+        reset_globals();
+    }
+
+    /// A zone for tests that needs to be shared with a second resolver.
+    impl Zone {
+        fn clone_zone(&self) -> Zone {
+            Zone(self.0.clone())
+        }
+    }
+
     /// A resolver that never answers, and says when it was asked.
     struct Stall(Arc<std::sync::atomic::AtomicBool>);
 
@@ -1459,6 +1770,7 @@ mod tests {
 
     #[tokio::test]
     async fn no_query_leaves_once_the_policy_has_turned_not_even_the_root() {
+        let _globals = globals();
         let deadline = std::time::Duration::from_secs(2);
         // A walk told to stop before it starts asks the resolver nothing — a
         // Stall resolver would hang it if it asked for the root.
@@ -1502,6 +1814,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_walk_cut_short_releases_its_claim() {
+        let _globals = globals();
         // The pool stopping aborts a walk in flight: the claim must go with
         // it, or a seeder outliving the task could never walk again.
         let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));

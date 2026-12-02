@@ -126,13 +126,12 @@ getrandom = "=0.4.3"
 # plus a feature, because tor-rtcompat silently prefers native-tls whenever both
 # are on. `static-sqlite` (Android only) bundles SQLite for Arti's directory
 # cache: the NDK has no libsqlite3 to link and apps may not load the platform's.
-# Not on mobile: neither host walks a tree through the system resolver, and
-# hickory 0.26's Android configuration reader goes through
+# Not on mobile: hickory 0.26's Android configuration reader goes through
 # ndk_context::android_context(), which panics (an abort under the release
-# profile) when no host registered a context. Gated here so it is not in the
-# Android or iOS graph at all, nor its second `jni` and `ndk-context`
-# (`SystemResolver` refuses there). A walk on Android through a DnsServers port
-# lifts this gate with whatever builds the resolver from explicit servers.
+# profile) when no host registered a context, so the mobile builds walk through
+# the host's DnsTxtLookup port instead (#809) and `SystemResolver` refuses there
+# with a reason the status shows. Gated here so it, and its second `jni` and
+# `ndk-context`, stay out of the Android and iOS graph entirely.
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 # The EIP-1459 DNS tree walk (#539, part 3): TXT lookups over the system
 # resolver. 0.26.3 for the 0.26.2 security release (DNS response parsing,

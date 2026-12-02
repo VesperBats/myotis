@@ -201,6 +201,8 @@ public class CommandHandler {
                 // The checkpoint table's alarm (rule D1), or null: mirrored by myotis_status.
                 + ",\"checkpointAlarm\":" + (s.checkpointAlarm() == null ? "null"
                         : "\"" + escapeJson(s.checkpointAlarm()) + "\"")
+                + ",\"dnsDiscovery\":" + (s.dnsDiscoveryWarning() == null ? "null"
+                        : "\"" + escapeJson(s.dnsDiscoveryWarning()) + "\"")
                 + ",\"upgradeAdvisory\":" + buildUpgradeAdvisoryJson(s.upgradeAdvisory()) + "}";
     }
 

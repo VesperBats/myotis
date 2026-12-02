@@ -479,7 +479,8 @@ final class RustChainHandle implements ChainHandle, NodeStatusReads, io.myotis.a
             UpgradeAdvisory upgradeAdvisory,
             DataUsage dataUsage,
             NetworkMetering networkMetering,
-            String checkpointAlarm) {
+            String checkpointAlarm,
+            String dnsDiscoveryWarning) {
 
         /** {@code beaconState} tolerant of a NEWER .so than this wrapper: an
          *  unrecognized value maps to STARTING (not-ready, fail closed) instead of
@@ -543,7 +544,10 @@ final class RustChainHandle implements ChainHandle, NodeStatusReads, io.myotis.a
                         meteringOf(o.get("networkMetering")),
                         // ABI >= 60: the checkpoint table's alarm, a string or null.
                         // Anything else is no alarm the engine raised: null.
-                        alarmOf(o.get("checkpointAlarm")));
+                        alarmOf(o.get("checkpointAlarm")),
+                        // ABI >= 64: why DNS discovery cannot run, or null. Any
+                        // non-string is "no warning" — display-only either way.
+                        alarmOf(o.get("dnsDiscovery")));
             } catch (RuntimeException e) {
                 throw new EngineException(
                         "malformed status JSON from the Rust engine: " + e.getMessage(), e);
@@ -553,7 +557,7 @@ final class RustChainHandle implements ChainHandle, NodeStatusReads, io.myotis.a
         static ParsedStatus notRunning() {
             return new ParsedStatus(false, false, false, BeaconState.STARTING, false, 0L, 0L, 0L,
                     0L, 0L, 0, 0, -1L, 0, 0, 0, 0, 0, 0, 0, 0L, 0L, 0L, 0L, 0L, 0L, false, false, 0L, null,
-                    DataUsage.NONE, NetworkMetering.UNKNOWN, null);
+                    DataUsage.NONE, NetworkMetering.UNKNOWN, null, null);
         }
 
         /** The status JSON's {@code checkpointAlarm}: its text, or null when absent, null
@@ -726,7 +730,8 @@ final class RustChainHandle implements ChainHandle, NodeStatusReads, io.myotis.a
                 s.upgradeAdvisory(),
                 s.dataUsage(),
                 s.networkMetering(),
-                s.checkpointAlarm());
+                s.checkpointAlarm(),
+                s.dnsDiscoveryWarning());
     }
 
     @Override

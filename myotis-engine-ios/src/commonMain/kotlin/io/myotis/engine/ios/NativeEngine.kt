@@ -27,6 +27,16 @@ internal interface NativeEngine {
     /** `myotis_set_stale_anchor_policy` (ABI >= 59): 0 ask, 1 checkpoint, 2 continue. */
     fun setStaleAnchorPolicy(handle: Long, policy: Int): Boolean
     fun statusJson(handle: Long): String
+    /**
+     * `myotis_set_dns_txt_lookup` with [owner] as the opaque `user_data`, or take the
+     * lookup back with null. Supplying one also allows DNS discovery (EIP-1459, #809).
+     * Process-global: [owner] must stay alive while it is registered.
+     */
+    fun setDnsTxtLookup(owner: TxtLookupOwner?): Boolean
+
+    /** `myotis_set_dns_discovery` — allow or forbid the EIP-1459 walk (process-global). */
+    fun setDnsDiscovery(on: Boolean): Boolean
+
     /** `myotis_set_network_metering` (0 unknown, 1 unmetered, 2 metered); false for another code. */
     fun setNetworkMetering(code: Int): Boolean
     /** `myotis_network_metering`. */

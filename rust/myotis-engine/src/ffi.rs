@@ -20,6 +20,8 @@
 //! (`uniffi::setup_scaffolding!()` lives in lib.rs — the macro must run at the
 //! crate root because `#[uniffi::export]` resolves its `UniFfiTag` there.)
 
+use std::sync::Arc;
+
 /// ABI handshake: installs the ring-buffer tracing subscriber (idempotent) and
 /// returns the compiled-in [`crate::ABI_VERSION`]. UniFFI's checksum validation
 /// already guarantees signature compatibility; this coarse version remains for
@@ -105,6 +107,31 @@ pub fn set_tor_storage_dirs(state_dir: String, cache_dir: String) -> bool {
 #[uniffi::export]
 pub fn set_dns_discovery(on: bool) -> bool {
     crate::host::set_dns_discovery(on)
+}
+
+/// The host's own TXT lookups for the EIP-1459 walk (#809), implemented over
+/// the OS lookup API that honours the user's resolver settings (Android:
+/// `DnsResolver.rawQuery`). The JVM desktop leaves it unset — it has a system
+/// resolver configuration the engine reads itself.
+#[uniffi::export(with_foreign)]
+pub trait DnsTxtLookup: Send + Sync {
+    /// The TXT records at `name`, each its segments concatenated (empty when the
+    /// name has none), or `None` when the resolver refused the query or it
+    /// failed. A refusal is respected: the engine asks no other server.
+    fn txt(&self, name: String) -> Option<Vec<String>>;
+}
+
+/// Hand the engine the host's TXT lookups, or take them back with `None` —
+/// which leaves the walk to the system's configured servers where the platform
+/// has them (desktop) and unavailable where it doesn't. Supplying one also
+/// allows DNS discovery. Process-global, not per-handle: it is the device's
+/// resolver. Returns the state now in force.
+#[uniffi::export]
+pub fn set_dns_txt_lookup(lookup: Option<Arc<dyn DnsTxtLookup>>) -> bool {
+    match lookup {
+        Some(l) => crate::host::set_dns_txt_lookup(Some(Arc::new(move |name: String| l.txt(name)))),
+        None => crate::host::set_dns_txt_lookup(None),
+    }
 }
 
 /// The host's word on the device's current network, for the data-usage

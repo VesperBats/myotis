@@ -21,6 +21,17 @@ its trust anchors and release checks.
 
 ### Added
 
+- EIP-1459 DNS discovery on every platform (#809). The engine walks the ENR
+  trees through the host's own DNS TXT lookup — `DnsResolver.rawQuery` on
+  Android, `DNSServiceQueryRecord` on iOS — so Private DNS, VPN DNS and
+  per-app network rules apply; on the desktop, where there is no such port,
+  it reads the system's resolver configuration itself. Only the resolvers the
+  device is configured with are ever asked: the public fallbacks
+  (`1.1.1.1`/`8.8.8.8`) are gone from the Java engine, so a
+  DNS-over-TLS/`dnscrypt-proxy`/Tor `DNSPort` set-up is not routed around. A
+  resolver that answers no TXT is respected — discovery stays off, the reason
+  is logged once and reported as the status JSON's `dnsDiscovery` (shown by
+  the apps) — and the walk still stays off under Tor.
 - Logs and activity touches carry their block's timestamp (#940). Every log
   of `eth_getLogs` and of a receipt (`eth_getTransactionReceipt`,
   `eth_getBlockReceipts`) has `blockTimestamp` (a hex quantity, after
@@ -41,11 +52,20 @@ its trust anchors and release checks.
 
 ### Changed
 
-- Engine ABI 63 (0.1.25 shipped 62): `blockTimestamp` on logs and activity
+- Engine ABI 64 (0.1.25 shipped 62): the host's TXT lookup
+  (`set_dns_txt_lookup`, `myotis_set_dns_txt_lookup`) and the status JSON's
+  `dnsDiscovery` reason (#809); ABI 63's `blockTimestamp` on logs and activity
   touches (#940).
 - The log index's snapshot is written as MLIX v4 once a log in it carries a
   timestamp; v1-v3 files still load. An engine before ABI 63 does not load a
   v4 file (it re-indexes).
+- **Breaking for embedders of the engine libraries** (#809): a host that wants
+  its own resolver asked (Android, iOS) now hands the engine a
+  `DnsTxtLookup` port — `EnginePorts` gains a `dnsTxtLookup` component, and
+  `DnsServers`/`DnsServerProvider` are gone (a host no longer supplies server
+  addresses). `StatusSnapshot` gains `dnsDiscoveryWarning` (the status JSON's
+  `dnsDiscovery`). Recompile against `myotis-api`; a host that supplies no
+  port still walks on the desktop, through the system's configured servers.
 
 ### Fixed
 

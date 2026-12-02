@@ -89,6 +89,35 @@ class MyotisEngine internal constructor(private val native: NativeEngine) {
         }
     }
 
+    /**
+     * Walk the EIP-1459 DNS trees (#809): installs the device's TXT lookup — the
+     * system resolver, so the user's own DNS settings apply — and allows the walk.
+     * Only that resolver is asked, never a public fallback; if it answers no TXT
+     * the engine reports why in the status ([StatusSnapshot.dnsDiscoveryWarning])
+     * once and the walk stays off. Call it before [create]; switch it off under
+     * Tor with [setDnsDiscovery]`(false)`, which is the engine's own rule too.
+     */
+    fun enableDnsDiscovery() {
+        setDnsTxtLookup(systemTxtLookup())
+    }
+
+    /**
+     * Hand the engine the TXT lookup to use instead of the device's (a test
+     * double, a profile's own resolver), or take it back with null. Supplying one
+     * allows the walk as well.
+     *
+     * Returns whether the walk is enabled afterwards. Both natives report the
+     * state in force, not success — taking a lookup back while the walk is
+     * switched off leaves it off, which is not a failure.
+     */
+    fun setDnsTxtLookup(lookup: TxtLookupOwner?): Boolean = native.setDnsTxtLookup(lookup)
+
+    /**
+     * Allow or forbid the walk without touching the installed lookup
+     * (process-wide). Returns the state in force.
+     */
+    fun setDnsDiscovery(on: Boolean): Boolean = native.setDnsDiscovery(on)
+
     /** The metering last set ([NetworkMetering.UNKNOWN] until a host sets one). */
     fun networkMetering(): NetworkMetering =
         NetworkMetering.entries.getOrNull(native.networkMetering()) ?: NetworkMetering.UNKNOWN

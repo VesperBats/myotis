@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -60,25 +61,32 @@ class DnsEnrResolverTreeTest {
         return out;
     }
 
+    /** A second address-bearing mainnet ENR (a different node than {@link #LEAF_ENR}). */
+    private static final String OTHER_ENR =
+            "enr:-KG4QKUnChEU8InNkAxOj6e_KZzebsvUQYJ850DJaEQAygKJb_8Y2Mv5IxDEOacUs0pkVctDN1f8CjrCfG7Vf2leulkIhGV0aDKQjJ9i_gYAAAD__________4JpZIJ2NIJpcIS8RCAQiXNlY3AyNTZrMaEC41NP_bzrL7-rq6KmsQIeTl2Nw9yvIlgEvz-Pjz2dwTmDdGNwgiOVg3VkcIIjlQ";
+
+    /** The label a record must be served under: base32 of its keccak's first 16 bytes. */
+    private static String label(String record) {
+        return DnsEnrResolver.labelOf(record);
+    }
+
     @Test
     void walksBranchAndDecodesTwoLeaves() throws Exception {
         String domain = "tree.example";
         SECP256K1.KeyPair kp = SECP256K1.KeyPair.random();
 
-        String branchHash = "BRANCH1";
-        String leafHash1 = "LEAF1";
-        String leafHash2 = "LEAF2";
+        String branch = "enrtree-branch:" + label(LEAF_ENR) + "," + label(OTHER_ENR);
 
         Map<String, String> records = new HashMap<>();
-        records.put(domain, signRoot(kp, branchHash, "LINK", 1L));
-        records.put(branchHash + "." + domain, "enrtree-branch:" + leafHash1 + "," + leafHash2);
-        records.put(leafHash1 + "." + domain, LEAF_ENR);
-        records.put(leafHash2 + "." + domain, LEAF_ENR);
+        records.put(domain, signRoot(kp, label(branch), "LINK", 1L));
+        records.put(label(branch) + "." + domain, branch);
+        records.put(label(LEAF_ENR) + "." + domain, LEAF_ENR);
+        records.put(label(OTHER_ENR) + "." + domain, OTHER_ENR);
 
         DnsEnrResolver.TxtResolver fake = name -> {
             String v = records.get(name);
             if (v == null) throw new IllegalStateException("no record for " + name);
-            return v;
+            return List.of(v);
         };
 
         DnsEnrResolver resolver = new DnsEnrResolver(fake, 100, 8);
@@ -96,19 +104,18 @@ class DnsEnrResolverTreeTest {
         String domain = "dup.example";
         SECP256K1.KeyPair kp = SECP256K1.KeyPair.random();
 
-        String branchHash = "BR";
-        String leafHash = "L1";
+        String branch = "enrtree-branch:" + label(LEAF_ENR) + "," + label(LEAF_ENR);
 
         Map<String, String> records = new HashMap<>();
-        records.put(domain, signRoot(kp, branchHash, "LINK", 1L));
+        records.put(domain, signRoot(kp, label(branch), "LINK", 1L));
         // Branch lists the same leaf twice — should still be visited once.
-        records.put(branchHash + "." + domain, "enrtree-branch:" + leafHash + "," + leafHash);
-        records.put(leafHash + "." + domain, LEAF_ENR);
+        records.put(label(branch) + "." + domain, branch);
+        records.put(label(LEAF_ENR) + "." + domain, LEAF_ENR);
 
         DnsEnrResolver.TxtResolver fake = name -> {
             String v = records.get(name);
             if (v == null) throw new IllegalStateException("no record for " + name);
-            return v;
+            return List.of(v);
         };
 
         DnsEnrResolver resolver = new DnsEnrResolver(fake, 100, 8);
@@ -123,18 +130,21 @@ class DnsEnrResolverTreeTest {
         String domain = "deep.example";
         SECP256K1.KeyPair kp = SECP256K1.KeyPair.random();
 
+        // Root → b1 → b2 → b3 → leaf. With maxDepth=2 we should stop before the leaf.
+        String b3 = "enrtree-branch:" + label(LEAF_ENR);
+        String b2 = "enrtree-branch:" + label(b3);
+        String b1 = "enrtree-branch:" + label(b2);
         Map<String, String> records = new HashMap<>();
-        // Root → B1 → B2 → B3 → L1. With maxDepth=2 we should stop before reaching L1.
-        records.put(domain, signRoot(kp, "B1", "LINK", 1L));
-        records.put("B1." + domain, "enrtree-branch:B2");
-        records.put("B2." + domain, "enrtree-branch:B3");
-        records.put("B3." + domain, "enrtree-branch:L1");
-        records.put("L1." + domain, LEAF_ENR);
+        records.put(domain, signRoot(kp, label(b1), "LINK", 1L));
+        records.put(label(b1) + "." + domain, b1);
+        records.put(label(b2) + "." + domain, b2);
+        records.put(label(b3) + "." + domain, b3);
+        records.put(label(LEAF_ENR) + "." + domain, LEAF_ENR);
 
         DnsEnrResolver.TxtResolver fake = name -> {
             String v = records.get(name);
             if (v == null) throw new IllegalStateException("no record for " + name);
-            return v;
+            return List.of(v);
         };
 
         DnsEnrResolver resolver = new DnsEnrResolver(fake, 100, 2);
@@ -142,5 +152,100 @@ class DnsEnrResolverTreeTest {
 
         List<Enr> result = resolver.resolve(url);
         assertEquals(0, result.size(), "depth cap should prevent reaching any leaves");
+    }
+
+    /** The EIP-1459 example tree: every record hashes to the label it is served
+     *  under (the vectors the Rust twin pins too). Pins the label function, so the
+     *  fixtures above are not merely self-consistent. */
+    @Test
+    void labelsAreTheBase32OfTheAbbreviatedKeccak() {
+        assertEquals("JWXYDBPXYWG6FX3GMDIBFA6CJ4", label(
+                "enrtree-branch:2XS2367YHAXJFGLZHVAWLQD4ZY,H4FHT4B454P6UXFD7JCYQ5PWDY,MHTDO6TMUBRIA2XWG5LUDACK24"));
+        assertEquals("2XS2367YHAXJFGLZHVAWLQD4ZY", label(
+                "enr:-HW4QOFzoVLaFJnNhbgMoDXPnOvcdVuj7pDpqRvh6BRDO68aVi5ZcjB3vzQRZH2IcLBGHzo8uUN3snqmgTiE56CH3AMBgmlkgnY0iXNlY3AyNTZrMaECC2_24YYkYHEgdzxlSNKQEnHhuNAbNlMlWJxrJxbAFvA"));
+    }
+
+    @Test
+    void dropsARecordThatDoesNotHashToItsLabel() throws Exception {
+        String domain = "forged.example";
+        SECP256K1.KeyPair kp = SECP256K1.KeyPair.random();
+        String branch = "enrtree-branch:FORGEDLABEL";
+        Map<String, String> records = new HashMap<>();
+        records.put(domain, signRoot(kp, label(branch), "LINK", 1L));
+        records.put(label(branch) + "." + domain, branch);
+        // Served under a label the record does not hash to: not the tree's.
+        records.put("FORGEDLABEL." + domain, LEAF_ENR);
+
+        DnsEnrResolver.TxtResolver fake = name -> List.of(records.get(name));
+        List<Enr> result = new DnsEnrResolver(fake, 100, 8)
+                .resolve(new EnrTreeUrl(kp.publicKey(), domain));
+        assertEquals(0, result.size(), "a record off its label is dropped");
+    }
+
+    @Test
+    void theRootIsFoundAmongUnrelatedApexRecords() throws Exception {
+        String domain = "apex.example";
+        SECP256K1.KeyPair kp = SECP256K1.KeyPair.random();
+        String branch = "enrtree-branch:" + label(LEAF_ENR);
+        Map<String, String> records = new HashMap<>();
+        records.put(label(branch) + "." + domain, branch);
+        records.put(label(LEAF_ENR) + "." + domain, LEAF_ENR);
+        String root = signRoot(kp, label(branch), "LINK", 1L);
+        // The apex carries an SPF record as well; the walk must pick the root.
+        DnsEnrResolver.TxtResolver fake = name ->
+                name.equals(domain) ? List.of("v=spf1 -all", root) : List.of(records.get(name));
+
+        List<Enr> result = new DnsEnrResolver(fake, 100, 8)
+                .resolve(new EnrTreeUrl(kp.publicKey(), domain));
+        assertEquals(1, result.size());
+    }
+
+    @Test
+    void aRefusalIsRespectedAndRemembered() {
+        String domain = "refused.example";
+        SECP256K1.KeyPair kp = SECP256K1.KeyPair.random();
+        // A resolver that refuses TXT outright — a Tor DNSPort, a filter.
+        java.util.concurrent.atomic.AtomicInteger asked = new java.util.concurrent.atomic.AtomicInteger();
+        DnsEnrResolver.TxtResolver refusing = name -> {
+            asked.incrementAndGet();
+            throw new DnsEnrResolver.RefusedText("SERVFAIL: no TXT");
+        };
+        DnsEnrResolver resolver = new DnsEnrResolver(refusing, 100, 8);
+        List<Enr> result = resolver.resolveAllFromStrings(
+                List.of("enrtree://AM5FCQLWIZX2QFPNJAP7VUERCCRNGRHWZG3YYHIUV7BVDQ5FDPRT2@nodes.example.org"),
+                java.time.Duration.ofSeconds(5));
+        assertTrue(result.isEmpty(), "no walk");
+        assertEquals(1, asked.get(), "the root is asked once and nothing else follows");
+        assertTrue(resolver.lastFailure() != null && resolver.lastFailure().contains("SERVFAIL"),
+                "the refusal is reported: " + resolver.lastFailure());
+    }
+
+    @Test
+    void oneFailureStandsForTheWholeWalkAndIsResetByTheNext() {
+        // Two trees, both refused: the status must carry ONE reason (the first),
+        // not whichever tree finished last — the hosts warn on a change, so a
+        // per-tree text would make it warn on every walk.
+        DnsEnrResolver.TxtResolver refusing = name -> {
+            throw new DnsEnrResolver.RefusedText("SERVFAIL: no TXT at " + name);
+        };
+        DnsEnrResolver resolver = new DnsEnrResolver(refusing, 100, 8);
+        List<String> twoTrees = List.of(
+                "enrtree://AM5FCQLWIZX2QFPNJAP7VUERCCRNGRHWZG3YYHIUV7BVDQ5FDPRT2@one.example",
+                "enrtree://AM5FCQLWIZX2QFPNJAP7VUERCCRNGRHWZG3YYHIUV7BVDQ5FDPRT2@two.example");
+        assertTrue(resolver.resolveAllFromStrings(twoTrees, java.time.Duration.ofSeconds(5)).isEmpty());
+        String first = resolver.lastFailure();
+        assertNotNull(first);
+        // A second walk reports the same shape again; the domain inside is the
+        // first tree's whichever order the pool ran in, so compare the prefix.
+        assertTrue(resolver.resolveAllFromStrings(twoTrees, java.time.Duration.ofSeconds(5)).isEmpty());
+        assertTrue(resolver.lastFailure().startsWith("the DNS resolver did not answer the tree: "));
+        assertTrue(resolver.lastFailure().contains("SERVFAIL"));
+
+        // A walk that refuses nothing leaves no failure behind.
+        DnsEnrResolver.TxtResolver answering = name -> List.of("v=spf1 -all");
+        assertTrue(new DnsEnrResolver(answering, 100, 8)
+                .resolveAllFromStrings(List.of("enrtree://AM5FCQLWIZX2QFPNJAP7VUERCCRNGRHWZG3YYHIUV7BVDQ5FDPRT2@one.example"),
+                        java.time.Duration.ofSeconds(5))
+                .isEmpty());
     }
 }

@@ -16,7 +16,8 @@
 //! `panic = "abort"`, so any panic kills the host app. Every failure path here
 //! returns a sentinel (null / false / -1) instead of unwrapping.
 
-use std::ffi::{c_char, CStr, CString};
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::sync::Arc;
 
 /// Read a C string into an owned Rust `String`. Null → `None`; invalid UTF-8 is
 /// replaced lossily (panic-free) rather than rejected — same spirit as the JNI
@@ -185,6 +186,75 @@ pub unsafe extern "C" fn myotis_set_tor_storage_dirs(
 #[no_mangle]
 pub extern "C" fn myotis_set_dns_discovery(on: bool) -> bool {
     crate::host::set_dns_discovery(on)
+}
+
+/// A host's TXT lookup (`myotis_txt_lookup_fn`): `name` is a C string, the
+/// return is a heap C string — a JSON array of the records' texts (each string
+/// one record, its segments concatenated), or a JSON object `{"error": ...}`
+/// when the resolver refused or the lookup failed. NULL reads as "no answer".
+/// The engine frees whatever is returned with `free(3)` (the same allocator
+/// `myotis_string_free` uses; a Kotlin/Native `toCString()` pointer qualifies).
+pub type TxtLookupFn = extern "C" fn(user_data: *mut c_void, name: *const c_char) -> *mut c_char;
+
+/// The registered callback and its opaque `user_data`. Raw pointers, so the
+/// pair is declared Send+Sync: the host keeps the pointed-to state alive for as
+/// long as it stays registered (until the next call or `NULL`).
+#[derive(Clone, Copy)]
+struct RegisteredTxt {
+    f: TxtLookupFn,
+    user_data: *mut c_void,
+}
+
+unsafe impl Send for RegisteredTxt {}
+unsafe impl Sync for RegisteredTxt {}
+
+/// Parse one callback answer (JSON) into the host adapter's shape. Every
+/// surprise — NULL, invalid UTF-8, unparsable JSON, an `error` object — is
+/// `None`: the walk then treats the lookup as refused, which is what the host
+/// said.
+fn parse_txt_answer(ptr: *mut c_char) -> Option<Vec<String>> {
+    if ptr.is_null() {
+        return None;
+    }
+    // The answer is the host's memory (Kotlin/Native `strdup`, a napi `CString`):
+    // copy it out and free it with the allocator the contract names, `free(3)`,
+    // rather than through `CString::from_raw` — which std only defines for
+    // pointers of its own making.
+    let text = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+    unsafe { libc::free(ptr.cast()) };
+    match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(serde_json::Value::Array(items)) => Some(
+            items
+                .into_iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// Hand the engine the host's TXT lookups (`set_dns_txt_lookup` twin), or take
+/// them back with a NULL `lookup`. Supplying one also allows DNS discovery. The
+/// host's `user_data` must stay alive while registered. Returns the state now
+/// in force.
+#[no_mangle]
+pub extern "C" fn myotis_set_dns_txt_lookup(lookup: Option<TxtLookupFn>, user_data: *mut c_void) -> bool {
+    match lookup {
+        Some(f) => {
+            let reg = RegisteredTxt { f, user_data };
+            crate::host::set_dns_txt_lookup(Some(Arc::new(move |name: String| {
+                // Captured whole: the `RegisteredTxt` wrapper is what makes the
+                // raw pointers Send+Sync, not the fields on their own.
+                let reg = reg;
+                let Ok(c_name) = CString::new(name) else {
+                    return None;
+                };
+                let answer = (reg.f)(reg.user_data, c_name.as_ptr());
+                parse_txt_answer(answer)
+            })))
+        }
+        None => crate::host::set_dns_txt_lookup(None),
+    }
 }
 
 /// The host's word on the device's current network (`set_network_metering`
@@ -834,6 +904,21 @@ pub unsafe extern "C" fn myotis_string_free(s: *mut c_char) {
 mod tests {
     use super::*;
 
+    /// A host-shaped answer: `malloc`ed, as the contract says the callback's
+    /// return is freed with `free(3)`. (`CString::into_raw` would only be right
+    /// while the system allocator happens to be the global one.)
+    fn host_alloc(s: &str) -> *mut c_char {
+        let bytes = s.as_bytes();
+        // SAFETY: a non-null malloc of len+1, written once and NUL-terminated.
+        unsafe {
+            let p = libc::malloc(bytes.len() + 1).cast::<u8>();
+            assert!(!p.is_null());
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+            *p.add(bytes.len()) = 0;
+            p.cast::<c_char>()
+        }
+    }
+
     /// Round-trip an owned C string back into Rust for assertions, freeing it
     /// through the public contract.
     unsafe fn take(p: *mut c_char) -> String {
@@ -841,6 +926,37 @@ mod tests {
         let s = CStr::from_ptr(p).to_string_lossy().into_owned();
         myotis_string_free(p);
         s
+    }
+
+    #[test]
+    fn a_txt_answer_parses_and_every_surprise_is_no_answer() {
+        let array = host_alloc(r#"["enrtree-branch:AB","enr:-x"]"#);
+        assert_eq!(
+            parse_txt_answer(array),
+            Some(vec!["enrtree-branch:AB".to_string(), "enr:-x".to_string()])
+        );
+        // What the Kotlin/Native side answers on a refusal or a host fault.
+        let refused = host_alloc(r#"{"error":"DNSServiceQueryRecord: -65554"}"#);
+        assert_eq!(parse_txt_answer(refused), None);
+        assert_eq!(parse_txt_answer(std::ptr::null_mut()), None, "NULL is no answer");
+        let junk = host_alloc("not json");
+        assert_eq!(parse_txt_answer(junk), None);
+    }
+
+    /// The registration accepts a C callback and reports the state in force
+    /// (enabled — a host that implements the port wants the walk). The engine
+    /// stays on the host lookup afterwards, which the process-global switch keeps.
+    #[test]
+    fn the_host_lookup_registers_through_the_c_abi() {
+        extern "C" fn answer(user_data: *mut c_void, name: *const c_char) -> *mut c_char {
+            assert!(!user_data.is_null() && !name.is_null());
+            host_alloc(r#"["enr:-x"]"#)
+        }
+        let mut marker = 0u8;
+        let marker_ptr = &mut marker as *mut u8 as *mut c_void;
+        assert!(myotis_set_dns_txt_lookup(Some(answer), marker_ptr));
+        // Taking it back leaves the switch as it was.
+        assert!(myotis_set_dns_txt_lookup(None, std::ptr::null_mut()));
     }
 
     #[test]

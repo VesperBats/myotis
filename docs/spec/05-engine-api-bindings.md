@@ -68,7 +68,7 @@
 | `SyncState`, `BeaconState`, `EnsRoot`, `LifecycleState`, `UpgradePhase`, `NetworkMetering`, `WebAccessMode`, the result records' `Status` enums, `ports.SnapQuality`, `ports.HttpGateway.Method` | `enum` | fieldless enums |
 | `VerifiedReads`, `EnsApi` | `interface` (object returned by the handle) | sub-objects borrowing the handle's internals |
 | `NodeStatusReads`, `NodeLifecycle` (narrow seams the JSON-RPC server consumes; implemented per network, by the handle or its stack) | `interface` (object) | traits on the per-network handle |
-| `ports.NodeKeyStore`, `ports.EnginePeerCache`, `ports.EngineClPeerCache`, `ports.DnsServers`, `ports.HttpGateway`, `ports.EngineLogger`, `ports.EngineClock` | **callback interface** (foreign trait) | `Box<dyn Trait + Send + Sync>` handed into the engine at `create()` |
+| `ports.NodeKeyStore`, `ports.EnginePeerCache`, `ports.EngineClPeerCache`, `ports.DnsTxtLookup`, `ports.HttpGateway`, `ports.EngineLogger`, `ports.EngineClock` | **callback interface** (foreign trait) | `Box<dyn Trait + Send + Sync>` handed into the engine at `create()` |
 | `EngineException` | `[Error]` enum (single `Message(String)` variant) | `thiserror` enum |
 | `EnginePorts` (the bundle record) | `dictionary` of callback-interface handles | struct of trait objects |
 
@@ -94,7 +94,7 @@ makes the blocking call on the thread that called the `EnsApi` and re-enters via
   `iosSimulatorArm64` targets; an iOS actual of the `NodeController`/`Settings`/
   `LogSource`/`QueryHistory` seams, mapping UniFFI types → the ui models (template:
   `AndroidNodeBridge.kt`, ~200 lines). iOS-native ports: `NodeKeyStore` → Keychain,
-  `HttpGateway` → URLSession/Ktor-Darwin, `DnsServers` → resolver config.
+  `HttpGateway` → URLSession/Ktor-Darwin, `DnsTxtLookup` → `DNSServiceQueryRecord`.
 - **Desktop**: use the crate directly from the JVM via JNI/UniFFI-Kotlin, or ship the
   Rust daemon binary with the same UDS JSON-lines IPC.
 
@@ -121,7 +121,7 @@ platform semantics beyond a directory. A Rust engine should **own peer-cache
 persistence internally** (sled/flat files under a data dir) and replace both ports with
 a single `dataDir` string in `EngineConfig`:
 
-- Hosts shrink to three small native ports: `NodeKeyStore`, `HttpGateway`, `DnsServers`
+- Hosts shrink to three small native ports: `NodeKeyStore`, `HttpGateway`, `DnsTxtLookup`
   (+ optional logger/clock).
 - The "Clear caches" host feature becomes an engine method (e.g.
   `ChainHandle.clearPeerCaches()`), removing today's host-side live-instance juggling.
@@ -130,15 +130,15 @@ a single `dataDir` string in `EngineConfig`:
 
 `NodeKeyStore` should stay a port (key custody is a genuine platform concern —
 Keychain/keystore vs files), as should `HttpGateway` (TLS stacks are platform-owned)
-and `DnsServers` (mobile resolver quirk).
+and `DnsTxtLookup` (mobile resolver quirk).
 
 > *Status (as built):* half of this landed. `EngineConfig` gained `dataDir`, and the Rust
 > engine owns its persistence there — `sync-state`, `cl-peers` and `peers` files in the Java
 > formats, plus its log index (`rust/myotis-engine/src/host.rs`) — ignoring the two cache
 > ports. The ports were not removed: they remain on `EnginePorts` for the Java engine. The
 > Rust engine also ignores `NodeKeyStore` (a fresh node key per start) and the logger/clock;
-> `HttpGateway` is driven by the host's `CcipDriver`, and a supplied `DnsServers` only turns its
-> DNS discovery off (it has no engine-side server-IP path yet). No engine-side cache clear
+> `HttpGateway` is driven by the host's `CcipDriver`, and a supplied `DnsTxtLookup` is what its
+> DNS discovery walks over (without one it reads the system's resolvers). No engine-side cache clear
 > exists: `clearPeerState()` resets the Java engine's live dial state (a no-op on the Rust
 > engine), and hosts delete the cache files themselves.
 

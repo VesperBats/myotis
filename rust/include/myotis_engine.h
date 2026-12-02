@@ -36,7 +36,7 @@ extern "C" {
  * rust/myotis-engine/src/lib.rs and is pinned to it by a capi.rs unit test
  * (header_pins_the_current_abi_version), so a bump that forgets this file
  * fails `cargo test`. Gate on this macro — do not copy the number. */
-#define MYOTIS_ABI_VERSION 63
+#define MYOTIS_ABI_VERSION 64
 
 /* Availability + ABI handshake. Installs the log ring subscriber (idempotent)
  * and returns the engine's ABI version; refuse to call anything else if it
@@ -99,13 +99,29 @@ int32_t myotis_tor_status(void);
  * Process-global, not per-handle. */
 bool myotis_set_tor_storage_dirs(const char *state_dir, const char *cache_dir);
 
-/* Allow or forbid EIP-1459 DNS discovery — the EL node lists, walked over the
- * system resolver — for every network this process runs. Off by default: a
- * host that resolves through the system resolver (desktop, daemon) switches it
- * on; a host that supplies its own DNS servers has no port for them in this
- * engine yet and leaves it off (mobile). Never used while Tor is enabled.
- * Returns the state now in force. Process-global, not per-handle. */
+/* Allow or forbid EIP-1459 DNS discovery — the EL node lists — for every
+ * network this process runs. Off by default; a host switches it on. Only the
+ * resolvers the device is configured with are asked: never a public fallback
+ * (#809). Never used while Tor is enabled. Returns the state now in force.
+ * Process-global, not per-handle. */
 bool myotis_set_dns_discovery(bool on);
+
+/* A host TXT lookup: `name` is a C string; the return is a heap C string the
+ * engine frees with free(3) (a Kotlin/Native toCString() pointer qualifies) —
+ * a JSON array of the TXT records' texts at that name, each string one record
+ * with its segments concatenated, or a JSON object {"error": "..."} when the
+ * resolver refused or the lookup failed. NULL reads as "no answer". Called on
+ * an engine worker thread, so it must block for one lookup and return; the
+ * user_data pointer stays owned by the host. */
+typedef char *(*myotis_txt_lookup_fn)(void *user_data, const char *name);
+
+/* Hand the engine the host's TXT lookups (Android: DnsResolver.rawQuery, iOS:
+ * DNSServiceQueryRecord) — the OS API honours Private DNS, VPN DNS and per-app
+ * rules, which reading the server list would not. Supplying one also allows
+ * DNS discovery; NULL takes it back and leaves the walk to the system's
+ * configured servers where the platform has them. `user_data` must outlive the
+ * registration. Returns the state now in force. Process-global, not per-handle. */
+bool myotis_set_dns_txt_lookup(myotis_txt_lookup_fn lookup, void *user_data);
 
 /* The host's word on the device's current network, for the status JSON's
  * data-usage figures (docs/how-it-works/data-usage.md): 0 unknown, 1 unmetered, 2 metered.
@@ -422,7 +438,9 @@ void myotis_string_free(char *s);
  * that fails to parse (malformed, a `safe` or hash selector, no address and
  * no topic 1-3 pinned to one value) carries "code": -32602 as well, like
  * eth_call's refusals; a refusal that depends on the index (coverage, the
- * watch-list) stays plain and retryable. v63: each log carries "blockTimestamp"
+ * watch-list) stays plain and retryable. v64 adds the host TXT lookup
+ * (myotis_set_dns_txt_lookup, #809) and the status JSON's "dnsDiscovery"
+ * reason. v63: each log carries "blockTimestamp"
  * (hex quantity, after "blockHash"), its block's from the verified header; a
  * log restored from an index written before v63 leaves it out until the engine
  * has dated it from the header its blockHash names (#940).

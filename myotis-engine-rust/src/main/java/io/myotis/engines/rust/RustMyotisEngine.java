@@ -11,6 +11,7 @@ import io.myotis.api.EngineException;
 import io.myotis.api.MyotisEngine;
 import io.myotis.api.NetworkInfo;
 import io.myotis.api.NetworkMetering;
+import io.myotis.api.ports.DnsTxtLookup;
 import io.myotis.api.ports.EnginePorts;
 
 import java.util.ArrayList;
@@ -36,7 +37,8 @@ import org.slf4j.LoggerFactory;
 public final class RustMyotisEngine implements MyotisEngine {
     private static final Logger log = LoggerFactory.getLogger(RustMyotisEngine.class);
 
-    /** The DNS-discovery value the last {@code create} pushed: -1 none yet, 0 off, 1 on. */
+    /** The resolver the last {@code create} pushed, so a changing one is logged: -1
+     *  none yet, 1 the system's configured servers, 2 the host's own lookups. */
     private static final AtomicInteger DNS_DISCOVERY = new AtomicInteger(-1);
 
 
@@ -204,24 +206,31 @@ public final class RustMyotisEngine implements MyotisEngine {
             throw new EngineException("the Rust engine could not initialize the runtime"
                     + " or create the dataDir for " + canonical);
         }
-        // EIP-1459 DNS discovery (#539, part 3). The DnsServers port's contract is
-        // "no port → the resolver's default", and the system resolver is what the
-        // Rust walk uses, so a host without the port (desktop, daemon) gets DNS
-        // discovery. A host that supplies servers (Android, the active network's)
-        // wants THOSE used, and the Rust engine has no port for them yet — it
-        // stays off there, as on iOS, which never calls this. The engine skips the
-        // walk under Tor on its own. The switch is PROCESS-GLOBAL and the last
-        // create wins for every network already running, so a host must hand the
-        // same kind of ports to each network it hosts (today's hosts do); a create
-        // that flips an already-set value is logged rather than guessed about.
-        boolean dnsDiscovery = ports == null || ports.dnsServers() == null;
-        int previous = DNS_DISCOVERY.getAndSet(dnsDiscovery ? 1 : 0);
-        if (previous >= 0 && (previous == 1) != dnsDiscovery) {
-            log.warn("[engines] the create of {} switched EIP-1459 DNS discovery {} for every"
-                    + " hosted network: the switch is process-global and the last create wins",
-                    canonical, dnsDiscovery ? "on" : "off");
+        // EIP-1459 DNS discovery (#809): on EVERY platform, and only through the
+        // device's own resolvers. A host that performs the lookups (Android: the
+        // OS lookup API, which honours Private DNS, VPN DNS and per-app rules)
+        // hands them over as a port and the engine asks those; a host without one
+        // (desktop, daemon) leaves the engine to the system's configured servers,
+        // which is the whole of a desktop's resolver configuration. A refusal is
+        // respected — no public fallback, ever — and the engine skips the walk
+        // under Tor on its own. The port and the switch are PROCESS-GLOBAL and the
+        // last create wins for every network already running, so a host must hand
+        // the same kind of ports to each network it hosts (today's hosts do); a
+        // create that flips an already-set value is logged rather than guessed about.
+        DnsTxtLookup port = ports != null ? ports.dnsTxtLookup() : null;
+        // 1 = the system's servers, 2 = the host's lookups (see DNS_DISCOVERY).
+        int resolverKind = port != null ? 2 : 1;
+        int previous = DNS_DISCOVERY.getAndSet(resolverKind);
+        if (previous >= 0 && previous != resolverKind) {
+            log.warn("[engines] the create of {} switched the EIP-1459 DNS resolver for every"
+                    + " hosted network ({}): the port is process-global and the last create wins",
+                    canonical, port != null ? "the host's lookups" : "the system's servers");
         }
-        RustEngineNative.nativeSetDnsDiscovery(dnsDiscovery);
+        RustEngineNative.nativeSetDnsTxtLookup(port != null ? new PortTxtLookup(port) : null);
+        // Installing a port already allows the walk; say it outright, because a
+        // null port leaves the previous state alone and the switch can have been
+        // turned off (under Tor) between two creates.
+        RustEngineNative.nativeSetDnsDiscovery(true);
         // Mirror JavaMyotisEngine: honour a host-supplied RPC port, else the
         // network's catalog default (mainnet 8545, sepolia 8547, ...).
         int rpcPort = config.rpcPort() > 0 ? config.rpcPort() : net.defaultRpcPort();
@@ -285,6 +294,32 @@ public final class RustMyotisEngine implements MyotisEngine {
     @Override
     public String setAddressHistoryConfigJson(String configJson) {
         return RustEngineNative.nativeSetAddressHistoryConfigJson(configJson);
+    }
+
+    /**
+     * The host's {@link DnsTxtLookup} as the generated callback interface the
+     * engine calls (blocking, on an engine worker): a refusal crosses as null,
+     * which is what the engine reads as "no answer from this resolver" — it then
+     * asks nobody else.
+     */
+    static final class PortTxtLookup implements uniffi.myotis_engine.DnsTxtLookup {
+        private final DnsTxtLookup port;
+
+        PortTxtLookup(DnsTxtLookup port) {
+            this.port = port;
+        }
+
+        @Override
+        public List<String> txt(String name) {
+            try {
+                return port.txt(name);
+            } catch (DnsTxtLookup.Refused e) {
+                return null;
+            } catch (RuntimeException e) {
+                // A host bug must not escape into the native callback: no answer.
+                return null;
+            }
+        }
     }
 
     /** A native metering code (or the status JSON's name's ordinal) → the API enum;

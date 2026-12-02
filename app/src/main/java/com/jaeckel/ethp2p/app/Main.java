@@ -423,8 +423,9 @@ public final class Main {
                             "mainnet".equals(network) ? 8545 : 0,
                             syncSnapshotFile(network).toString(),
                             SNAP_PEER_TARGET, strict, dataDir);
-            // dnsServers=null → resolver's default DNS (the daemon, unlike Android, has
-            // system DNS config). The snap maintainer (SNAP_PEER_TARGET) keeps snap peers
+            // dnsTxtLookup=null → the engine reads the system's own resolvers (the
+            // daemon, unlike a phone, has a resolver configuration). The snap maintainer
+            // (SNAP_PEER_TARGET) keeps snap peers
             // topped up from the cache + a refreshing EIP-1459 DNS pool — helps networks
             // with scarce snap peers (Gnosis) retain a snap/1 peer for verified reads.
             EnginePorts ports = new EnginePorts(
