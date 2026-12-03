@@ -1,15 +1,15 @@
 package io.myotis.node.api;
 
+import com.jaeckel.ethp2p.networking.dns.DnsEnrResolver;
 import io.myotis.api.ports.BootstrapPeer;
 import io.myotis.api.ports.CachedPeerInfo;
-import io.myotis.api.ports.DnsServers;
+import io.myotis.api.ports.DnsTxtLookup;
 import io.myotis.api.ports.EngineClPeerCache;
 import io.myotis.api.ports.EnginePeerCache;
 import io.myotis.api.ports.HttpGateway;
 import io.myotis.api.ports.ServedRange;
 import io.myotis.node.CachedPeer;
 import io.myotis.node.ClPeerCachePort;
-import io.myotis.node.DnsServerProvider;
 import io.myotis.node.PeerCachePort;
 import io.myotis.node.SnapQuality;
 
@@ -117,7 +117,12 @@ public final class PortBridges {
                 executor);
     }
 
-    static DnsServerProvider toDnsServerProvider(DnsServers servers) {
-        return servers == null ? null : servers::dnsServerIps;
+    /**
+     * The host's TXT lookup as the networking resolver's seam. A {@code Refused}
+     * passes through unchanged: the resolver treats any throw as the resolver
+     * refusing, and needs that distinct from "the name has no record".
+     */
+    static DnsEnrResolver.TxtResolver toTxtResolver(DnsTxtLookup lookup) {
+        return lookup::txt;
     }
 }

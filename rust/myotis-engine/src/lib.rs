@@ -217,8 +217,10 @@ uniffi::setup_scaffolding!();
 ///      last caller wins for every network in the process. An additive
 ///      function — bumped so a JVM host that switches it on is never paired
 ///      with an engine that silently lacks it. The JVM desktop and daemon
-///      (`RustMyotisEngine.create`, when the host passes no DnsServers port)
-///      and myotis-rpcd call it; iOS and the Node addon do not yet.
+///      (`RustMyotisEngine.create`) and myotis-rpcd call it. (Superseded for
+///      the resolver itself by v64's host lookup, which every host now supplies
+///      or leaves unset for the system's servers; the switch remains and every
+///      host turns it on.)
 /// v40: added create_access_list_json (UniFFI, the C ABI and Node):
 ///      eth_createAccessList for the FULL JSON-RPC transaction object — the
 ///      EIP-2930 access list the transaction touches, built as geth builds it
@@ -455,7 +457,18 @@ uniffi::setup_scaffolding!();
 ///      dated, which engines before v63 do not load. A payload extension, no signature
 ///      change — bumped, as v61 was, so a host that dates logs and touches is never paired
 ///      with an engine that omits the field.
-pub const ABI_VERSION: i32 = 63;
+/// v64: EIP-1459 DNS discovery over the HOST's TXT lookup (#809): added
+///      `set_dns_txt_lookup` (UniFFI foreign trait `DnsTxtLookup`, C ABI
+///      `myotis_txt_lookup_fn`) — the host performs the lookups through its OS
+///      resolver API, so Private DNS, VPN DNS and per-app network rules are
+///      honoured; the walk is no longer desktop-only. Only the device's system
+///      resolvers are asked, never a public fallback, and a refusal means no
+///      walk. The status JSON gained `dnsDiscovery` (the reason discovery is
+///      unavailable, or null), engine-wide. Additive functions and key, bumped
+///      so a host that implements the port is never paired with an engine that
+///      ignores it. `RustChainHandle` reads the key; the JVM desktop/daemon,
+///      Android, iOS and the Node addon call the setter.
+pub const ABI_VERSION: i32 = 64;
 
 // Keep the workspace edge alive so `cargo build -p myotis-engine` type-checks the
 // consensus crate too.

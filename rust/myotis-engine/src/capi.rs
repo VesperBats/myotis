@@ -16,7 +16,8 @@
 //! `panic = "abort"`, so any panic kills the host app. Every failure path here
 //! returns a sentinel (null / false / -1) instead of unwrapping.
 
-use std::ffi::{c_char, CStr, CString};
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::sync::Arc;
 
 /// Read a C string into an owned Rust `String`. Null → `None`; invalid UTF-8 is
 /// replaced lossily (panic-free) rather than rejected — same spirit as the JNI
@@ -185,6 +186,102 @@ pub unsafe extern "C" fn myotis_set_tor_storage_dirs(
 #[no_mangle]
 pub extern "C" fn myotis_set_dns_discovery(on: bool) -> bool {
     crate::host::set_dns_discovery(on)
+}
+
+/// A host's TXT lookup (`myotis_txt_lookup_fn`): `name` is a C string, the
+/// return is a heap C string — a JSON array of the records' texts (each string
+/// one record, its segments concatenated), or a JSON object `{"error": ...}`
+/// when the resolver refused or the lookup failed. NULL reads as "no answer".
+/// The engine frees whatever is returned with `free(3)` (the same allocator
+/// `myotis_string_free` uses; a Kotlin/Native `toCString()` pointer qualifies).
+pub type TxtLookupFn = extern "C" fn(user_data: *mut c_void, name: *const c_char) -> *mut c_char;
+
+/// The registered callback, its opaque `user_data`, and the host's release
+/// function, which fires when the last reference to it is gone.
+///
+/// Replacing or withdrawing the lookup swaps the engine's `Arc`, but walks in
+/// flight (and their blocking calls) hold clones of it: freeing `user_data`
+/// inside `myotis_set_dns_txt_lookup` would be a use-after-free. `Drop` runs
+/// when the last clone goes — the newest registration has long replaced it by
+/// then — and only there does the host hear that it may free.
+struct RegisteredTxt {
+    f: TxtLookupFn,
+    release: Option<extern "C" fn(*mut c_void)>,
+    user_data: *mut c_void,
+}
+
+// Raw pointers: the host keeps the pointed-to state alive until `release` says
+// otherwise, so the pair can be shared with the walk's worker threads.
+unsafe impl Send for RegisteredTxt {}
+unsafe impl Sync for RegisteredTxt {}
+
+impl Drop for RegisteredTxt {
+    fn drop(&mut self) {
+        if let Some(release) = self.release {
+            release(self.user_data);
+        }
+    }
+}
+
+/// Parse one callback answer (JSON) into the host adapter's shape. Every
+/// surprise — NULL, invalid UTF-8, unparsable JSON, an `error` object — is
+/// `None`: the walk then treats the lookup as refused, which is what the host
+/// said.
+fn parse_txt_answer(ptr: *mut c_char) -> Option<Vec<String>> {
+    if ptr.is_null() {
+        return None;
+    }
+    // The answer is the host's memory (Kotlin/Native `strdup`, a napi `CString`):
+    // copy it out and free it with the allocator the contract names, `free(3)`,
+    // rather than through `CString::from_raw` — which std only defines for
+    // pointers of its own making.
+    let text = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+    unsafe { libc::free(ptr.cast()) };
+    match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(serde_json::Value::Array(items)) => Some(
+            items
+                .into_iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// Hand the engine the host's TXT lookups (`set_dns_txt_lookup` twin), or take
+/// them back with a NULL `lookup`. Supplying one also allows DNS discovery.
+/// Returns the state now in force.
+///
+/// `release` (optional, may be NULL) is called with `user_data` once the last
+/// lookup using this registration has finished — after the replacement is
+/// installed, never before — and is where the host frees it.
+///
+/// # Safety
+/// `user_data` is passed through to `lookup` untouched and must stay valid for
+/// the callback until `release` says it may go (or, with a NULL `release`, for
+/// the lifetime of the process).
+#[no_mangle]
+pub extern "C" fn myotis_set_dns_txt_lookup(
+    lookup: Option<TxtLookupFn>,
+    release: Option<extern "C" fn(*mut c_void)>,
+    user_data: *mut c_void,
+) -> bool {
+    match lookup {
+        Some(f) => {
+            let reg = Arc::new(RegisteredTxt { f, release, user_data });
+            crate::host::set_dns_txt_lookup(Some(Arc::new(move |name: String| {
+                // Cloned per lookup: the closure is shared by concurrent walks and
+                // the `RegisteredTxt` (its `Drop`) must outlive every one of them.
+                let reg = Arc::clone(&reg);
+                let Ok(c_name) = CString::new(name) else {
+                    return None;
+                };
+                let answer = (reg.f)(reg.user_data, c_name.as_ptr());
+                parse_txt_answer(answer)
+            })))
+        }
+        None => crate::host::set_dns_txt_lookup(None),
+    }
 }
 
 /// The host's word on the device's current network (`set_network_metering`
@@ -834,6 +931,21 @@ pub unsafe extern "C" fn myotis_string_free(s: *mut c_char) {
 mod tests {
     use super::*;
 
+    /// A host-shaped answer: `malloc`ed, as the contract says the callback's
+    /// return is freed with `free(3)`. (`CString::into_raw` would only be right
+    /// while the system allocator happens to be the global one.)
+    fn host_alloc(s: &str) -> *mut c_char {
+        let bytes = s.as_bytes();
+        // SAFETY: a non-null malloc of len+1, written once and NUL-terminated.
+        unsafe {
+            let p = libc::malloc(bytes.len() + 1).cast::<u8>();
+            assert!(!p.is_null());
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+            *p.add(bytes.len()) = 0;
+            p.cast::<c_char>()
+        }
+    }
+
     /// Round-trip an owned C string back into Rust for assertions, freeing it
     /// through the public contract.
     unsafe fn take(p: *mut c_char) -> String {
@@ -841,6 +953,71 @@ mod tests {
         let s = CStr::from_ptr(p).to_string_lossy().into_owned();
         myotis_string_free(p);
         s
+    }
+
+    #[test]
+    fn a_txt_answer_parses_and_every_surprise_is_no_answer() {
+        let array = host_alloc(r#"["enrtree-branch:AB","enr:-x"]"#);
+        assert_eq!(
+            parse_txt_answer(array),
+            Some(vec!["enrtree-branch:AB".to_string(), "enr:-x".to_string()])
+        );
+        // What the Kotlin/Native side answers on a refusal or a host fault.
+        let refused = host_alloc(r#"{"error":"DNSServiceQueryRecord: -65554"}"#);
+        assert_eq!(parse_txt_answer(refused), None);
+        assert_eq!(parse_txt_answer(std::ptr::null_mut()), None, "NULL is no answer");
+        let junk = host_alloc("not json");
+        assert_eq!(parse_txt_answer(junk), None);
+    }
+
+    /// The registration accepts a C callback and reports the state in force
+    /// (enabled — a host that implements the port wants the walk). The engine
+    /// stays on the host lookup afterwards, which the process-global switch keeps.
+    /// The host lookup is process-global state: tests that swap it take turns.
+    fn txt_globals() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn the_host_lookup_registers_through_the_c_abi() {
+        let _globals = txt_globals();
+        extern "C" fn answer(user_data: *mut c_void, name: *const c_char) -> *mut c_char {
+            assert!(!user_data.is_null() && !name.is_null());
+            host_alloc(r#"["enr:-x"]"#)
+        }
+        let mut marker = 0u8;
+        let marker_ptr = &mut marker as *mut u8 as *mut c_void;
+        assert!(myotis_set_dns_txt_lookup(Some(answer), None, marker_ptr));
+        // Taking it back leaves the switch as it was.
+        assert!(myotis_set_dns_txt_lookup(None, None, std::ptr::null_mut()));
+    }
+
+    /// The release callback is what lets a host free its `user_data` safely: it
+    /// must fire only after the last registration's lookups are done, never
+    /// while one can still call in (the walk clones the adapter per lookup).
+    #[test]
+    fn the_release_callback_fires_after_the_last_use() {
+        let _globals = txt_globals();
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static RELEASED: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn answer(_user_data: *mut c_void, _name: *const c_char) -> *mut c_char {
+            host_alloc(r#"["enr:-x"]"#)
+        }
+        extern "C" fn release(_user_data: *mut c_void) {
+            RELEASED.fetch_add(1, Ordering::SeqCst);
+        }
+        RELEASED.store(0, Ordering::SeqCst);
+        let mut marker = 0u8;
+        let marker_ptr = &mut marker as *mut u8 as *mut c_void;
+        assert!(myotis_set_dns_txt_lookup(Some(answer), Some(release), marker_ptr));
+        assert_eq!(RELEASED.load(Ordering::SeqCst), 0, "still registered");
+        // A clone outlives the replacement, as a walk's in-flight lookup does.
+        let held = myotis_net::el::dnsdisco::host_lookup_shared();
+        assert!(myotis_set_dns_txt_lookup(None, None, std::ptr::null_mut()));
+        assert_eq!(RELEASED.load(Ordering::SeqCst), 0, "a use is still open");
+        drop(held);
+        assert_eq!(RELEASED.load(Ordering::SeqCst), 1, "released once, not twice");
     }
 
     #[test]
@@ -1125,6 +1302,9 @@ mod tests {
 
 /// eth_getLogs over the watch-list index (see ffi::get_logs_json).
 /// Returned string must be freed with `myotis_string_free`.
+///
+/// # Safety
+/// `filter_json` must be null or a valid, NUL-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn myotis_get_logs_json(
     handle: i64,
@@ -1137,6 +1317,9 @@ pub unsafe extern "C" fn myotis_get_logs_json(
 }
 
 /// Install the log-index watch-list config (see ffi::set_log_index_config).
+///
+/// # Safety
+/// `config_json` must be null or a valid, NUL-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn myotis_set_log_index_config(
     handle: i64,
@@ -1187,6 +1370,9 @@ pub extern "C" fn myotis_set_listen_ports(
 
 /// Log-index status JSON (see ffi::log_index_status_json).
 /// Returned string must be freed with `myotis_string_free`.
+///
+/// # Safety
+/// Nothing is passed in: the handle is a plain `i64`.
 #[no_mangle]
 pub unsafe extern "C" fn myotis_log_index_status_json(handle: i64) -> *mut std::os::raw::c_char {
     into_c(crate::host::log_index_status_json(handle))
@@ -1209,6 +1395,9 @@ pub unsafe extern "C" fn myotis_set_activity_watch(
 
 /// Address-activity JSON (see ffi::address_activity_json).
 /// Returned string must be freed with `myotis_string_free`.
+///
+/// # Safety
+/// Nothing is passed in: the handle is a plain `i64`.
 #[no_mangle]
 pub unsafe extern "C" fn myotis_address_activity_json(handle: i64, after_block: i64) -> *mut std::os::raw::c_char {
     into_c(crate::host::address_activity_json(handle, after_block))
@@ -1270,6 +1459,9 @@ pub unsafe extern "C" fn myotis_set_address_history_config_json(
 
 /// Read-fetch shadow-cache counters JSON (see ffi::read_stats_json).
 /// Returned string must be freed with `myotis_string_free`.
+///
+/// # Safety
+/// Nothing is passed in: the handle is a plain `i64`.
 #[no_mangle]
 pub unsafe extern "C" fn myotis_read_stats_json(handle: i64) -> *mut std::os::raw::c_char {
     into_c(crate::host::read_stats_json(handle))
@@ -1277,6 +1469,9 @@ pub unsafe extern "C" fn myotis_read_stats_json(handle: i64) -> *mut std::os::ra
 
 /// Import portable log-index snapshots (see ffi::import_log_index_files).
 /// Returned string must be freed with `myotis_string_free`.
+///
+/// # Safety
+/// `paths_json` must be null or a valid, NUL-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn myotis_import_log_index_files(
     handle: i64,
@@ -1290,6 +1485,9 @@ pub unsafe extern "C" fn myotis_import_log_index_files(
 
 /// Export the log index as a portable snapshot (see ffi::export_log_index).
 /// Returned string must be freed with `myotis_string_free`.
+///
+/// # Safety
+/// `path` must be null or a valid, NUL-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn myotis_export_log_index(
     handle: i64,

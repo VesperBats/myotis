@@ -600,7 +600,8 @@ final class GoChainHandle implements ChainHandle, NodeStatusReads, io.myotis.api
                 s.upgradeAdvisory(),
                 s.dataUsage(),
                 s.networkMetering(),
-                null); // no checkpoint table on this engine
+                null,  // no checkpoint table on this engine
+                null); // nor a host TXT lookup: the Go walk has no port yet
     }
 
     /** A verified read can be served NOW on this engine: SYNCED, a published

@@ -1603,6 +1603,12 @@ private fun StatusView(s: NodeSnapshot, hostSleeps: Boolean) {
         s.networkMetering?.let {
             StatusRow("Connection", meteringLabel(it), help = StatusHelp.CONNECTION)
         }
+        // EIP-1459 discovery found no resolver that answers TXT (or none at all):
+        // the engine says why. Peers still come from bootnodes and discv4, so this
+        // is a note, not a fault.
+        s.dnsDiscoveryWarning?.let {
+            StatusRow("DNS discovery", "off — $it", help = StatusHelp.DNS_DISCOVERY)
+        }
         // Pseudo-sleep observability: how much the node has idle-slept, and when/why it
         // last woke. Foreground (opening the app) is excluded from the "last woke" reason,
         // so this keeps showing the last real request/catch-up wake even as you view it.
@@ -2995,6 +3001,11 @@ private object StatusHelp {
     const val CONNECTION = "Whether the device's current network is metered (mobile data, a " +
         "hotspot) or unmetered (Wi-Fi, Ethernet), as the app told the engine; \"unknown\" " +
         "where the host cannot tell (desktop). For debugging."
+    const val DNS_DISCOVERY = "EIP-1459 peer lists come from the DNS resolver this device is " +
+        "configured with — only that one, never a public resolver, so DNS-over-TLS, a VPN or " +
+        "a local Tor port stay in force. A resolver that answers no TXT record (a filter, a " +
+        "captive portal) turns the walk off and says so here; peers still come from the " +
+        "bootnodes and peer discovery."
     const val SLEEP = "Idle-sleep summary: \"always on\" if this host can't idle-sleep, " +
         "\"never slept\", or the total time paused over N pauses."
     const val LAST_WOKE = "When the node last woke on a real request, and why (foreground/" +

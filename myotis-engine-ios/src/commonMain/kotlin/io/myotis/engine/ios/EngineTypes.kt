@@ -163,6 +163,8 @@ data class StatusSnapshot(
     /** The bundled checkpoint table's alarm (rule D1): every read resting on the table is
      *  refused, and the host shows why. null = none raised. */
     val checkpointAlarm: String? = null,
+    /** Why EIP-1459 DNS discovery cannot run, or null: ABI >= 64. */
+    val dnsDiscoveryWarning: String? = null,
 )
 
 /**

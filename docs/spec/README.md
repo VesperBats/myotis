@@ -291,7 +291,7 @@ engine and inject platform-specific adapters through small interfaces ("ports"):
             │                         ENGINE  (node-core + rpc-backend)                        │
             │  NodeRegistry → Map<network, ChainStack>                                         │
             │  ChainStack = RLPx + discv4 + discv5 + BeaconLightClient + VerifiedRpcBackend    │
-            │  Ports (injected): PeerCache, ClPeerCache, DnsServerProvider, CcipGateway,       │
+            │  Ports (injected): PeerCache, ClPeerCache, DnsTxtLookup, CcipGateway,            │
             │                    SnapQualitySink, RpcLogger, RpcClock, key storage             │
             └───────────────┬───────────────────────┬───────────────────────┬────────────────┘
                             │                        │                       │
@@ -383,7 +383,7 @@ hashes/addresses as bytes on the read API and 0x-hex strings in result records.
 | `NodeKeyStore` | 32-byte secp256k1 identity: `load(net) -> bytes?`, `store(net, bytes)` | hex file (`nodekey-<net>.hex`) | app-private file / keystore |
 | `EnginePeerCache` | EL peer cache: `add(host, port, pubkeyHex, snap)`, `recordSnapServed/Failure`, `recordConnectFailure`, `load() -> [CachedPeerInfo]`, `close()` | file (`peers-<net>.cache`) | app-private file |
 | `EngineClPeerCache` | CL peer cache: multiaddrs + failure counts + `ServedRange`/`BootstrapPeer` records + light-client verdicts | file (`cl-peers-<net>.cache`) | app-private file |
-| `DnsServers` | DNS IPs for EIP-1459 TXT lookups | null → system DNS | active-network DNS IPs |
+| `DnsTxtLookup` | EIP-1459 TXT lookups over the OS lookup API; a refusal throws, never routed around | null → the system's configured resolvers (no public fallback) | `DnsResolver.rawQuery` (Android) / `DNSServiceQueryRecord` (iOS) |
 | `HttpGateway` | CCIP-Read transport: `request(method, url, body) -> String`, BLOCKING, throw on failure | java.net.http | HttpURLConnection (Android; the iOS host drives no CCIP yet) |
 | `EngineLogger`, `EngineClock` | log sink + monotonic clock | null → engine defaults | platform log/clock |
 
@@ -398,8 +398,9 @@ quality drives dial priority (CONFIRMED first). Mainnet's files carry no `-<net>
 > *Status:* the Rust engine owns its caches under `EngineConfig.dataDir` (same file
 > formats); it ignores the cache ports, `NodeKeyStore` (its node key is generated per start)
 > and the logger/clock, reaches `HttpGateway` only through the JVM hosts' `CcipDriver`, and
-> takes a non-null `DnsServers` only as "DNS discovery off". The ports stay on `EnginePorts`
-> for the Java engine (`myotis-engine-rust/.../RustMyotisEngine.java`).
+> walks EIP-1459 DNS trees on every platform — through a host-supplied `DnsTxtLookup` where
+> there is one, else through the system's own resolver configuration. The ports stay on
+> `EnginePorts` for the Java engine (`myotis-engine-rust/.../RustMyotisEngine.java`).
 
 ### 5.3 The verified-read backend: `VerifiedReads` (the eth_* contract)
 

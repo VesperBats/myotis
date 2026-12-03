@@ -26,7 +26,8 @@ use std::ffi::{c_char, CStr, CString};
 use napi::bindgen_prelude::Object;
 mod scheduler;
 mod admission;
-use napi::{Env, Result};
+use napi::sys;
+use napi::{Env, Error, Result};
 use napi_derive::napi;
 
 // The C ABI of myotis-engine (capi.rs / rust/include/myotis_engine.h; the
@@ -46,7 +47,8 @@ use myotis_engine::capi::{
     myotis_get_transaction_receipt_json, myotis_import_log_index_files, myotis_init,
     myotis_log_index_status_json, myotis_network_metering, myotis_pause, myotis_pending_nonce_overlay,
     myotis_request_account_json, myotis_resolve_ens_json, myotis_resume,
-    myotis_send_raw_transaction_json, myotis_set_boot_enodes, myotis_set_log_index_config,
+    myotis_send_raw_transaction_json, myotis_set_boot_enodes, myotis_set_dns_discovery,
+    myotis_set_dns_txt_lookup, myotis_set_log_index_config,
     myotis_set_network_metering,
     myotis_set_ws_bound_periods, myotis_start,
     myotis_status_json, myotis_stop, myotis_string_free,
@@ -75,6 +77,28 @@ const NUL_INVALID_PARAMS: &str = r#"{"error":"argument contains NUL","code":-326
 
 fn c_arg(s: &str) -> std::result::Result<CString, String> {
     CString::new(s).map_err(|_| r#"{"error":"argument contains NUL"}"#.to_string())
+}
+
+/// A Rust string crossing back into C, ownership handed over (`CString` — the
+/// same allocator the engine frees with). Null when the text holds a NUL.
+/// The engine frees a TXT callback's answer with `free(3)`, so it is `malloc`ed
+/// here rather than made by `CString` (whose `into_raw` only promises the global
+/// allocator's rules — today the same, but not by contract).
+fn c_string(s: String) -> *mut c_char {
+    if s.as_bytes().contains(&0) {
+        return std::ptr::null_mut();
+    }
+    let bytes = s.as_bytes();
+    // SAFETY: a non-null malloc of len+1, written once and NUL-terminated.
+    unsafe {
+        let p = libc::malloc(bytes.len() + 1).cast::<u8>();
+        if p.is_null() {
+            return std::ptr::null_mut();
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+        *p.add(bytes.len()) = 0;
+        p.cast::<c_char>()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -206,6 +230,150 @@ pub fn set_network_metering(code: i32) -> bool {
 #[napi]
 pub fn network_metering() -> i32 {
     myotis_network_metering()
+}
+
+/// The host's TXT lookups for EIP-1459 DNS discovery (`setDnsTxtLookup`), or
+/// their withdrawal with `undefined`/`null`. The JS function is called on an
+/// engine worker, blocks until it answers, and returns the name's TXT records
+/// (strings, each one record) or `null` when the resolver refused. Supplying
+/// one allows discovery; without one an Electron host on desktop still resolves
+/// through the system's configured servers. See also `setDnsDiscovery`.
+///
+/// **The function must answer synchronously.** The callback blocks a worker
+/// thread on it (at most `TXT_WAIT`), and only the function's return value is
+/// read — a `Promise` converts to `null` and is therefore indistinguishable
+/// from a refusal. Node's own `dns.resolveTxt` is promise-based, so a host wraps
+/// a synchronous resolver around it (a `spawnSync'd` helper, or the `dns.lookup`
+/// callback driven through `Atomics.wait`).
+#[napi]
+pub fn set_dns_txt_lookup(
+    env: Env,
+    lookup: Option<napi::bindgen_prelude::Function<String, Option<Vec<String>>>>,
+) -> Result<bool> {
+    let made = match &lookup {
+        None => None,
+        Some(f) => {
+            let built = f
+                .build_threadsafe_function::<String>()
+                .build_callback(|ctx: napi::threadsafe_function::ThreadsafeCallContext<String>| {
+                    Ok((ctx.value,))
+                })?;
+            // An idle addon does not keep the Node process alive: a registration
+            // must not outlive the engine's own work as a reason to stay up
+            // (`txt_cb`'s wait is a plain condvar, so nothing needs the ref).
+            // Same rule as the scheduler's completion function.
+            let status = unsafe { sys::napi_unref_threadsafe_function(env.raw(), built.raw()) };
+            if status != sys::Status::napi_ok {
+                return Err(Error::from_reason(format!(
+                    "napi_unref_threadsafe_function: {status}"
+                )));
+            }
+            Some(std::sync::Arc::new(built))
+        }
+    };
+    let generation = TXT_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let installed = {
+        let mut slot = TXT_TSFN.get_or_init(Default::default).lock().unwrap();
+        *slot = made;
+        slot.is_some()
+    };
+    // Register only while there is one: with a `txt_cb` that answers `null` for
+    // an empty slot, the walk would prefer it over the desktop's system
+    // resolvers and find nothing.
+    let on = match installed {
+        // The state is the global slot above, so `user_data` only carries this
+        // registration's generation. The release clears the slot, which drops the
+        // function and the environment handle it holds, as soon as no walk can
+        // still call it — rather than at the next registration.
+        true => myotis_set_dns_txt_lookup(
+            Some(txt_cb),
+            Some(release_txt_tsfn),
+            generation as *mut std::ffi::c_void,
+        ),
+        false => myotis_set_dns_txt_lookup(None, None, std::ptr::null_mut()),
+    };
+    Ok(on)
+}
+
+/// Registration counter: a release must only clear a slot that still holds *its*
+/// function. A replaced one has already been overwritten by the newer
+/// registration, whose release comes later.
+static TXT_GEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The lookup's release (see `set_dns_txt_lookup`): the engine is done with this
+/// registration, so the threadsafe function can go.
+extern "C" fn release_txt_tsfn(user_data: *mut std::ffi::c_void) {
+    if TXT_GEN.load(std::sync::atomic::Ordering::SeqCst) != user_data as usize {
+        return; // a newer registration owns the slot
+    }
+    let _ = TXT_TSFN
+        .get_or_init(Default::default)
+        .lock()
+        .map(|mut slot| slot.take());
+}
+
+/// Allow or forbid EIP-1459 DNS discovery (the engine's process-global switch).
+/// Only the resolvers the device is configured with are asked, never a public
+/// fallback. Returns the state now in force.
+#[napi]
+pub fn set_dns_discovery(on: bool) -> bool {
+    myotis_set_dns_discovery(on)
+}
+
+/// The lookups `setDnsTxtLookup` installed, if any.
+type TxtTsfn = napi::threadsafe_function::ThreadsafeFunction<
+    String,
+    Option<Vec<String>>,
+    (String,),
+    napi::Status,
+    false,
+>;
+
+/// Behind an `Arc` so a lookup can clone it out and drop the lock before it
+/// blocks (`ThreadsafeFunction` is not `Clone`, and the EL and CL walks ask
+/// concurrently).
+static TXT_TSFN: std::sync::OnceLock<std::sync::Mutex<Option<std::sync::Arc<TxtTsfn>>>> =
+    std::sync::OnceLock::new();
+
+/// How long one host lookup may take before the engine treats it as refused
+/// (the query itself is bounded by the host's own DNS timeout).
+const TXT_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// The engine's view of the host lookup: marshal onto the JS thread, block for
+/// the answer, and answer in the C ABI's shape (a JSON array the engine frees
+/// with `free(3)`, or NULL for a refusal).
+extern "C" fn txt_cb(_user_data: *mut std::ffi::c_void, name: *const c_char) -> *mut c_char {
+    use napi::threadsafe_function::ThreadsafeFunctionCallMode;
+    if name.is_null() {
+        return std::ptr::null_mut();
+    }
+    let name = unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned();
+    // Cloned out of the lock: the wait below blocks for up to `TXT_WAIT`, and the
+    // EL and CL walks ask concurrently.
+    let Some(tsfn) = TXT_TSFN
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .as_ref()
+        .cloned()
+    else {
+        return std::ptr::null_mut();
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let status = tsfn.call_with_return_value(name, ThreadsafeFunctionCallMode::NonBlocking, move |r, _env| {
+        let _ = tx.send(r.ok().flatten());
+        Ok(())
+    });
+    if status != napi::Status::Ok {
+        return std::ptr::null_mut();
+    }
+    match rx.recv_timeout(TXT_WAIT) {
+        Ok(Some(records)) => match serde_json::to_string(&records) {
+            Ok(json) => crate::c_string(json),
+            Err(_) => std::ptr::null_mut(),
+        },
+        _ => std::ptr::null_mut(),
+    }
 }
 
 /// Status JSON object (camelCase keys), or "{}" for an unknown handle.

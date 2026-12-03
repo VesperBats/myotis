@@ -20,6 +20,8 @@
 //! (`uniffi::setup_scaffolding!()` lives in lib.rs — the macro must run at the
 //! crate root because `#[uniffi::export]` resolves its `UniFfiTag` there.)
 
+use std::sync::Arc;
+
 /// ABI handshake: installs the ring-buffer tracing subscriber (idempotent) and
 /// returns the compiled-in [`crate::ABI_VERSION`]. UniFFI's checksum validation
 /// already guarantees signature compatibility; this coarse version remains for
@@ -105,6 +107,71 @@ pub fn set_tor_storage_dirs(state_dir: String, cache_dir: String) -> bool {
 #[uniffi::export]
 pub fn set_dns_discovery(on: bool) -> bool {
     crate::host::set_dns_discovery(on)
+}
+
+/// The host's own TXT lookups for the EIP-1459 walk (#809), implemented over
+/// the OS lookup API that honours the user's resolver settings (Android:
+/// `DnsResolver.rawQuery`). The JVM desktop leaves it unset — it has a system
+/// resolver configuration the engine reads itself.
+///
+/// A *callback* interface, not a foreign-implemented object: the host never
+/// gets one back from Rust, and the object form would drag
+/// `java.lang.ref.Cleaner` (API 33) into the Android bindings past minSdk 29.
+#[uniffi::export(callback_interface)]
+pub trait DnsTxtLookup: Send + Sync {
+    /// The TXT records at `name`, each its segments concatenated (empty when the
+    /// name has none), or `None` when the resolver refused the query or it
+    /// failed. A refusal is respected: the engine asks no other server.
+    ///
+    /// A `Result` so a failing host cannot abort the process: UniFFI cannot lift
+    /// a foreign exception into `None` (it panics the engine, which is
+    /// `panic = abort`), so [`HostTxtError`] carries "the host's lookup failed".
+    fn txt(&self, name: String) -> Result<Option<Vec<String>>, HostTxtError>;
+}
+
+/// Why a host's TXT lookup produced no answer. Only the status/log line keeps
+/// the text; the walk treats both as a refusal, exactly like `None`.
+#[derive(Debug, uniffi::Error)]
+pub enum HostTxtError {
+    /// The host threw, or could not marshal its answer.
+    Host { reason: String },
+}
+
+impl std::fmt::Display for HostTxtError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Host { reason } => write!(f, "the host's TXT lookup failed: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for HostTxtError {}
+
+impl From<uniffi::UnexpectedUniFFICallbackError> for HostTxtError {
+    fn from(e: uniffi::UnexpectedUniFFICallbackError) -> Self {
+        Self::Host { reason: e.reason }
+    }
+}
+
+/// Hand the engine the host's TXT lookups, or take them back with `None` —
+/// which leaves the walk to the system's configured servers where the platform
+/// has them (desktop) and unavailable where it doesn't. Supplying one also
+/// allows DNS discovery. Process-global, not per-handle: it is the device's
+/// resolver. Returns the state now in force.
+#[uniffi::export]
+pub fn set_dns_txt_lookup(lookup: Option<Box<dyn DnsTxtLookup>>) -> bool {
+    match lookup {
+        Some(l) => crate::host::set_dns_txt_lookup(Some(Arc::new(move |name: String| {
+            match l.txt(name) {
+                Ok(answer) => answer,
+                Err(e) => {
+                    tracing::debug!("{e}");
+                    None
+                }
+            }
+        }))),
+        None => crate::host::set_dns_txt_lookup(None),
+    }
 }
 
 /// The host's word on the device's current network, for the data-usage

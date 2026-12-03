@@ -57,11 +57,12 @@ serde_json = "1"
 # invisible on Android; hosts pump the drain into their own log pipeline).
 tracing = "=0.1.44"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-
-# localtime_r, for the data-usage ledger's local day (usage.rs). Already in the
-# lock through tokio.
-[target.'cfg(unix)'.dependencies]
+# Both uses need it on every platform, not just unix: `free(3)` on a host-allocated
+# TXT answer (capi.rs, whose contract is malloc'd memory — Windows' crt free is the
+# host's too), and localtime_r for the data-usage ledger's local day (usage.rs).
+# Already in the lock through tokio.
 libc = "0.2"
+
 
 [dev-dependencies]
 # The block/header types (re-exported through myotis-net) are constructed directly
@@ -70,3 +71,6 @@ myotis-core = { path = "../myotis-core" }
 # The recorded RelayAdapt7702 shield (rust/testdata/evm): its request must parse
 # here exactly as the replay reads it.
 myotis-evm = { path = "../myotis-evm", features = ["fixture"] }
+# `start_paused` for the tests that must not wait real time (the host lookup's
+# 10 s cap); a feature only, no crate of its own.
+tokio = { version = "=1.54.1", features = ["test-util", "macros", "time"] }

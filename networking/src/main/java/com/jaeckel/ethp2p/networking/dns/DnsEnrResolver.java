@@ -7,8 +7,13 @@ import org.apache.tuweni.crypto.Hash;
 import org.apache.tuweni.crypto.SECP256K1;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.xbill.DNS.Lookup;
+import org.xbill.DNS.DClass;
+import org.xbill.DNS.Message;
+import org.xbill.DNS.Name;
+import org.xbill.DNS.Rcode;
+import org.xbill.DNS.ResolverConfig;
 import org.xbill.DNS.Record;
+import org.xbill.DNS.Section;
 import org.xbill.DNS.TXTRecord;
 import org.xbill.DNS.Type;
 
@@ -37,6 +42,19 @@ import java.util.concurrent.TimeUnit;
  *
  * <p>Only the ENR subtree ({@code e=}) is walked; the link subtree ({@code l=})
  * is ignored because this client doesn't chase cross-tree links.
+ *
+ * <p><b>Only the resolvers the system is configured with are asked (#809).</b>
+ * There is no public fallback ({@code 1.1.1.1}/{@code 8.8.8.8} are gone): a user
+ * who routes DNS over a local Tor {@code DNSPort}, {@code dnscrypt-proxy} or
+ * DNS-over-TLS must not have a walk query the clearnet from their real IP
+ * around the setup they chose. A resolver that refuses TXT (a filter, a captive
+ * portal, Tor) is respected — the walk then finds nothing ({@link #lastFailure()}
+ * says why, once, and the caller carries on with bootnodes and discv4).
+ *
+ * <p>The lookups come from the {@link TxtResolver} handed in: on Android the
+ * host performs them through {@code DnsResolver.rawQuery}, which honours Private
+ * DNS, VPN DNS and per-app network rules. Without one they go to the system's
+ * configured servers through dnsjava, which is what a desktop has.
  */
 public final class DnsEnrResolver {
 
@@ -53,31 +71,33 @@ public final class DnsEnrResolver {
     static final int DEFAULT_MAX_DEPTH = 16;
     /** Grace beyond the deadline to let an in-flight tree walk return its partial
      *  results before we snapshot them. Covers one last lookup (which may try a few
-     *  servers). Without it, results collected right at the deadline are dropped. */
-    private static final Duration SHUTDOWN_GRACE = Duration.ofSeconds(5);
+     *  servers), so it must exceed the longest a single one can block: a host lookup
+     *  — {@code DnsResolver.rawQuery} is bounded at 8 s on Android — or a few
+     *  {@link #LOOKUP_TIMEOUT} server attempts on the dnsjava path. Without it, the
+     *  ENRs collected right at the deadline are dropped by {@code shutdownNow}. */
+    private static final Duration SHUTDOWN_GRACE = Duration.ofSeconds(10);
 
     private final TxtResolver txtResolver;
     private final int maxNodes;
     private final int maxDepth;
 
-    /** Explicit DNS server IPs to query, highest priority first. Empty = use the
-     *  JVM/system resolver config. dnsjava's default {@code SimpleResolver()} relies
-     *  on {@code ResolverConfig} reading /etc/resolv.conf, which is absent on Android
-     *  (the lookup then fails with "network error"), so the Android layer must inject
-     *  the active network's DNS servers here via {@link #setDnsServerIps}. */
-    private volatile List<String> dnsServerIps = List.of();
+    /** Why the last walk failed at a root, or null when it did not. The caller
+     *  shows it once as a status: it is a property of the resolver, not of a tree,
+     *  so the FIRST failure of a walk stands for all of it (several trees with
+     *  several wordings must not make the status flicker). */
+    private final java.util.concurrent.atomic.AtomicReference<String> lastFailure =
+            new java.util.concurrent.atomic.AtomicReference<>();
 
+    /** The system's configured resolvers, through dnsjava. */
     public DnsEnrResolver() {
         this.maxNodes = DEFAULT_MAX_NODES;
         this.maxDepth = DEFAULT_MAX_DEPTH;
         this.txtResolver = this::instanceTxtLookup;
     }
 
-    /** Set the DNS server IP(s) used for TXT lookups (e.g. the active network's
-     *  resolvers from Android's ConnectivityManager). Queried before the public-DNS
-     *  fallbacks. Safe to call before {@code resolveAll*}. */
-    public void setDnsServerIps(List<String> ips) {
-        this.dnsServerIps = ips == null ? List.of() : List.copyOf(ips);
+    /** The host's own TXT lookups (the {@code DnsTxtLookup} port). */
+    public DnsEnrResolver(TxtResolver resolver) {
+        this(resolver, DEFAULT_MAX_NODES, DEFAULT_MAX_DEPTH);
     }
 
     /** Package-private for tests. */
@@ -87,8 +107,77 @@ public final class DnsEnrResolver {
         this.maxDepth = maxDepth;
     }
 
+    /** Why the last {@code resolveAll*} left trees unwalked, or null. */
+    public String lastFailure() {
+        return lastFailure.get();
+    }
+
+    /**
+     * Why a tree failed at its root — the status' closed set of reasons, the
+     * Rust twin's ({@code WalkErrorKind}) word for word. Received text stays in
+     * the log.
+     */
+    enum Reason {
+        /** The resolver answered no TXT at the tree's apex. */
+        NO_ROOT("the tree's apex carries no enrtree-root TXT record"),
+        /** No answer to the root query at all: refused, timed out, no resolver. */
+        LOOKUP("the DNS resolver did not answer the root query"),
+        /** A root record that does not parse. */
+        MALFORMED("the tree's root record is malformed"),
+        /** A root record that does not verify against the tree's key. */
+        BAD_SIGNATURE("the tree's root record does not verify");
+
+        private final String status;
+
+        Reason(String status) {
+            this.status = status;
+        }
+
+        String status() {
+            return status;
+        }
+    }
+
+    /**
+     * Classify a walk failure. The messages are {@code parseAndVerifyRoot}'s, so
+     * they must not drift out from under the prefixes here (the Rust twin
+     * {@code root_failure} does the same; {@code ReasonTest} pins it). Anything
+     * that is not one of them is the root query itself failing: a host port's
+     * refusal reaches the walk as its own exception, as does dnsjava's.
+     */
+    static Reason reasonOf(Throwable e) {
+        if (e instanceof RefusedText) return Reason.LOOKUP;
+        String message = String.valueOf(e.getMessage());
+        if (message.startsWith("no enrtree-root")) return Reason.NO_ROOT;
+        if (message.startsWith("root sig")) return Reason.BAD_SIGNATURE;
+        return Reason.MALFORMED;
+    }
+
+    /** A host's TXT lookups: the records at a name (empty when it has none), and a
+     *  throw when the resolver refused. Tests inject one; production passes the
+     *  host's port. */
+    @FunctionalInterface
+    public interface TxtResolver {
+        List<String> lookup(String name) throws Exception;
+    }
+
+    /** The resolver refused or could not answer the TXT query — the twin of the
+     *  {@code api.ports.DnsTxtLookup.Refused} a host raises. */
+    public static final class RefusedText extends Exception {
+        private static final long serialVersionUID = 1L;
+
+        public RefusedText(String message) {
+            super(message);
+        }
+
+        public RefusedText(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
     /** Resolve every tree URL in parallel and concatenate successful ENR lists. */
     public List<Enr> resolveAll(List<EnrTreeUrl> urls, Duration timeout) {
+        lastFailure.set(null);
         if (urls == null || urls.isEmpty()) return List.of();
         long start = System.nanoTime();
         long deadline = start + timeout.toNanos();
@@ -106,6 +195,13 @@ public final class DnsEnrResolver {
                     try {
                         all.addAll(resolve(url, deadline));
                     } catch (Exception e) {
+                        // A root that is missing or unverifiable: no walk, and the
+                        // hosts hear why once (nothing else is asked — the resolver
+                        // in front of us answered). The first failure stands, and it
+                        // is the reason's fixed words, not the message: that one
+                        // carries the record as received, i.e. a stranger's text, and
+                        // this ends up on the wallet's status — only the log gets it.
+                        lastFailure.compareAndSet(null, reasonOf(e).status());
                         log.warn("[dns] {} failed: {}", url.domain(), e.getMessage());
                     }
                 });
@@ -141,7 +237,16 @@ public final class DnsEnrResolver {
      * subtree fetch failure is logged and the walk continues with remaining nodes.
      */
     public List<Enr> resolve(EnrTreeUrl url, long deadlineNanos) throws Exception {
-        String rootTxt = txtResolver.lookup(url.domain());
+        String rootTxt;
+        try {
+            rootTxt = pickRootRecord(txtResolver.lookup(url.domain()));
+        } catch (RefusedText e) {
+            throw e; // already the resolver's refusal
+        } catch (Exception e) {
+            // Whatever else a port (or dnsjava) throws, the root query failed.
+            throw new RefusedText(String.valueOf(e.getMessage()), e);
+        }
+        if (rootTxt == null) throw new IllegalStateException("no enrtree-root TXT record at " + url.domain());
         Root root = parseAndVerifyRoot(rootTxt, url.publicKey());
 
         List<Enr> enrs = new ArrayList<>();
@@ -167,7 +272,16 @@ public final class DnsEnrResolver {
             fetches++;
             String txt;
             try {
-                txt = txtResolver.lookup(node.hash + "." + url.domain());
+                String name = node.hash + "." + url.domain();
+                // A name may serve more than the tree's record (a zone apex with an
+                // SPF record does): pick the record that hashes to the label, as
+                // geth and the Rust twin do — that hash is the whole of the tree's
+                // integrity below the signed root.
+                txt = pickTreeRecord(name, txtResolver.lookup(name));
+                if (txt == null) {
+                    log.debug("[dns] no record at {} hashes to its label", name);
+                    continue;
+                }
             } catch (Exception e) {
                 log.warn("[dns] subnode {}.{} failed: {}", node.hash, url.domain(), e.getMessage());
                 continue;
@@ -190,6 +304,58 @@ public final class DnsEnrResolver {
             }
         }
         return enrs;
+    }
+
+    /**
+     * The record at {@code name} that belongs to the tree, or null: the first one
+     * whose keccak256 truncated to 16 bytes, base32, is {@code label}. A name
+     * serving only other records was not published under this root (or the zone
+     * was altered in flight).
+     *
+     * <p>The root is fetched under the bare domain, where no label applies, so it
+     * goes through {@link #pickRootRecord} directly; the fallback here covers a
+     * subnode name whose only answer is the apex's root record, which then reads
+     * as an unexpected record instead of vanishing.
+     */
+    static String pickTreeRecord(String name, List<String> records) {
+        if (records == null || records.isEmpty()) return null;
+        String label = name.split("\\.", 2)[0];
+        for (String record : records) {
+            String txt = record == null ? "" : record.trim();
+            if (labelOf(txt).equalsIgnoreCase(label)) return txt;
+        }
+        return pickRootRecord(records);
+    }
+
+    /** The tree's root record among a domain's TXT records, or null. A zone apex
+     *  may carry unrelated records (SPF, a verification token). */
+    static String pickRootRecord(List<String> records) {
+        if (records == null) return null;
+        for (String record : records) {
+            String txt = record == null ? "" : record.trim();
+            if (txt.startsWith(ROOT_PREFIX)) return txt;
+        }
+        return null;
+    }
+
+    /** Base32 (unpadded, RFC 4648) of the first 16 bytes of the record's keccak256. */
+    static String labelOf(String txt) {
+        byte[] hash = Hash.keccak256(Bytes.wrap(txt.getBytes(StandardCharsets.UTF_8))).toArrayUnsafe();
+        byte[] head = java.util.Arrays.copyOf(hash, 16);
+        String alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        StringBuilder out = new StringBuilder(26);
+        int buffer = 0, bits = 0;
+        for (byte b : head) {
+            buffer = (buffer << 8) | (b & 0xff);
+            bits += 8;
+            while (bits >= 5) {
+                bits -= 5;
+                out.append(alphabet.charAt((buffer >> bits) & 31));
+            }
+            buffer &= (1 << bits) - 1;
+        }
+        if (bits > 0) out.append(alphabet.charAt((buffer << (5 - bits)) & 31));
+        return out.toString();
     }
 
     // ---- root record parse + signature verify ----
@@ -255,93 +421,85 @@ public final class DnsEnrResolver {
         return new Root(eRoot, lRoot, seq);
     }
 
-    // ---- dnsjava lookup ----
-
-    /** Abstraction so tests can inject a fake TXT resolver. */
-    @FunctionalInterface
-    interface TxtResolver {
-        String lookup(String name) throws Exception;
-    }
+    // ---- the system resolver ----
 
     /** Per-DNS-query timeout. Caps blocking on a single unresponsive nameserver so
      *  the overall deadline in {@link #resolveAll} can actually fire. */
     private static final Duration LOOKUP_TIMEOUT = Duration.ofSeconds(2);
 
-    /** A DNS server to try. {@code ip == null} uses dnsjava's system-config resolver
-     *  (works off-Android, no-op on Android). {@code tcp} forces DNS-over-TCP, which
-     *  the Android emulator's SLIRP NAT forwards to public resolvers even when its own
-     *  UDP DNS relay (10.0.2.3) is broken — the failure mode we actually hit. */
-    private record DnsServer(String ip, boolean tcp) {
-        @Override public String toString() {
-            return (ip == null ? "system" : ip) + (tcp ? "/tcp" : "");
+    /** The system's configured resolvers, in order, through dnsjava — the desktop
+     *  path. Android's {@code /etc/resolv.conf} is gone, so a host there passes its
+     *  own {@link TxtResolver} ({@code DnsResolver.rawQuery}). Nothing else is
+     *  tried: no public fallback. */
+    private List<String> instanceTxtLookup(String name) throws Exception {
+        var servers = ResolverConfig.getCurrentConfig().servers();
+        if (servers.isEmpty()) {
+            throw new RefusedText(
+                    "no DNS resolver configured (the platform has no resolver configuration)");
         }
-    }
-
-    /** Public DNS fallbacks, tried after explicit/system servers. Over TCP because
-     *  that's the path proven reachable on the emulator when UDP DNS is dead. */
-    private static final List<DnsServer> PUBLIC_DNS_FALLBACKS =
-            List.of(new DnsServer("1.1.1.1", true), new DnsServer("8.8.8.8", true));
-
-    /** The server that last answered, tried first on subsequent lookups. A tree walk
-     *  is many TXT lookups; without this every one would re-pay the dead-primary tax
-     *  (broken emulator DNS) before failing over. Pin it once, then go straight there. */
-    private volatile DnsServer lastGood;
-
-    /** Try each candidate DNS server until one resolves the TXT record.
-     *  Order: last-good → explicit {@link #dnsServerIps} → system → public DNS. */
-    private String instanceTxtLookup(String name) throws Exception {
-        List<DnsServer> candidates = new ArrayList<>();
-        DnsServer pinned = lastGood;
-        if (pinned != null) candidates.add(pinned);
-        for (String ip : dnsServerIps) candidates.add(new DnsServer(ip, false));
-        if (dnsServerIps.isEmpty()) candidates.add(new DnsServer(null, false));
-        candidates.addAll(PUBLIC_DNS_FALLBACKS);
         Exception last = null;
-        for (DnsServer cand : candidates) {
+        for (var server : servers) {
             try {
-                String result = txtLookupVia(name, cand);
-                lastGood = cand;
-                return result;
-            } catch (Exception e) {
+                return txtLookupVia(name, server);
+            } catch (Silent e) {
+                // This server never answered at all (a timeout, a dead socket). The
+                // resolver has not spoken yet, so the next one in the system's own
+                // order is asked.
                 last = e;
-                log.debug("[dns] TXT {} via {} failed: {}", name, cand, e.getMessage());
+                log.debug("[dns] TXT {} via {}: no answer: {}", name, server, e.getMessage());
+            } catch (RefusedText e) {
+                // The server answered and said no (REFUSED, FORMERR, SERVFAIL): the
+                // resolver has a verdict, and asking a sibling would route around
+                // it (#809). The host port path behaves the same — it throws.
+                log.debug("[dns] TXT {} via {} refused: {}", name, server, e.getMessage());
+                throw e;
             }
         }
-        throw last != null ? last
-                : new IllegalStateException("no DNS server resolved " + name);
+        throw last != null ? last : new RefusedText("no DNS server answered " + name);
     }
 
-    private static String txtLookupVia(String name, DnsServer server) throws Exception {
-        Lookup lookup = new Lookup(name, Type.TXT);
-        org.xbill.DNS.SimpleResolver resolver = (server.ip() == null)
-                ? new org.xbill.DNS.SimpleResolver()
-                : new org.xbill.DNS.SimpleResolver(server.ip());
+    /** A nameserver that neither answered nor refused: no reply at all. */
+    private static final class Silent extends Exception {
+        private static final long serialVersionUID = 1L;
+
+        Silent(String message) {
+            super(message);
+        }
+    }
+
+    private static List<String> txtLookupVia(String name, java.net.InetSocketAddress server)
+            throws Exception {
+        org.xbill.DNS.SimpleResolver resolver = new org.xbill.DNS.SimpleResolver(server);
         resolver.setTimeout(LOOKUP_TIMEOUT);
-        if (server.tcp()) resolver.setTCP(true);
-        lookup.setResolver(resolver);
-        Record[] records = lookup.run();
-        if (lookup.getResult() != Lookup.SUCCESSFUL || records == null || records.length == 0) {
-            throw new IllegalStateException(
-                    "TXT lookup failed for " + name + ": " + lookup.getErrorString());
+        Message answer;
+        try {
+            // The query is asked directly, not through `Lookup`: that class folds a
+            // timeout and a SERVFAIL into the same result code, and the difference
+            // decides whether a sibling server may be asked.
+            Name qname = Name.fromString(name, Name.root);
+            answer = resolver.send(Message.newQuery(Record.newRecord(qname, Type.TXT, DClass.IN)));
+        } catch (java.io.IOException e) {
+            throw new Silent(String.valueOf(e.getMessage()));
         }
-        // EIP-1459 treats a single TXT RR (possibly split into multiple 255-char
-        // segments) as the authoritative record. Multiple TXT RRs at the same name
-        // would represent distinct values, and concatenating across them would
-        // corrupt the record and break signature verification. If the resolver
-        // returns more than one, log and use the first.
-        List<TXTRecord> txts = new ArrayList<>();
+        int rcode = answer.getHeader().getRcode();
+        // A name that is not there and a name without TXT records both count as "no
+        // record": the resolver answered, the answer is just empty.
+        if (rcode == Rcode.NXDOMAIN) return new ArrayList<>();
+        if (rcode != Rcode.NOERROR) {
+            throw new RefusedText("TXT lookup for " + name + " answered " + Rcode.string(rcode));
+        }
+        List<String> out = new ArrayList<>();
+        List<Record> records = answer.getSection(Section.ANSWER);
+        if (records == null) return out;
+        // One string per TXT record, its segments concatenated in order (TXT
+        // strings are at most 255 bytes; a long ENR is split over several).
         for (Record r : records) {
-            if (r instanceof TXTRecord txt) txts.add(txt);
+            if (!(r instanceof TXTRecord txt)) continue;
+            StringBuilder sb = new StringBuilder();
+            for (Object seg : txt.getStrings()) sb.append(seg);
+            out.add(sb.toString());
         }
-        if (txts.isEmpty()) {
-            throw new IllegalStateException("no TXT records for " + name);
-        }
-        if (txts.size() > 1) {
-            log.warn("[dns] {} returned {} TXT records; using the first", name, txts.size());
-        }
-        StringBuilder sb = new StringBuilder();
-        for (Object seg : txts.get(0).getStrings()) sb.append(seg);
-        return sb.toString();
+        return out;
     }
 
     // ---- small utilities ----

@@ -54,7 +54,7 @@ class EngineDecodingTest {
             """"finalizedBlockNumber":0,"executionBlockNumber":0,"elHunting":false,""" +
             """"peerHeaderRequests":0,"peerHeaderRequestsServed":0,""" +
             """"peerBodyRequests":0,"peerBodyRequestsServed":0,"upgradeAdvisory":null,""" +
-            """"dataUsage":null,"networkMetering":"UNKNOWN"}"""
+            """"dataUsage":null,"networkMetering":"UNKNOWN","dnsDiscovery":null}"""
 
     /** A synthetic catching-up shape (real running numbers, the EL counts too). */
     private val catchingUp =
@@ -103,6 +103,7 @@ class EngineDecodingTest {
         assertEquals(0L, s.optimisticBlockNumber)
         assertFalse(s.lcHunting)
         assertNull(s.upgradeAdvisory)
+        assertNull(s.dnsDiscoveryWarning, "no discovery warning when the engine names none")
         assertFalse(EngineDecoding.status(notStarted).serveable)
     }
 

@@ -161,9 +161,11 @@ public final class JavaMyotisEngine implements MyotisEngine {
                         ? PortBridges.toCcipGateway(ports.httpGateway(), httpExecutor)
                         : null,
                 config.syncSnapshotPath() != null ? Paths.get(config.syncSnapshotPath()) : null);
+        if (ports.dnsTxtLookup() != null) {
+            stack.setTxtLookup(PortBridges.toTxtResolver(ports.dnsTxtLookup()));
+        }
         if (config.targetSnapPeers() > 0) {
-            stack.configureSnapMaintainer(config.targetSnapPeers(),
-                    PortBridges.toDnsServerProvider(ports.dnsServers()));
+            stack.configureSnapMaintainer(config.targetSnapPeers());
         }
 
         JavaChainHandle handle = new JavaChainHandle(stack, config.strictStateFreshness());

@@ -80,6 +80,19 @@ import java.util.List;
  *                              Kept across restarts; hosts show it. The node's own
  *                              verified finding, not peer data. null = none raised, or an
  *                              engine without the table (Java, Go)
+ * @param dnsDiscoveryWarning   why EIP-1459 DNS discovery cannot walk, in the engine's
+ *                              words: the device's resolver answers no TXT query, there
+ *                              is no resolver at all, or the host's lookup failed
+ *                              ({@code #809}). Never a reason to stop — bootnodes and
+ *                              discv4 still seed peers. Wide as what it describes: on
+ *                              the Rust engine, which asks one resolver for every
+ *                              network, it is engine-wide; on the Java engine it is
+ *                              read from that handle's last walk, so a second network
+ *                              does not inherit it. A closed set of reasons, not the
+ *                              record as received, so an answering resolver cannot put
+ *                              its own text in a trusted surface; the received text is
+ *                              in the engine log. null = discovery works, was never
+ *                              started, or the engine does not walk at all.
  */
 public record StatusSnapshot(
         boolean running,
@@ -124,5 +137,6 @@ public record StatusSnapshot(
         UpgradeAdvisory upgradeAdvisory,
         DataUsage dataUsage,
         NetworkMetering networkMetering,
-        String checkpointAlarm) {
+        String checkpointAlarm,
+        String dnsDiscoveryWarning) {
 }

@@ -124,6 +124,26 @@ func myotis_set_tor_storage_dirs(stateDir, cacheDir *C.cchar_t) C.bool {
 //export myotis_set_dns_discovery
 func myotis_set_dns_discovery(on C.bool) C.bool { return C.bool(capi.SetDNSDiscovery(bool(on))) }
 
+//export myotis_set_dns_txt_lookup
+func myotis_set_dns_txt_lookup(lookup C.myotis_txt_lookup_fn, release C.myotis_txt_release_fn, userData unsafe.Pointer) C.bool {
+	// The header's contract, met as far as this engine can: the callback is
+	// recorded and the state is the one in force (on — the Go sweep is core
+	// discovery). Unlike the Rust engine, the Go walk asks the system's
+	// configured resolvers itself and never calls it, so a host relying on
+	// DnsResolver / DNSServiceQueryRecord semantics has to run the Rust engine.
+	// GoMyotisEngine warns when it is handed a port for that reason.
+	registered := lookup != nil || userData != nil
+	on := C.bool(capi.SetDNSTxtLookup(registered))
+	// Nothing here can still call it, so the pointer is dead as soon as it is
+	// recorded: hand it back at once rather than never (the Rust engine's
+	// release fires when its last in-flight walk is done).
+	if release != nil {
+		// A C function pointer is a pointer type to cgo, not a Go func value.
+		(*(*func(unsafe.Pointer))(unsafe.Pointer(&release)))(userData)
+	}
+	return on
+}
+
 //export myotis_set_network_metering
 func myotis_set_network_metering(code C.int32_t) C.bool {
 	return C.bool(capi.SetNetworkMetering(int32(code)))

@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -115,13 +116,13 @@ class PortBridgesTest {
     }
 
     @Test
-    void nullDnsServersBridgesToNullProvider() {
-        assertNull(PortBridges.toDnsServerProvider(null));
-    }
-
-    @Test
-    void dnsServersBridge() {
-        assertEquals(List.of("8.8.8.8"),
-                PortBridges.toDnsServerProvider(() -> List.of("8.8.8.8")).get());
+    void dnsTxtLookupBridgesAndKeepsARefusalDistinct() throws Exception {
+        var txt = PortBridges.toTxtResolver(name -> {
+            if (name.equals("refused.test")) throw new io.myotis.api.ports.DnsTxtLookup.Refused("no TXT");
+            return List.of("enrtree-branch:AAAA");
+        });
+        assertEquals(List.of("enrtree-branch:AAAA"), txt.lookup("tree.test"));
+        // A refusal stays a refusal — the walk must not read it as "no record".
+        assertThrows(io.myotis.api.ports.DnsTxtLookup.Refused.class, () -> txt.lookup("refused.test"));
     }
 }

@@ -3,7 +3,7 @@ package io.myotis.engine
 import io.myotis.api.ChainHandle
 import io.myotis.api.EngineException
 import io.myotis.api.MyotisEngine
-import io.myotis.api.ports.DnsServers
+import io.myotis.api.ports.DnsTxtLookup
 import io.myotis.engine.ports.DefaultEnginePorts
 import io.myotis.engines.rust.RustMyotisEngine
 import io.myotis.logindex.LogIndexDownloads
@@ -43,15 +43,15 @@ object Myotis {
      * The library's default ports for one network ([io.myotis.engine.ports]): the
      * node key under [keyDir], the EL and CL peer caches under [cacheDir] (the
      * per-network file names of [io.myotis.engine.ports.NetworkFiles], the Myotis
-     * apps' own), the CCIP-Read gateway over `HttpURLConnection`, and [dnsServers]
-     * — the host's DNS servers for EIP-1459 resolution, which a mobile host must
+     * apps' own), the CCIP-Read gateway over `HttpURLConnection`, and [dnsTxtLookup]
+     * — the host's DNS TXT lookups for EIP-1459 resolution, which a mobile host must
      * supply (null on a host whose system resolver the engine can use).
      * [DefaultEnginePorts.ports] is what [engine]'s `create()` takes; [network] is
      * canonicalized through [engine] first, so an alias names the same files as the
      * engine. One instance per `create()`.
      *
-     * The Rust engine this library ships reads the DNS servers and the gateway from
-     * these ports and keeps its peer caches and sync snapshot itself under the
+     * The Rust engine this library ships reads the TXT lookups and the gateway from
+     * these ports (both through the hosts' drivers) and keeps its peer caches and sync snapshot itself under the
      * [io.myotis.api.EngineConfig]'s `dataDir`, in the same file names — pass one
      * directory as both that `dataDir` and [cacheDir] and
      * [DefaultEnginePorts.peerCacheFile] / [DefaultEnginePorts.syncSnapshot] name the
@@ -66,9 +66,9 @@ object Myotis {
         keyDir: Path,
         cacheDir: Path,
         network: String,
-        dnsServers: DnsServers? = null,
+        dnsTxtLookup: DnsTxtLookup? = null,
     ): DefaultEnginePorts =
-        DefaultEnginePorts.forNetwork(keyDir, cacheDir, engine.canonicalNetworkName(network), dnsServers)
+        DefaultEnginePorts.forNetwork(keyDir, cacheDir, engine.canonicalNetworkName(network), dnsTxtLookup)
 
     /**
      * Drain up to [max] buffered engine tracing lines (oldest first,

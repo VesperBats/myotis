@@ -6,6 +6,7 @@ import io.myotis.api.EngineException;
 import io.myotis.api.MyotisEngine;
 import io.myotis.api.NetworkInfo;
 import io.myotis.api.NetworkMetering;
+import io.myotis.api.ports.DnsTxtLookup;
 import io.myotis.api.ports.EnginePorts;
 import io.myotis.engines.common.LoopbackRpc;
 import org.slf4j.Logger;
@@ -248,10 +249,20 @@ public final class GoMyotisEngine implements MyotisEngine {
         // return value, precisely so this call site can see the refusal). So the
         // EFFECTIVE state — never the requested one — is what gets recorded and
         // an `off` request is surfaced, not silently stored (apply-or-refuse,
-        // #314). Today's routing (desktop, always `on`) never hits the refusal;
-        // a host that brings a DnsServers port must not believe its servers are
-        // consulted on this engine.
-        boolean requested = ports == null || ports.dnsServers() == null;
+        // #314). Discovery is on everywhere since #809; the Go walk has no
+        // DnsTxtLookup port yet, so it resolves through the system's configured
+        // servers — desktop only, which is where this engine runs. A host that
+        // brings a port must not believe its lookups are consulted here, so the
+        // port is reported to the native side (it records the fact) and the
+        // surprise is warned about, not swallowed.
+        DnsTxtLookup txtLookup = ports == null ? null : ports.dnsTxtLookup();
+        GoEngineNative.nativeSetDnsTxtLookup(txtLookup != null);
+        if (txtLookup != null) {
+            log.warn("[engines] the Go walk has no DnsTxtLookup port: the supplied lookup is"
+                    + " recorded but never called (the system's configured servers are asked"
+                    + " instead); use the Rust engine for OS resolver semantics");
+        }
+        boolean requested = true;
         boolean effective = GoEngineNative.nativeSetDnsDiscovery(requested);
         if (effective != requested) {
             log.warn("[engines] the Go engine keeps EIP-1459 DNS discovery {} (its walk has no"

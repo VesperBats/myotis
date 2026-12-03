@@ -214,7 +214,8 @@ public final class JavaChainHandle implements ChainHandle, NodeStatusReads {
                 // engine (docs/how-it-works/data-usage.md).
                 stack.dataUsage(false),
                 io.myotis.engines.common.DataUsageLedger.metering(),
-                null); // no checkpoint table on this engine
+                null,   // checkpointAlarm: no checkpoint table on this engine
+                stack.dnsDiscoveryWarning());
     }
 
     /** The fork watches' current advisory as the API shape — the EL and CL detectors'

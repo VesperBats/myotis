@@ -967,6 +967,7 @@ class DesktopNodeController(
             },
             networkMetering = s.networkMetering().name,
             checkpointAlarm = s.checkpointAlarm(),
+            dnsDiscoveryWarning = s.dnsDiscoveryWarning(),
         )
     }
 

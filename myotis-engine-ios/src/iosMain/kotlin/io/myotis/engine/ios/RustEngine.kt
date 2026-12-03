@@ -45,6 +45,8 @@ import io.myotis.engine.capi.myotis_resolve_block_hash_json
 import io.myotis.engine.capi.myotis_resume
 import io.myotis.engine.capi.myotis_accept_stale_anchor
 import io.myotis.engine.capi.myotis_refresh_anchor_from_checkpointz
+import io.myotis.engine.capi.myotis_set_dns_discovery
+import io.myotis.engine.capi.myotis_set_dns_txt_lookup
 import io.myotis.engine.capi.myotis_set_network_metering
 import io.myotis.engine.capi.myotis_set_stale_anchor_policy
 import io.myotis.engine.capi.myotis_set_ws_bound_periods
@@ -53,10 +55,17 @@ import io.myotis.engine.capi.myotis_start
 import io.myotis.engine.capi.myotis_status_json
 import io.myotis.engine.capi.myotis_stop
 import io.myotis.engine.capi.myotis_string_free
+import io.myotis.engine.capi.myotis_txt_lookup_fn
+import io.myotis.engine.capi.myotis_txt_release_fn
 import kotlinx.cinterop.ByteVar
+import kotlinx.cinterop.COpaquePointer
+import platform.posix.strdup
+import kotlinx.cinterop.StableRef
+import kotlinx.cinterop.asStableRef
+import kotlinx.cinterop.staticCFunction
+import kotlinx.cinterop.toKString
 import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.ExperimentalForeignApi
-import kotlinx.cinterop.toKString
 
 /**
  * Thin Kotlin face over the Rust engine's C ABI — the iOS twin of
@@ -238,6 +247,44 @@ object RustEngine {
             ?: """{"error":"engine returned no result"}"""
     }
 
+    /**
+     * Install [owner] as the engine's EIP-1459 TXT lookup, or take it back with
+     * null. `owner` is kept alive by the [StableRef] this holds; supplying one
+     * also allows DNS discovery, so a later [setDnsDiscovery] is only needed to
+     * switch the walk off again (under Tor).
+     *
+     * Returns the state in force afterwards — the walk being enabled is what a
+     * host acts on, so a withdrawal with the walk switched off is not a failure.
+     */
+    fun setDnsTxtLookup(owner: TxtLookupOwner?): Boolean {
+        requireAbi()
+        if (owner == null) {
+            // The engine calls RELEASE_TXT_CALLBACK with the pointer once no
+            // lookup can still use it; that is what disposes it.
+            LOCK.lock()
+            try {
+                txtOwner = null
+            } finally {
+                LOCK.unlock()
+            }
+            return myotis_set_dns_txt_lookup(null, null, null)
+        }
+        val ref = StableRef.create(owner)
+        LOCK.lock()
+        try {
+            txtOwner = ref
+        } finally {
+            LOCK.unlock()
+        }
+        return myotis_set_dns_txt_lookup(TXT_CALLBACK, RELEASE_TXT_CALLBACK, ref.asCPointer())
+    }
+
+    /** Allow or forbid the EIP-1459 walk (under Tor, or on the user's wish). */
+    fun setDnsDiscovery(on: Boolean): Boolean {
+        requireAbi()
+        return myotis_set_dns_discovery(on)
+    }
+
     /** The host's word on the device's network (0 unknown, 1 unmetered, 2 metered). */
     fun setNetworkMetering(code: Int): Boolean {
         requireAbi()
@@ -403,8 +450,49 @@ object RustEngine {
     fun checkRawTransactionJson(rawTxHex: String): String =
         jsonCall { myotis_check_raw_transaction_json(rawTxHex) }
 
+    /** The StableRef of the registered TXT lookup, kept so the C side's
+     *  `user_data` pointer stays valid. */
+    private var txtOwner: StableRef<TxtLookupOwner>? = null
+
+    private val TXT_CALLBACK: myotis_txt_lookup_fn = staticCFunction(::onTxtLookup)
+
+    private val RELEASE_TXT_CALLBACK: myotis_txt_release_fn =
+        staticCFunction(::onReleaseTxtLookup)
+
+    /** Guards [txtOwner]: state changed from host threads (a settings switch, a
+     *  test) as well as from the one that boots. */
+    private val LOCK = platform.Foundation.NSLock()
+
     private inline fun jsonCall(call: () -> CPointer<ByteVar>?): String {
         requireAbi()
         return take(call()) ?: """{"error":"engine returned no result"}"""
     }
 }
+
+/**
+ * The C ABI's `myotis_txt_release_fn` (top level for the same reason): the engine
+ * is done with this registration — a newer one is in place and no walk can still
+ * call it — so the owner and its ref may go. Without this a replaced lookup's
+ * `StableRef` would have to be guessed at and kept around.
+ */
+private fun onReleaseTxtLookup(userData: COpaquePointer?) {
+    userData?.asStableRef<TxtLookupOwner>()?.dispose()
+}
+
+/**
+ * The C ABI's `myotis_txt_lookup_fn` (top level so `staticCFunction` takes it
+ * unbound): the answer is JSON, heap-allocated with `strdup` (the engine frees it
+ * with `free(3)`). An owner bug must not unwind across the C boundary, so it
+ * reads as "no answer".
+ */
+private fun onTxtLookup(userData: COpaquePointer?, name: CPointer<ByteVar>?): CPointer<ByteVar>? {
+    val owner = userData?.asStableRef<TxtLookupOwner>()?.get()
+    if (owner == null || name == null) return null
+    val answer = try {
+        owner.txt(name.toKString())
+    } catch (e: Throwable) {
+        "{\"error\":\"host lookup failed\"}"
+    }
+    return answer?.let(::strdup)
+}
+

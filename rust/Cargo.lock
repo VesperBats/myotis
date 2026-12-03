@@ -4815,6 +4815,7 @@ dependencies = [
 name = "myotis-node"
 version = "0.1.25"
 dependencies = [
+ "libc",
  "myotis-engine",
  "napi",
  "napi-build",

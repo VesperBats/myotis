@@ -14,7 +14,7 @@
 > | `ChainStack` (ctor + accessors) | `ChainHandle` (+ `EngineConfig`/`EnginePorts` at `create`) |
 > | *host status assembly (was 3× duplicated)* | `status()` → `StatusSnapshot`, `beaconStatus()` → `BeaconStatus`, `discoveredPeers()`, `connectedPeers()` |
 > | `MyotisRpcBackend` (jsonrpc-server SPI, deleted) | `VerifiedReads` (implemented by `VerifiedRpcBackend`) |
-> | `PeerCachePort` / `ClPeerCachePort` / `DnsServerProvider` / `CcipGateway` / `RpcLogger` / `RpcClock` | `ports.EnginePeerCache` / `ports.EngineClPeerCache` / `ports.DnsServers` / `ports.HttpGateway` (blocking) / `ports.EngineLogger` / `ports.EngineClock` (+ `ports.NodeKeyStore`) |
+> | `PeerCachePort` / `ClPeerCachePort` / `DnsServerProvider` / `CcipGateway` / `RpcLogger` / `RpcClock` | `ports.EnginePeerCache` / `ports.EngineClPeerCache` / `ports.DnsTxtLookup` / `ports.HttpGateway` (blocking) / `ports.EngineLogger` / `ports.EngineClock` (+ `ports.NodeKeyStore`) |
 > | `VerifiedAccountQuery` / storage / block / header queries | `ChainHandle.requestAccount/getStorageProof/getBlockVerified/getHeaders` |
 > | ENS via daemon-local EVM stack (deleted) | `ChainHandle.ens()` → `EnsApi` |
 >
@@ -115,7 +115,11 @@ traits/callback interfaces exactly as written there):
   `lightClientConfirmed()/Denied() -> [multiaddr]`, `markLightClientBatch(confirmed, denied)`,
   `close()`. (Flat record lists, not maps — the engine converts to the light client's
   seed/listener shapes internally.)
-- `DnsServers`: `dnsServerIps() -> [String]` (null port / empty list → resolver's default).
+- `DnsTxtLookup`: `txt(name) -> [String]` — the records at `name`, empty when there are
+  none, a `Refused` throw when the resolver answered no TXT (or none is configured). A
+  null port → the system's configured resolvers. Never a public fallback, and a refusal
+  is never routed around to a sibling resolver either. BLOCKING, one lookup per call,
+  bounded well under the engine's 10 s shutdown grace (it cannot be interrupted).
 - `HttpGateway`: `request(method, url, body?) -> String` — **BLOCKING**, throws on any
   transport failure. The implementation bounds the whole request (~15 s) and the response
   size (~1 MiB): the Java engine wraps it into its internal async shape, where its ENS
