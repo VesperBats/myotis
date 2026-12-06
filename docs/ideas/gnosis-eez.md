@@ -1,7 +1,7 @@
 # Gnosis Chain as an EEZ zone — what Myotis needs, and a development setup
 
-Status: **in progress, dev-only.** Written 2026-11-26 as part 1/3 of the
-`feature/gnosis-eez` branch. Part 2 built the registry anchor (§5 step 1).
+Status: **in progress, dev-only.** Written 2026-11-26 as part 1 of the
+`feature/gnosis-eez` branch, then planned as three parts, now eight (§7). Part 2 built the registry anchor (§5 step 1).
 Part 3 adds the 696991 profile and golden vectors (§5 step 2). On 2026-12-06
 the owner decided that RollupX 696991 is to become a supported network, so
 the branch grows to the parts in §7 (#951). The doc reaches `main` with the
@@ -97,6 +97,10 @@ owner's decision (§4).
 
 ## 3. What changes for Myotis at the fork
 
+*Measured 2026-11-24/25. §7 re-measures items 2, 3, 4 and 8 on 2026-12-04/06,
+and some figures changed: a 23 h settlement stall, so the 8,192-block bound
+of item 4 is too small.*
+
 1. **Anchor.** As §2. Gnosis becomes dependent on the mainnet chain in the
    same process: it is only as synced as mainnet is, as the Base evaluation's
    §7 describes for Base.
@@ -160,7 +164,8 @@ owner's decision (§4).
    Disconnect ends the session, so that check comes first on the same
    session, or after a reconnect and the pause Nethermind's recent-IP filter
    needs (#768).
-4. **Header-chain bound.** What the bound has to cover is the distance from
+4. **Header-chain bound** (superseded in part by §7: a stall of 41,256
+   blocks was seen). What the bound has to cover is the distance from
    a newer head down to the anchor it links to (nothing above the anchor
    verifies from it, item 2): 8192 blocks are 4.5 h at 2 s, more than the
    measured settlement lag, as long as the Gnosis zone keeps a block time of
