@@ -1,9 +1,12 @@
 # Gnosis Chain as an EEZ zone — what Myotis needs, and a development setup
 
-Status: **plan, nothing built.** Written 2026-11-26 as part 1/3 of the
-`feature/gnosis-eez` branch; parts 2/3 and 3/3 build steps 1 and 2 of §5
-(dev-only, see §4), and the doc reaches `main` with the branch. The numbers were measured on 2026-11-24/25 on the live
-RollupX network and will drift; re-measure before acting on them.
+Status: **in progress, dev-only.** Written 2026-11-26 as part 1/3 of the
+`feature/gnosis-eez` branch. Part 2 built the registry anchor (§5 step 1).
+Part 3 adds the 696991 profile and golden vectors (§5 step 2). On 2026-12-06
+the owner decided that RollupX 696991 is to become a supported network, so
+the branch grows to the parts in §7 (#951). The doc reaches `main` with the
+branch. §1–§3 hold the numbers measured on 2026-11-24/25; §7 re-measures them
+on 2026-12-04/06. They drift: re-measure before acting on them.
 
 GnosisDAO voted to end Gnosis Chain's independent L1 and turn it into a zone of
 the Ethereum Economic Zone (EEZ), a rollup settling on Ethereum mainnet. Reports
@@ -221,6 +224,24 @@ first.
 The settled-only freshness policy (§3 item 2: block tags, the age, fee reads)
 and sequencer-signed heads are separate decisions, not covered by this one.
 
+**Owner's decisions, 2026-12-06 (#951).** They lift the "exposed to no host"
+part of the decision above for 696991, in a later part of this branch. Until
+then every part keeps the gate.
+
+- **Trust:** RollupX 696991 ships on the registry settlement of §2, as a new
+  entry under `CLAUDE.md` §Trust. The exact rule text goes to the owner as a
+  before/after question before it is committed (the exposure part, §7).
+- **Freshness:** `latest` is answered from the settled block, labelled with
+  its age, measured from the block's own timestamp. Age and readiness, fee
+  reads and a settlement stall are worked out in their own part (§7) and go
+  back to the owner where they need a decision.
+- **Architecture:** RollupX runs on the Rust engine only, the Java and Go
+  engines refuse it, and its instance depends on a verified mainnet chain in
+  the same process. The exact `architecture.md` text goes to the owner at the
+  exposure part.
+- Sequencer-signed heads remain undecided (§3 item 2); RollupX sequencers
+  sign none.
+
 ## 5. The setup and the order of work
 
 **A. The live protocol target.** A Nethermind EEZ follower of chain 696991 on
@@ -288,6 +309,44 @@ public). The likely first rehearsal is Chiado, and Myotis's Chiado profile
 - Will the zone's nodes serve snap on public discv4, and from which seeds?
 - The fork block or time, the registry address and the rollup id.
 - Will there be a Chiado rehearsal, and when?
+
+## 7. Re-measured 2026-12-04/06, and the parts from here
+
+| §  | Said (2026-11-24/25) | Measured (2026-12-04/06) | Consequence |
+|---|---|---|---|
+| §2 | The registry slot holds the L2 block hash of the latest settled block | Confirmed: at L1 finalized the slot named L2 #1,672,470, the sequencer's `finalized` block | — |
+| §1 | Fork id `7478b563:0`; Nethermind eth/68–72 and snap/1; 21-field header | Both peers (Nethermind v2.3/v2.4-preview): exactly that; no snap/2 | — |
+| §1 | Types `0x45`, `0x46`, `0x76` | `0x45` is rare (2 in 90,000 blocks), `0x46` lands about every 6th block, **`0x76` occurs in none** of blocks 1,177,000–1,217,082 and 1,622,400–1,672,400 | The vectors cover `0x45`, `0x46` and `0x02`; `0x76` waits for a block that carries one |
+| §3.2 | Settled block 55 min – 2 h behind the head | 0.4 h on 2026-12-06, but **41,256 blocks (~23 h)** during a stall on 2026-12-05 | The freshness part has to handle a day-long stall, not only the typical lag |
+| §3.3 | Serving window 16,384 by default, from outside sometimes 2–5k | Both peers served every depth up to 16,384, and the finalized root 41k back (the operators widened the window after the stall) | The window has to cover the worst lag. Ask the operators what they keep |
+| §3.4 | An 8,192-block header bound (4.5 h) covers the lag | A lag of 41,256 blocks was seen | **8,192 is too small**: size the bound to the worst lag, or refuse reads during a stall |
+| §3.8 | One published seed; crawls find nothing else | Still nothing over discv4 (2026-12-04: 748 dialled, none on 696991). The operators now name **two peers** to pin (`104.196.3.9:30313`, `:30323`) | Pinned enodes (`el::eez::rollupx`); both run on one host, a single point of failure |
+| §3 roots | The EEZ types "must enter the `transactionsRoot` and `receiptsRoot` rebuilds" | They already do: both roots are over raw envelopes, and today's code verifies `0x45` and `0x46` blocks (`el::eez::rollupx` vectors) | Part 4 shrinks to field decoding (`el::tx::decode_summary` returns `None` for `0x45`/`0x46`): fee reads, transaction lookups, the log index |
+| §5.B | Whether the Chiado-backed 699169 runs is unknown | It runs and is joinable (eez-rollupX `deployments/chiado-699169`; registry `0x6258…f6fd` on Chiado, rollup 2) | A cheaper second target whose L1 Myotis already verifies |
+
+The parts, all into `feature/gnosis-eez` (#951):
+
+1. Plan (#931).
+2. Registry anchor core (#932).
+3. The 696991 profile (`el::eez::rollupx`: network id, genesis, fork id, the
+   two pinned enodes, the registry, block time, fee floor) and golden vectors
+   recorded over devp2p (`examples/record_eez_vectors.rs`); this section.
+4. Field decoding of the EEZ types: fee reads, transaction lookups, receipts
+   by transaction, the log index.
+5. Anchor wiring, still dev-only: a verified mainnet read of the registry
+   slot → `SettledAnchor` → the L2 header by hash from L2 peers → snap reads
+   at the settled state root, and the `parentHash` walk below it.
+6. The EEZ rules in revm (`eth_call`, `eth_estimateGas`), checked against a
+   follower's JSON-RPC as a development oracle.
+7. Freshness: the settled block as `latest`, its age and readiness, fee reads,
+   a settlement stall.
+8. Exposure: the trust rule (owner's before/after), the catalog,
+   `config_for`, the per-network engine route (Rust only; Java and Go refuse),
+   the mainnet dependency, hosts.
+
+Then the final `feature/gnosis-eez` → `main` PR. Gnosis Chain 100 itself at
+its fork (§3 item 7, §5 step 7) is not among these: it waits for the
+migration's specification.
 
 ## Sources
 
