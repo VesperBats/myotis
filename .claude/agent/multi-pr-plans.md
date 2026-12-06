@@ -35,15 +35,17 @@ tag cut from its head at any moment must not ship half a feature. So a work item
      workflow above: CI green on its current head, no merge conflict, the
      internal review addressed, an automated review POSTED on the PR and its
      findings handled — any automated reviewer's counts, Copilot's as well as
-     `claude-review`'s (owner's decision, 2026-12-06) — every review comment
+     `claude-review`'s, but not a review the authoring session, or an agent it
+     started, posts itself (owner's decision, 2026-12-06) — every review comment
      answered on its thread, and no open changes-requested review. A green `claude-review` job alone is not a
      review: the action skips and still goes green when the copy of
      `claude-review.yml` that runs — the PR's base branch's — differs from
      `main`'s, so a feature branch lagging `main` on that file is enough (see
      the file's header). Nor is a review of a head
      that has since moved beyond fixes for its findings and the other review
-     comments: it runs once per PR (not on push), and a re-run replays the
-     original commit, so it describes code that is no longer there. A part
+     comments: it describes code that is no longer there (`claude-review` runs
+     once per PR, not on push, and a re-run replays the original commit). A
+     later posted review of the current head counts again. A part
      without a posted review, or whose head moved like that after it, is not
      yours to merge: report it "ready to merge" with that noted and let the
      owner decide. Otherwise branch the next part from the new feature head and
