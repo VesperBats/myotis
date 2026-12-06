@@ -33,9 +33,10 @@ tag cut from its head at any moment must not ship half a feature. So a work item
    - **Yes** → merge each part into `feature/<topic>` yourself (a merge commit,
      as on `main`; not by enabling auto-merge) once it is done under the
      workflow above: CI green on its current head, no merge conflict, the
-     internal review addressed, the automated review POSTED on the PR and its
-     findings handled, every review comment answered on its thread, and no open
-     changes-requested review. A green `claude-review` job alone is not a
+     internal review addressed, an automated review POSTED on the PR and its
+     findings handled — any automated reviewer's counts, Copilot's as well as
+     `claude-review`'s (owner's decision, 2026-12-06) — every review comment
+     answered on its thread, and no open changes-requested review. A green `claude-review` job alone is not a
      review: the action skips and still goes green when the copy of
      `claude-review.yml` that runs — the PR's base branch's — differs from
      `main`'s, so a feature branch lagging `main` on that file is enough (see
