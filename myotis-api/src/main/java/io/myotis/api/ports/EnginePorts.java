@@ -6,9 +6,10 @@ package io.myotis.api.ports;
  * @param keyStore    node-identity storage (required)
  * @param peerCache   EL peer cache (required)
  * @param clPeerCache CL (beacon libp2p) peer cache (required)
- * @param dnsServers  DNS servers for EIP-1459 lookups; null → the resolver's
- *                    default (mobile hosts must supply the active network's DNS —
- *                    their resolvers have no system config)
+ * @param dnsTxtLookup TXT lookups for the EIP-1459 node lists; null → the
+ *                    system's configured resolvers where the platform has them
+ *                    (desktop), and no walk where it doesn't (see
+ *                    {@link DnsTxtLookup})
  * @param httpGateway CCIP-Read (ERC-3668) HTTP transport (required where ENS/EVM
  *                    features are used; null disables off-chain resolution)
  * @param logger      engine log sink; null → the engine's default logger
@@ -19,7 +20,7 @@ public record EnginePorts(
         NodeKeyStore keyStore,
         EnginePeerCache peerCache,
         EngineClPeerCache clPeerCache,
-        DnsServers dnsServers,
+        DnsTxtLookup dnsTxtLookup,
         HttpGateway httpGateway,
         EngineLogger logger,
         EngineClock clock) {

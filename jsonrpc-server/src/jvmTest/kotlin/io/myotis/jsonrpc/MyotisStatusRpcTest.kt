@@ -84,6 +84,7 @@ class MyotisStatusRpcTest {
         /* dataUsage */ DataUsage(40, 6, 10, 2, 30, 4, "2026-10-20", 400, 60, 100, 9),
         /* networkMetering */ NetworkMetering.METERED,
         /* checkpointAlarm */ "checkpoint table alarm: \"x\"",
+        /* dnsDiscoveryWarning */ "the DNS resolver answers no TXT query",
     )
 
     private fun beaconStatus(
@@ -125,7 +126,8 @@ class MyotisStatusRpcTest {
                 """"dataUsage":{"bytesIn":40,"bytesOut":6,"elBytesIn":10,"elBytesOut":2,"clBytesIn":30,""" +
                 """"clBytesOut":4,"day":"2026-10-20","todayBytesIn":400,"todayBytesOut":60,""" +
                 """"todayMeteredBytesIn":100,"todayMeteredBytesOut":9},"networkMetering":"METERED",""" +
-                """"checkpointAlarm":"checkpoint table alarm: \"x\""}""",
+                """"checkpointAlarm":"checkpoint table alarm: \"x\"",""" +
+                """"dnsDiscovery":"the DNS resolver answers no TXT query"}""",
             encode(StatusJson.status(statusSnapshot(), 42L)),
         )
     }

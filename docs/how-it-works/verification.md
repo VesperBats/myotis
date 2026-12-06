@@ -293,7 +293,12 @@ wallet-facing reads verify with `core`'s `MerklePatriciaProofVerifier` (through
 - **Logs** (`eth_getLogs`, Rust engine) come from the opt-in log index. Every log the node walked
   itself was checked against `receiptsRoot`; a span imported from a seed was not, and
   `eth_getLogs` cannot yet tell the two apart (§11). Ranges outside its coverage are refused. See
-  [eth-getlogs-design.md](../design-history/eth-getlogs-design.md).
+  [eth-getlogs-design.md](../design-history/eth-getlogs-design.md). A log's `blockTimestamp`
+  is its block's, from the header the log was verified under. A log stored before logs carried
+  one, and every log of a seed, an imported file or a file dropped into the data dir (whose
+  dates are only its writer's word, so they are dropped on load), is dated later from a header
+  whose hash is the log's stored `blockHash`, which only that block's header has; until then it
+  has no `blockTimestamp`, never a guessed one.
 
 ## 9. Contract calls and gas estimation
 
@@ -349,7 +354,7 @@ transaction (`rust/myotis-net/src/el/send_check.rs`; Java: `SendCheck`).
   claim Myotis does make is narrower: the logs of watched addresses over the log index's
   walked coverage (§12).
 - **Old data.** State is served at the head and the finalized block only; blocks up to 512
-  back, deeper on the Rust engine on mainnet through the bundled checkpoint table (a trust
+  back, deeper on the Rust engine on mainnet and Gnosis Chain (after its merge) through the bundled checkpoint table (a trust
   anchor of its own: `.claude/agent/data-sources.md`, Trust); the header walk under 8192
   blocks. The historical accumulators that would extend this further (pre-Merge epoch
   accumulator, `historical_summaries`) are designed but **not built**

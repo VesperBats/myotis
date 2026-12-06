@@ -800,6 +800,10 @@ data class NodeSnapshot(
     // so the table or the beacon anchor is wrong, and every read resting on the table is
     // refused. Kept across restarts. null = none raised.
     val checkpointAlarm: String? = null,
+    // Why EIP-1459 DNS discovery cannot run (the resolver answers no TXT query, or
+    // there is none) — the engine's text (the API's StatusSnapshot.dnsDiscoveryWarning).
+    // Engine-wide, never a reason to stop: Status shows it as a note. null = none.
+    val dnsDiscoveryWarning: String? = null,
 )
 
 /** One network's data usage, as the hosts map it from the engine API's `DataUsage`. */

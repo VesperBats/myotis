@@ -146,7 +146,12 @@ public final class ChainStack implements io.myotis.api.NodeLifecycle {
     // -- snap-peer maintainer (optional; enabled via configureSnapMaintainer) --
     private volatile boolean maintainerEnabled = false;
     private volatile int targetSnapPeers = 32;
-    private DnsServerProvider dnsServerProvider;            // null → resolver's default DNS
+    /** The host's TXT lookups for the EL/CL trees, or null → the system's
+     *  configured resolvers. See {@link #setTxtLookup}. */
+    private volatile DnsEnrResolver.TxtResolver dnsTxtLookup;
+    /** Why the last EL tree walk found nothing for lack of an answer — shown as a
+     *  status; cleared by a walk that produced ENRs. Null while discovery works. */
+    private volatile String dnsUnavailable;
     private volatile List<Enr> dnsElPool = List.of();
     private final AtomicBoolean dnsResolving = new AtomicBoolean(false);
     private volatile long lastDnsResolveMs = 0L;
@@ -260,18 +265,38 @@ public final class ChainStack implements io.myotis.api.NodeLifecycle {
      * {@code connector.activeSnapHandlers() >= targetSnapPeers} by re-dialing cached snap
      * peers and a refreshing EIP-1459 DNS-resolved ENR pool (the discv4-independent path
      * NAT'd mobile hosts rely on, where discv4 can't bootstrap). Must be called before
-     * {@link #start()}. {@code dnsServers} may be null → the resolver uses its default DNS.
+     * {@link #start()}.
      *
      * <p>Off by default: a bare daemon relies on continuous discv4 discovery; mobile (and
      * any host wanting aggressive snap-peer retention) turns it on.
      */
-    public void configureSnapMaintainer(int targetSnapPeers, DnsServerProvider dnsServers) {
+    public void configureSnapMaintainer(int targetSnapPeers) {
         if (phase.get() != STOPPED) {
             throw new IllegalStateException("configureSnapMaintainer must be called before start()");
         }
         this.maintainerEnabled = true;
         this.targetSnapPeers = targetSnapPeers;
-        this.dnsServerProvider = dnsServers;
+    }
+
+    /**
+     * The host's DNS TXT lookup for the EIP-1459 walks (EL and CL), or null for the
+     * system's configured resolvers (the desktop path). Called before {@link #start()}.
+     * A host on Android passes one: only the OS lookup API honours Private DNS, VPN
+     * DNS and per-app rules, and dnsjava finds no {@code /etc/resolv.conf} there.
+     */
+    public void setTxtLookup(DnsEnrResolver.TxtResolver lookup) {
+        if (phase.get() != STOPPED) {
+            throw new IllegalStateException("setTxtLookup must be called before start()");
+        }
+        this.dnsTxtLookup = lookup;
+    }
+
+    /** Why DNS discovery is unavailable right now, or null. Engine-side words, and
+     *  a closed set of them ({@code DnsEnrResolver.Reason}) — never the record as
+     *  received — shown by the hosts as an informational status. The verdict is the
+     *  last walk's: a walk that fails again leaves it, one that walks clears it. */
+    public String dnsDiscoveryWarning() {
+        return dnsUnavailable;
     }
 
     /** Live-update the snap-peer target (no restart). */
@@ -355,21 +380,22 @@ public final class ChainStack implements io.myotis.api.NodeLifecycle {
             log.info("[{}] Node ID: {}", network.name(), nodeKey.nodeId().toHexString());
 
             // 1. EIP-1459 DNS discovery (EL + CL trees), concurrent + best-effort.
-            DnsEnrResolver dnsResolver = new DnsEnrResolver();
-            // Apply the host's DNS servers (Android: dnsjava has no system resolver config,
-            // so without these the initial EL/CL resolve — and the maintainer's pool seed —
-            // come back empty). Null/empty → resolver uses its default/public-DNS fallback.
-            if (dnsServerProvider != null) {
-                List<String> servers = dnsServerProvider.get();
-                if (servers != null && !servers.isEmpty()) dnsResolver.setDnsServerIps(servers);
-            }
+            // The host's own TXT lookup when it has one (Android): dnsjava has no
+            // system resolver config there. Only the resolvers the device is
+            // configured with are asked, never a public fallback.
+            // One resolver per walk: the failure status is per resolver, and the EL
+            // trees are the ones a warning is about (they carry peers this stack
+            // dials; the CL trees only the light client).
+            DnsEnrResolver elResolver = newDnsResolver();
+            DnsEnrResolver clResolver = newDnsResolver();
             Duration dnsDeadline = Duration.ofSeconds(10);
             CompletableFuture<List<Enr>> elFuture = CompletableFuture.supplyAsync(
-                    () -> dnsResolver.resolveAllFromStrings(network.elEnrTreeUrls(), dnsDeadline));
+                    () -> elResolver.resolveAllFromStrings(network.elEnrTreeUrls(), dnsDeadline));
             CompletableFuture<List<Enr>> clFuture = CompletableFuture.supplyAsync(
-                    () -> dnsResolver.resolveAllFromStrings(network.clEnrTreeUrls(), dnsDeadline));
+                    () -> clResolver.resolveAllFromStrings(network.clEnrTreeUrls(), dnsDeadline));
             List<Enr> dnsElEnrs = elFuture.join();
             List<Enr> dnsClEnrs = clFuture.join();
+            noteDnsOutcome(elResolver, dnsElEnrs);
             this.dnsElPool = dnsElEnrs;  // seed the maintainer's candidate pool
 
             // 2. RLPx connector + immediate cached / DNS-direct dials.
@@ -1546,7 +1572,13 @@ public final class ChainStack implements io.myotis.api.NodeLifecycle {
                         + "— busy means full-not-dead)", network.name(), EL_HUNT_STALL_MS / 1000,
                         busySeenCount(), BUSY_SEEN_WINDOW_MS / 60_000);
             }
-            if (snapPeers >= targetSnapPeers) return;
+            if (snapPeers >= targetSnapPeers) {
+                // The pool is full, so the pass stops here — but a DNS verdict that
+                // stood must still be revisited (see below), or it would stay on the
+                // status for good as soon as enough cached peers fill the pool.
+                scheduleDnsRefresh(conn, hunting);
+                return;
+            }
             log.info("[{}][peers] {} snap peer(s) < target {}; re-dialing cached + DNS pool",
                     network.name(), snapPeers, targetSnapPeers);
             // 1) Re-dial known snap peers from the cache, proven snap-servers first.
@@ -1606,19 +1638,31 @@ public final class ChainStack implements io.myotis.api.NodeLifecycle {
                             network.name(), dialed, pool.size());
                 }
             }
-            // 3) Grow/refresh the candidate pool — only while still below target and no
-            //    more often than DNS_REFRESH_INTERVAL_MS.
-            long refreshInterval = hunting ? DNS_REFRESH_HUNT_INTERVAL_MS : DNS_REFRESH_INTERVAL_MS;
-            if (conn.activeSnapHandlers().size() < targetSnapPeers
-                    && !dnsResolving.get()
-                    && System.currentTimeMillis() - lastDnsResolveMs > refreshInterval) {
-                Thread t = new Thread(this::refreshDnsPool, "dns-el-refresh-" + network.name());
-                t.setDaemon(true);
-                t.start();
-            }
+            // 3) Grow/refresh the candidate pool (the below-target half; a full pool
+            //    only refreshes while a failure stands — see scheduleDnsRefresh).
+            scheduleDnsRefresh(conn, hunting);
         } catch (Throwable t) {
             log.warn("[{}][peers] maintenance loop error: {}", network.name(), t.toString());
         }
+    }
+
+    /**
+     * Start a DNS re-walk when one is due: below the snap target, or — at the
+     * interval alone — while an outage verdict stands. The verdict is the last
+     * walk's, so a full pool would otherwise mean no walk ever comes to revise a
+     * failure that passed (offline at start, one lost lookup), leaving it on the
+     * status for good. Guarded to one walk at a time, and never more often than the
+     * interval.
+     */
+    private void scheduleDnsRefresh(RLPxConnector conn, boolean hunting) {
+        long refreshInterval = hunting ? DNS_REFRESH_HUNT_INTERVAL_MS : DNS_REFRESH_INTERVAL_MS;
+        boolean dueForPool = conn.activeSnapHandlers().size() < targetSnapPeers;
+        if (!dueForPool && dnsUnavailable == null) return;
+        if (dnsResolving.get()) return;
+        if (System.currentTimeMillis() - lastDnsResolveMs <= refreshInterval) return;
+        Thread t = new Thread(this::refreshDnsPool, "dns-el-refresh-" + network.name());
+        t.setDaemon(true);
+        t.start();
     }
 
     /** Re-walk the EL ENR trees, fork-filter, and merge into the rolling candidate pool
@@ -1626,16 +1670,10 @@ public final class ChainStack implements io.myotis.api.NodeLifecycle {
     private void refreshDnsPool() {
         if (!dnsResolving.compareAndSet(false, true)) return;
         try {
-            DnsEnrResolver resolver = new DnsEnrResolver();
-            // On Android dnsjava has no system resolver config, so the host supplies DNS
-            // server IPs; on the daemon dnsServerProvider is null and the resolver uses
-            // its own default/public-DNS fallback.
-            if (dnsServerProvider != null) {
-                List<String> servers = dnsServerProvider.get();
-                if (servers != null && !servers.isEmpty()) resolver.setDnsServerIps(servers);
-            }
+            DnsEnrResolver resolver = newDnsResolver();
             List<Enr> resolved = resolver.resolveAllFromStrings(
                     network.elEnrTreeUrls(), Duration.ofSeconds(25));
+            noteDnsOutcome(resolver, resolved);
             // The resolve can take ~25s; if the stack was shut down or paused meanwhile,
             // drop the result instead of merging into / writing the pool of a dead stack.
             if (phase.get() != RUNNING) return;
@@ -1676,6 +1714,28 @@ public final class ChainStack implements io.myotis.api.NodeLifecycle {
             log.warn("[{}] DNS EL pool refresh failed: {}", network.name(), e.getMessage());
         } finally {
             dnsResolving.set(false);
+        }
+    }
+
+    /** A resolver over the host's lookup when the host supplied one, else the
+     *  system's configured resolvers (desktop). */
+    private DnsEnrResolver newDnsResolver() {
+        DnsEnrResolver.TxtResolver lookup = dnsTxtLookup;
+        return lookup != null ? new DnsEnrResolver(lookup) : new DnsEnrResolver();
+    }
+
+    /**
+     * Record what a walk came back with: a resolver that refused (or a host with
+     * none) is a status the hosts show once, an EL walk that produced ENRs clears
+     * it. Never a reason to stop — bootnodes and discv4 carry the stack.
+     */
+    private void noteDnsOutcome(DnsEnrResolver resolver, List<Enr> resolved) {
+        String failure = resolver.lastFailure();
+        if (failure != null) {
+            if (!failure.equals(dnsUnavailable)) log.warn("[{}] dns discovery unavailable: {}", network.name(), failure);
+            dnsUnavailable = failure;
+        } else if (!resolved.isEmpty()) {
+            dnsUnavailable = null;
         }
     }
 

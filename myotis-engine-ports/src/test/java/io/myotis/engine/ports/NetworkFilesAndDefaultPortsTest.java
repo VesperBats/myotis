@@ -1,5 +1,6 @@
 package io.myotis.engine.ports;
 
+import io.myotis.api.ports.DnsTxtLookup;
 import io.myotis.api.ports.EnginePorts;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -61,8 +62,8 @@ class NetworkFilesAndDefaultPortsTest {
 
     @Test
     void theDefaultsAreWiredToTheLayout(@TempDir Path keys, @TempDir Path caches) {
-        List<String> dns = List.of("9.9.9.9");
-        try (DefaultEnginePorts d = DefaultEnginePorts.forNetwork(keys, caches, "gnosis", () -> dns)) {
+        DnsTxtLookup dns = name -> List.of("enrtree-branch:AAAA");
+        try (DefaultEnginePorts d = DefaultEnginePorts.forNetwork(keys, caches, "gnosis", dns)) {
             assertEquals(caches.resolve("peers-gnosis.cache"), d.peerCache().cacheFile());
             assertEquals(caches.resolve("cl-peers-gnosis.cache"), d.clPeerCache().cacheFile());
             assertEquals(caches.resolve("sync-state-gnosis.snapshot"), d.syncSnapshot());
@@ -73,13 +74,13 @@ class NetworkFilesAndDefaultPortsTest {
             assertSame(d.keyStore(), ports.keyStore());
             assertSame(d.peerCache(), ports.peerCache());
             assertSame(d.clPeerCache(), ports.clPeerCache());
-            assertEquals(dns, ports.dnsServers().dnsServerIps());
+            assertSame(dns, ports.dnsTxtLookup());
             assertNotNull(ports.httpGateway());
             assertNull(ports.logger(), "the engine's default logger");
             assertNull(ports.clock(), "the engine's default clock");
         }
         try (DefaultEnginePorts noDns = DefaultEnginePorts.forNetwork(keys, caches, "mainnet", null)) {
-            assertNull(noDns.ports().dnsServers(), "no DNS servers → the resolver's default");
+            assertNull(noDns.ports().dnsTxtLookup(), "no lookup → the system's configured resolvers");
         }
     }
 }

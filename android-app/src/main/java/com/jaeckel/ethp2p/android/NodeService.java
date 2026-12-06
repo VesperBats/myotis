@@ -6,8 +6,8 @@ import android.app.NotificationManager;
 import android.app.Service;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.net.DnsResolver;
 import android.net.ConnectivityManager;
-import android.net.LinkProperties;
 import android.net.Network;
 import android.os.Binder;
 import android.os.IBinder;
@@ -24,6 +24,7 @@ import io.myotis.api.EnsRoot;
 import io.myotis.api.MyotisEngine;
 import io.myotis.api.NetworkInfo;
 import io.myotis.api.StatusSnapshot;
+import io.myotis.api.ports.DnsTxtLookup;
 import io.myotis.api.ports.EnginePorts;
 import io.myotis.engine.ports.DefaultEnginePorts;
 import io.myotis.engine.ports.FileClPeerCache;
@@ -31,7 +32,6 @@ import io.myotis.engine.ports.FilePeerCache;
 import io.myotis.engine.ports.NetworkFiles;
 import io.myotis.ui.CacheFileStats;
 
-import java.net.InetAddress;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -2144,7 +2144,10 @@ public final class NodeService extends Service {
             // The device network's metering as last pushed to the engine (debugging aid).
             io.myotis.api.NetworkMetering networkMetering,
             // The checkpoint table's alarm (rule D1), or null; kept while paused.
-            String checkpointAlarm) {}
+            String checkpointAlarm,
+            // Why EIP-1459 DNS discovery cannot run (the resolver answers no TXT),
+            // or null; engine-wide. Never a reason to stop.
+            String dnsDiscoveryWarning) {}
 
     /** Result of a get-account query. Mirrors the JVM daemon's JSON response shape. */
     public record AccountQueryResult(
@@ -2531,28 +2534,94 @@ public final class NodeService extends Service {
         }, QUERY_POOL);
     }
 
-    /** DNS server IPs for the active network, for EIP-1459 ENR-tree TXT lookups.
-     *  dnsjava has no system resolver config on Android, so we feed it these
-     *  explicitly. Returns empty (→ resolver uses public-DNS fallback) on any error. */
-    private List<String> activeNetworkDnsServers() {
-        try {
-            ConnectivityManager cm = getSystemService(ConnectivityManager.class);
-            if (cm == null) return List.of();
-            Network active = cm.getActiveNetwork();
-            if (active == null) return List.of();
-            LinkProperties lp = cm.getLinkProperties(active);
-            if (lp == null) return List.of();
-            List<String> ips = new ArrayList<>();
-            for (InetAddress dns : lp.getDnsServers()) {
-                ips.add(dns.getHostAddress());
-            }
-            return ips;
-        } catch (Exception e) {
-            LogBuffer.w(TAG, "could not read active-network DNS servers: " + e.getMessage());
-            return List.of();
-        }
-    }
+    /**
+     * The host's EIP-1459 TXT lookups: {@code DnsResolver.rawQuery} on the active
+     * network, which goes through the system resolver and so honours Private DNS
+     * (DNS-over-TLS), VPN DNS and per-app network rules — asking
+     * {@code LinkProperties.getDnsServers()} over plain UDP would bypass all three.
+     *
+     * <p>Only what the device is configured with is asked; nothing is retried
+     * against a public resolver. A resolver that answers no TXT (a filter, a
+     * captive portal, a local Tor DNSPort) is reported as a refusal so the engine
+     * says so once instead of walking.
+     */
+    private final DnsTxtLookup dnsTxtLookup = this::rawTxtQuery;
 
+    /** One TXT lookup through {@link android.net.DnsResolver}. The reply is the
+     *  raw response message, so the answers are read out of it here.
+     *
+     *  <p>The platform's parameters are {@code (network, domain, nsClass, nsType, flags,
+     *  …)} — class first, and the only class constant it has is {@code CLASS_IN}, so
+     *  that position is right by name. The type goes in as its IANA number: the
+     *  {@code TYPE_*} constants cover only A, AAAA and HTTPS — even at compileSdk 37 —
+     *  so the {@code QueryType} IntDef rejects 16 in the {@code nsType} position and
+     *  lint has to be told it is intended. It is a method-wide suppression, so it also
+     *  covers {@code nsClass}; {@code CLASS_IN} is what makes that position trustworthy
+     *  rather than the annotation. */
+    @android.annotation.SuppressLint("WrongConstant")
+    private List<String> rawTxtQuery(String name) throws DnsTxtLookup.Refused {
+        java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+        android.os.CancellationSignal cancel = new android.os.CancellationSignal();
+        List<String> records = new java.util.ArrayList<>();
+        java.util.concurrent.atomic.AtomicInteger rcode =
+                new java.util.concurrent.atomic.AtomicInteger(-1);
+        java.util.concurrent.atomic.AtomicReference<String> failure =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        try {
+            DnsResolver.getInstance().rawQuery(null, name, DnsResolver.CLASS_IN, DnsTxtCodec.RR_TYPE_TXT,
+                    DnsResolver.FLAG_NO_CACHE_LOOKUP,
+                    // The executor only parses a message; one answer message per query,
+                    // and the latch (not the executor) is what blocks the caller.
+                    Runnable::run,
+                    cancel,
+                    new DnsResolver.Callback<byte[]>() {
+                        @Override
+                        public void onAnswer(byte[] answer, int code) {
+                            rcode.set(code);
+                            if (DnsTxtCodec.truncated(answer)) {
+                                // TC: the answer is partial, so it is not the resolver's
+                                // word on the name — say so instead of walking a stub.
+                                failure.set("truncated response");
+                            } else {
+                                for (byte[] rdata : DnsTxtCodec.rdata(answer)) {
+                                    records.add(DnsTxtCodec.text(rdata));
+                                }
+                            }
+                            done.countDown();
+                        }
+
+                        @Override
+                        public void onError(DnsResolver.DnsException error) {
+                            failure.set(String.valueOf(error.code));
+                            done.countDown();
+                        }
+                    });
+        } catch (RuntimeException e) {
+            throw new DnsTxtLookup.Refused("rawQuery failed: " + e.getMessage(), e);
+        }
+        try {
+            // The platform's own DNS timeout is shorter; this only catches a lost
+            // callback, and the engine's walk deadline bounds the rest.
+            if (!done.await(8, java.util.concurrent.TimeUnit.SECONDS)) {
+                cancel.cancel();   // stops the platform's own retries behind us
+                throw new DnsTxtLookup.Refused("TXT lookup timed out: " + name);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new DnsTxtLookup.Refused("interrupted: " + name, e);
+        }
+        String error = failure.get();
+        if (error != null) throw new DnsTxtLookup.Refused(name + ": " + error);
+        // NOERROR (0) with no TXT records is an empty answer — the name has none;
+        // NXDOMAIN (3) says the same for this resolver and reads the same way, as
+        // it does over dnsjava. Any other code (SERVFAIL, REFUSED) is the resolver
+        // refusing, which the walk must respect rather than route around.
+        int code = rcode.get();
+        if (code != 0 && code != 3) {
+            throw new DnsTxtLookup.Refused(name + ": rcode " + code);
+        }
+        return records;
+    }
 
     /**
      * Render the whole cause chain, deepest cause included. Library wrappers
@@ -2703,8 +2772,7 @@ public final class NodeService extends Service {
                 // mobile host must fill itself — the active network's DNS servers for
                 // EIP-1459 resolution.
                 DefaultEnginePorts defaults = DefaultEnginePorts.forNetwork(
-                        getFilesDir().toPath(), getCacheDir().toPath(), n,
-                        this::activeNetworkDnsServers);
+                        getFilesDir().toPath(), getCacheDir().toPath(), n, dnsTxtLookup);
                 FilePeerCache pc = defaults.peerCache();
                 FileClPeerCache cl = defaults.clPeerCache();
                 cachedElCounts.put(n, pc.load().size());
@@ -3024,7 +3092,8 @@ public final class NodeService extends Service {
                     s.peerHeaderRequests(), s.peerHeaderRequestsServed(),
                     s.peerBodyRequests(), s.peerBodyRequestsServed(),
                     s.lcHunting(), s.elHunting(), s.rpcPort(), s.rpcServing(), s.wsBoundPeriods(),
-                    s.upgradeAdvisory(), s.dataUsage(), s.networkMetering(), s.checkpointAlarm());
+                    s.upgradeAdvisory(), s.dataUsage(), s.networkMetering(), s.checkpointAlarm(),
+                    s.dnsDiscoveryWarning());
         }
         return new Snapshot(true, lifecycle, chainStartMs,
                 s.discoveredPeers(), s.connectedPeers(), s.readyPeers(),
@@ -3041,7 +3110,8 @@ public final class NodeService extends Service {
                 s.peerHeaderRequests(), s.peerHeaderRequestsServed(),
                 s.peerBodyRequests(), s.peerBodyRequestsServed(),
                 s.lcHunting(), s.elHunting(), s.rpcPort(), s.rpcServing(), s.wsBoundPeriods(),
-                s.upgradeAdvisory(), s.dataUsage(), s.networkMetering(), s.checkpointAlarm());
+                s.upgradeAdvisory(), s.dataUsage(), s.networkMetering(), s.checkpointAlarm(),
+                s.dnsDiscoveryWarning());
     }
 
     // ---- Failure forensics (see ProcessHealthDiag) ----

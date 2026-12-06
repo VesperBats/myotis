@@ -538,6 +538,17 @@ func TestProcessGlobals(t *testing.T) {
 	if !SetDNSDiscovery(false) || !SetDNSDiscovery(true) {
 		t.Error("set_dns_discovery must report the in-force state (on)")
 	}
+	// A registered TXT lookup is recorded and reported, the way the
+	// header's contract says it is kept; the walk itself asks the
+	// system's resolvers and never calls back, so the flag is the whole
+	// of Go's side of it.
+	if !SetDNSTxtLookup(true) || !DNSTxtLookupRegistered() {
+		t.Error("a registered TXT lookup must be recorded")
+	}
+	SetDNSTxtLookup(false)
+	if DNSTxtLookupRegistered() {
+		t.Error("taking the lookup back must clear the record")
+	}
 	if SetNetworkMetering(5) {
 		t.Error("metering code 5 must be refused")
 	}

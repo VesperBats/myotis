@@ -94,13 +94,16 @@ wrong and the project is pointless** — it becomes just another unverified clie
 3. *(Designed, not yet built in the reference)* **embedded historical accumulators** —
    a pre-Merge epoch-hash accumulator and a post-Merge historical-roots accumulator — for
    verifying deep historical headers. See §10.
-4. **A bundled checkpoint table** (the Rust engine, mainnet so far; owner's decision D1,
-   2026-11-20): the hash of every 1024th block, committed and pinned by keccak256, built by
+4. **A bundled checkpoint table** (the Rust engine, mainnet and Gnosis Chain; owner's
+   decisions D1, 2026-11-20, and its extension to Gnosis Chain, 2026-11-25): the hash of every 1024th block, committed and pinned by keccak256, built by
    a `parentHash` walk down to the genesis hash. A block at or below the table's top, and
    below the 512-block window, verifies by hash-linking its headers (at most 1024) up to
    the first entry at or above it. Until a walk from an attested finalized block has
-   reached the top and found its hash there, such a read rests on the build's cross-check
-   alone. Above the top, a block verifies the same way, but up to a hash the node linked
+   reached the top and found its hash there, such a read rests on what the build pinned the
+   top with: mainnet's, a cross-check against a second client; Gnosis Chain's, a finalized
+   block the light client attested (`rust/myotis-core/checkpoints/README.md`). On Gnosis
+   Chain only blocks after the merge are served: the engine does not decode the AuRa headers
+   before it. Above the top, a block verifies the same way, but up to a hash the node linked
    down from an attested finalized block: through anchors 1 and 2, not the table. A walk
    that finds another hash at the table's top raises an alarm, kept across restarts, that
    refuses every read resting on the table. The rule:
@@ -288,7 +291,7 @@ engine and inject platform-specific adapters through small interfaces ("ports"):
             │                         ENGINE  (node-core + rpc-backend)                        │
             │  NodeRegistry → Map<network, ChainStack>                                         │
             │  ChainStack = RLPx + discv4 + discv5 + BeaconLightClient + VerifiedRpcBackend    │
-            │  Ports (injected): PeerCache, ClPeerCache, DnsServerProvider, CcipGateway,       │
+            │  Ports (injected): PeerCache, ClPeerCache, DnsTxtLookup, CcipGateway,            │
             │                    SnapQualitySink, RpcLogger, RpcClock, key storage             │
             └───────────────┬───────────────────────┬───────────────────────┬────────────────┘
                             │                        │                       │
@@ -380,7 +383,7 @@ hashes/addresses as bytes on the read API and 0x-hex strings in result records.
 | `NodeKeyStore` | 32-byte secp256k1 identity: `load(net) -> bytes?`, `store(net, bytes)` | hex file (`nodekey-<net>.hex`) | app-private file / keystore |
 | `EnginePeerCache` | EL peer cache: `add(host, port, pubkeyHex, snap)`, `recordSnapServed/Failure`, `recordConnectFailure`, `load() -> [CachedPeerInfo]`, `close()` | file (`peers-<net>.cache`) | app-private file |
 | `EngineClPeerCache` | CL peer cache: multiaddrs + failure counts + `ServedRange`/`BootstrapPeer` records + light-client verdicts | file (`cl-peers-<net>.cache`) | app-private file |
-| `DnsServers` | DNS IPs for EIP-1459 TXT lookups | null → system DNS | active-network DNS IPs |
+| `DnsTxtLookup` | EIP-1459 TXT lookups over the OS lookup API; a refusal throws, never routed around | null → the system's configured resolvers (no public fallback) | `DnsResolver.rawQuery` (Android) / `DNSServiceQueryRecord` (iOS) |
 | `HttpGateway` | CCIP-Read transport: `request(method, url, body) -> String`, BLOCKING, throw on failure | java.net.http | HttpURLConnection (Android; the iOS host drives no CCIP yet) |
 | `EngineLogger`, `EngineClock` | log sink + monotonic clock | null → engine defaults | platform log/clock |
 
@@ -395,8 +398,9 @@ quality drives dial priority (CONFIRMED first). Mainnet's files carry no `-<net>
 > *Status:* the Rust engine owns its caches under `EngineConfig.dataDir` (same file
 > formats); it ignores the cache ports, `NodeKeyStore` (its node key is generated per start)
 > and the logger/clock, reaches `HttpGateway` only through the JVM hosts' `CcipDriver`, and
-> takes a non-null `DnsServers` only as "DNS discovery off". The ports stay on `EnginePorts`
-> for the Java engine (`myotis-engine-rust/.../RustMyotisEngine.java`).
+> walks EIP-1459 DNS trees on every platform — through a host-supplied `DnsTxtLookup` where
+> there is one, else through the system's own resolver configuration. The ports stay on
+> `EnginePorts` for the Java engine (`myotis-engine-rust/.../RustMyotisEngine.java`).
 
 ### 5.3 The verified-read backend: `VerifiedReads` (the eth_* contract)
 

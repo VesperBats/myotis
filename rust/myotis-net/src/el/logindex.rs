@@ -218,6 +218,9 @@ pub struct LogIndexConfig {
     ///
     /// Like [`Self::max_speed`], deliberately NOT part of the fingerprint —
     /// flipping it must never invalidate accumulated coverage.
+    ///
+    /// It stops the reader's dating pass (#940) too: that is history work on
+    /// the same snap pool.
     pub backfill_paused: bool,
     pub watch: Vec<WatchEntry>,
 }
@@ -353,6 +356,13 @@ impl LogIndexConfig {
 pub struct StoredLog {
     pub block_number: u64,
     pub block_hash: [u8; 32],
+    /// The block's `timestamp` (unix seconds), from the verified header the
+    /// log was indexed under (#940). `None` for a log restored from a frame
+    /// that predates it (MLIX v1-v3, a seed), and for one of a file this node
+    /// did not write, whose dates the reader drops ([`LogIndex::forget_dates`]):
+    /// the reader dates such a log later from the header `block_hash` names
+    /// ([`LogIndex::date_block`]), and never guesses one.
+    pub block_timestamp: Option<u64>,
     pub tx_hash: [u8; 32],
     pub tx_index: u32,
     /// Block-global log position (`log_index_base` + offset within the tx).
@@ -528,6 +538,10 @@ pub struct LogIndex {
     config: LogIndexConfig,
     coverage: Vec<Coverage>, // parallel to config.watch
     logs: BTreeMap<(u64, u32), StoredLog>,
+    /// The blocks that hold a stored log without a timestamp (#940): exactly
+    /// those, kept in step with `logs` by every path that changes it, so the
+    /// dating pass finds its work without scanning the store.
+    undated: std::collections::BTreeSet<u64>,
     /// Backfill cursor: the lowest header verified by the descending walk
     /// (number, hash) — the trust edge future batches must chain into.
     pub cursor: Option<(u64, [u8; 32])>,
@@ -543,7 +557,100 @@ impl LogIndex {
             return Err(bad);
         }
         let n = config.watch.len();
-        Ok(Self { config, coverage: vec![Coverage::default(); n], logs: BTreeMap::new(), cursor: None })
+        Ok(Self {
+            config,
+            coverage: vec![Coverage::default(); n],
+            logs: BTreeMap::new(),
+            undated: Default::default(),
+            cursor: None,
+        })
+    }
+
+    /// An index over restored state: `undated` is derived from `logs`, never
+    /// read from a file.
+    fn restored(
+        config: LogIndexConfig,
+        coverage: Vec<Coverage>,
+        logs: BTreeMap<(u64, u32), StoredLog>,
+        cursor: Option<(u64, [u8; 32])>,
+    ) -> Self {
+        let undated = undated_of(&logs);
+        Self { config, coverage, logs, undated, cursor }
+    }
+
+    /// Re-derive whether block `n` holds an undated log, after its logs changed.
+    fn recheck_undated(&mut self, n: u64) {
+        if self.logs.range((n, 0)..=(n, u32::MAX)).any(|(_, l)| l.block_timestamp.is_none()) {
+            self.undated.insert(n);
+        } else {
+            self.undated.remove(&n);
+        }
+    }
+
+    /// How many blocks hold a log that has no timestamp yet.
+    pub fn undated_block_count(&self) -> usize {
+        self.undated.len()
+    }
+
+    /// The blocks at or above `floor` that hold a log without a timestamp, as
+    /// `(number, hash)`, newest first, at most `limit`, leaving out the
+    /// numbers `skip` names — the dating pass's work list. A block's hash is
+    /// the one its undated logs were stored under. The blocks below `floor`
+    /// are not looked at at all, so blocks that can never be dated there cost
+    /// nothing per call.
+    pub fn undated_blocks(
+        &self,
+        limit: usize,
+        floor: u64,
+        skip: impl Fn(u64) -> bool,
+    ) -> Vec<(u64, [u8; 32])> {
+        let mut out = Vec::with_capacity(limit.min(self.undated.len()));
+        for &n in self.undated.range(floor..).rev() {
+            if out.len() >= limit {
+                break;
+            }
+            if skip(n) {
+                continue;
+            }
+            let mut hashes: Vec<[u8; 32]> = self
+                .logs
+                .range((n, 0)..=(n, u32::MAX))
+                .filter(|(_, l)| l.block_timestamp.is_none())
+                .map(|(_, l)| l.block_hash)
+                .collect();
+            hashes.sort_unstable();
+            hashes.dedup();
+            out.extend(hashes.into_iter().map(|h| (n, h)).take(limit - out.len()));
+        }
+        out
+    }
+
+    /// Drop every log's timestamp, so the dating pass re-derives each one from
+    /// the header its `block_hash` names: for a file this node did not write
+    /// (an import, a drop-in), whose dates are only its writer's word.
+    pub fn forget_dates(&mut self) {
+        for l in self.logs.values_mut() {
+            l.block_timestamp = None;
+        }
+        self.undated = undated_of(&self.logs);
+    }
+
+    /// Date the undated logs of block `number` whose `block_hash` is `hash`,
+    /// with `timestamp` from a header the caller verified to BE that block
+    /// (its hash is `hash`, its number `number`). Logs stored under another
+    /// hash keep no date. Returns how many logs it dated.
+    pub fn date_block(&mut self, number: u64, hash: &[u8; 32], timestamp: u64) -> usize {
+        let mut dated = 0;
+        for (_, l) in self.logs.range_mut((number, 0)..=(number, u32::MAX)) {
+            if l.block_timestamp.is_none() && l.block_hash == *hash {
+                l.block_timestamp = Some(timestamp);
+                dated += 1;
+            }
+        }
+        if dated > 0 {
+            self.recheck_undated(number);
+        }
+        dated
     }
 
     /// Flip the enabled bit without touching accumulated state (used when a
@@ -633,6 +740,7 @@ impl LogIndex {
             !dropped.iter().any(|d| d.selects(b, a, t))
                 || watch.iter().zip(coverage).any(|(w, c)| w.selects(b, a, t) && c.contains(b, b))
         });
+        self.undated = undated_of(&self.logs);
         if !walk_resumable(&self.config.watch, &self.coverage, self.cursor) {
             self.cursor = None;
         }
@@ -733,6 +841,7 @@ impl LogIndex {
                 self.logs.insert((log.block_number, log.log_index), log);
             }
         }
+        self.recheck_undated(block_number);
         for (w, c) in self.config.watch.iter().zip(self.coverage.iter_mut()) {
             if block_number >= w.from_block {
                 // Pre-checked above; a gap here is unreachable.
@@ -773,6 +882,7 @@ impl LogIndex {
                 self.logs.insert((log.block_number, log.log_index), log);
             }
         }
+        self.recheck_undated(block_number);
         for (w, c) in self.config.watch.iter().zip(self.coverage.iter_mut()) {
             if block_number >= w.from_block {
                 let _ = c.extend_down(block_number);
@@ -792,6 +902,7 @@ impl LogIndex {
             self.cursor = None;
         }
         self.logs.retain(|(bn, _), _| *bn <= fork_point);
+        self.undated.retain(|bn| *bn <= fork_point);
         for c in &mut self.coverage {
             if let Some((low, high)) = c.span {
                 if high > fork_point {
@@ -1060,8 +1171,14 @@ const MAGIC: &[u8; 4] = b"MLIX";
 ///     the index holds a topic entry: an address-only index stays v2 byte
 ///     for byte, so its files, exports and finality claims still read on
 ///     builds (and tools — `scripts/synth_logindex.py`) that predate v3.
+/// v4: v3 whose every log record carries its block's timestamp after the
+///     block hash (#940): a presence byte, 0 for none, 1 then the u64.
+///     Written whenever a log it holds has a timestamp, so an index with no
+///     dated log (a seed, a file not dated yet) keeps the v2/v3 layout byte
+///     for byte. Builds before v4 do not load it.
 const VERSION: u32 = 2;
 const VERSION_TOPICS: u32 = 3;
+const VERSION_TIMESTAMPS: u32 = 4;
 const VERSION_LEGACY: u32 = 1;
 
 /// Watch-table kind bytes of a v3 frame.
@@ -1171,7 +1288,8 @@ impl LogIndex {
         self.serialize_impl(tag, clamp, false)
     }
 
-    /// The one serializer (VERSION 2, or 3 when a topic entry needs it).
+    /// The one serializer (VERSION 2, 3 when a topic entry needs it, 4 when a
+    /// log carries a timestamp).
     /// `clamp` bounds what is
     /// written (see [`Self::serialize_clamped`]) and filters DURING the
     /// write: the tail keeps coverage above finality at all times, so a clamp
@@ -1180,9 +1298,26 @@ impl LogIndex {
     /// blanks the watch-table names (see [`Self::export_unnamed`]).
     fn serialize_impl(&self, tag: &ChainTag, clamp: Option<u64>, strip_names: bool) -> Vec<u8> {
         let mut out = Vec::with_capacity(128 + self.logs.len() * 200);
-        let v3 = self.config.watch.iter().any(|w| matches!(w.key, WatchKey::Topic(_)));
+        // Logs (the clamped range is a prefix of the key order, so this is a
+        // bounded scan rather than a filtered copy).
+        let clamped_logs: Vec<&StoredLog> = match clamp {
+            None => self.logs.values().collect(),
+            Some(max) => self.logs.range(..=(max, u32::MAX)).map(|(_, l)| l).collect(),
+        };
+        let v4 = clamped_logs.iter().any(|l| l.block_timestamp.is_some());
+        // v4 keeps v3's kind bytes in the watch-table, whatever the entries.
+        let v3 = v4 || self.config.watch.iter().any(|w| matches!(w.key, WatchKey::Topic(_)));
         out.extend_from_slice(MAGIC);
-        put_u32(&mut out, if v3 { VERSION_TOPICS } else { VERSION });
+        put_u32(
+            &mut out,
+            if v4 {
+                VERSION_TIMESTAMPS
+            } else if v3 {
+                VERSION_TOPICS
+            } else {
+                VERSION
+            },
+        );
         put_u64(&mut out, tag.network_id);
         out.extend_from_slice(&tag.genesis_hash);
         put_u64(&mut out, self.config.fingerprint());
@@ -1249,16 +1384,19 @@ impl LogIndex {
                 out.extend_from_slice(&h);
             }
         }
-        // Logs (the clamped range is a prefix of the key order, so this is a
-        // bounded scan rather than a filtered copy).
-        let clamped_logs: Vec<&StoredLog> = match clamp {
-            None => self.logs.values().collect(),
-            Some(max) => self.logs.range(..=(max, u32::MAX)).map(|(_, l)| l).collect(),
-        };
         put_u64(&mut out, clamped_logs.len() as u64);
         for log in clamped_logs {
             put_u64(&mut out, log.block_number);
             out.extend_from_slice(&log.block_hash);
+            if v4 {
+                match log.block_timestamp {
+                    None => out.push(0),
+                    Some(t) => {
+                        out.push(1);
+                        put_u64(&mut out, t);
+                    }
+                }
+            }
             out.extend_from_slice(&log.tx_hash);
             put_u32(&mut out, log.tx_index);
             put_u32(&mut out, log.log_index);
@@ -1292,7 +1430,7 @@ impl LogIndex {
         }
         match c.u32()? {
             VERSION_LEGACY => Self::deserialize_v1(config, data, c),
-            version @ (VERSION | VERSION_TOPICS) => {
+            version @ (VERSION | VERSION_TOPICS | VERSION_TIMESTAMPS) => {
                 let parsed = parse_v2(data, c, version)?;
                 if parsed.tag != *tag || parsed.fingerprint != config.fingerprint() {
                     return None;
@@ -1312,11 +1450,8 @@ impl LogIndex {
                 // storage from coverage, and this path builds `Self` directly.
                 // Reachable with a hand-written config, since the fingerprint
                 // the file is keyed by is computed from that same config.
-                config.invalid().is_none().then(|| Self {
-                    config: config.clone(),
-                    coverage,
-                    logs: parsed.logs,
-                    cursor: parsed.cursor,
+                config.invalid().is_none().then(|| {
+                    Self::restored(config.clone(), coverage, parsed.logs, parsed.cursor)
                 })
             }
             _ => None,
@@ -1337,12 +1472,12 @@ impl LogIndex {
         if n_cov != config.watch.len() {
             return None;
         }
-        let (coverage, cursor, logs) = parse_body(&mut c, n_cov)?;
+        let (coverage, cursor, logs) = parse_body(&mut c, n_cov, false)?;
         if c.pos != data.len() {
             return None; // trailing garbage → treat as corrupt
         }
         // Same bar as `new` (see `deserialize`).
-        config.invalid().is_none().then(|| Self { config: config.clone(), coverage, logs, cursor })
+        config.invalid().is_none().then(|| Self::restored(config.clone(), coverage, logs, cursor))
     }
 
     /// Self-describing read (v2/v3): reconstruct the subscription set from
@@ -1364,7 +1499,7 @@ impl LogIndex {
             return None;
         }
         let version = c.u32()?;
-        if version != VERSION && version != VERSION_TOPICS {
+        if !matches!(version, VERSION | VERSION_TOPICS | VERSION_TIMESTAMPS) {
             return None; // v1 files are not self-describing — not importable
         }
         let parsed = parse_v2(data, c, version)?;
@@ -1376,8 +1511,8 @@ impl LogIndex {
             return None;
         }
         let id = SnapshotId { tag: parsed.tag, fingerprint: parsed.fingerprint, checksum: parsed.checksum };
-        let ix = Self::new(config).ok()?;
-        Some((Self { coverage: parsed.coverage, logs: parsed.logs, cursor: parsed.cursor, ..ix }, id))
+        config.invalid().is_none().then_some(())?;
+        Some((Self::restored(config, parsed.coverage, parsed.logs, parsed.cursor), id))
     }
 
     /// [`Self::deserialize_portable`] from a file.
@@ -1461,7 +1596,7 @@ impl SnapshotId {
     /// the checksum is not re-verified). `None` for anything but such a frame.
     pub fn of_frame(bytes: &[u8]) -> Option<SnapshotId> {
         let mut c = Cursor { d: bytes, pos: 0 };
-        if c.take(4)? != MAGIC || !matches!(c.u32()?, VERSION | VERSION_TOPICS) {
+        if c.take(4)? != MAGIC || !matches!(c.u32()?, VERSION | VERSION_TOPICS | VERSION_TIMESTAMPS) {
             return None;
         }
         let network_id = c.u64()?;
@@ -1754,6 +1889,15 @@ impl LogIndex {
                         && c.contains(log.block_number, log.block_number)
                 });
                 if served {
+                    // One source may have dated a log another has not: the
+                    // date of the same block (same hash) is kept, whichever
+                    // source comes last.
+                    let mut log = log;
+                    if log.block_timestamp.is_none() {
+                        if let Some(prev) = logs.get(&key).filter(|p: &&StoredLog| p.block_hash == log.block_hash) {
+                            log.block_timestamp = prev.block_timestamp;
+                        }
+                    }
                     logs.insert(key, log);
                 }
             }
@@ -1761,7 +1905,7 @@ impl LogIndex {
         let config = LogIndexConfig { enabled: false, max_speed: false, backfill_paused: false, watch };
         // Duplicates are impossible post-union; new() also re-validates.
         let ix = Self::new(config).expect("union has unique keys");
-        Ok((expected, Self { coverage, logs, cursor, ..ix }))
+        Ok((expected, Self::restored(ix.config, coverage, logs, cursor)))
     }
 }
 
@@ -1830,7 +1974,7 @@ fn parse_v2(data: &[u8], mut c: Cursor, version: u32) -> Option<ParsedV2> {
     let n_watch = c.u32()? as usize;
     let mut watch = Vec::with_capacity(n_watch.min(1024));
     for _ in 0..n_watch {
-        let kind = if version == VERSION_TOPICS { *c.take(1)?.first()? } else { KIND_ADDRESS };
+        let kind = if version >= VERSION_TOPICS { *c.take(1)?.first()? } else { KIND_ADDRESS };
         let (key, from_block, positions) = match kind {
             KIND_ADDRESS => (WatchKey::Address(c.arr::<20>()?), c.u64()?, Vec::new()),
             KIND_TOPIC => {
@@ -1858,7 +2002,7 @@ fn parse_v2(data: &[u8], mut c: Cursor, version: u32) -> Option<ParsedV2> {
     if n_cov != n_watch {
         return None;
     }
-    let (coverage, cursor, logs) = parse_body(&mut c, n_cov)?;
+    let (coverage, cursor, logs) = parse_body(&mut c, n_cov, version == VERSION_TIMESTAMPS)?;
     if c.pos != data.len() {
         return None; // trailing garbage → treat as corrupt
     }
@@ -1873,11 +2017,18 @@ fn parse_v2(data: &[u8], mut c: Cursor, version: u32) -> Option<ParsedV2> {
     })
 }
 
-/// Parse the coverage + cursor + log body shared by v1 and v2 frames.
+/// The blocks of `logs` that hold a log without a timestamp.
+fn undated_of(logs: &BTreeMap<(u64, u32), StoredLog>) -> std::collections::BTreeSet<u64> {
+    logs.values().filter(|l| l.block_timestamp.is_none()).map(|l| l.block_number).collect()
+}
+
+/// Parse the coverage + cursor + log body shared by every frame version;
+/// `timestamps`: each log record carries one (v4).
 #[allow(clippy::type_complexity)]
 fn parse_body(
     c: &mut Cursor,
     n_cov: usize,
+    timestamps: bool,
 ) -> Option<(Vec<Coverage>, Option<(u64, [u8; 32])>, BTreeMap<(u64, u32), StoredLog>)> {
     let mut coverage = Vec::with_capacity(n_cov.min(1024));
     for _ in 0..n_cov {
@@ -1897,6 +2048,15 @@ fn parse_body(
     for _ in 0..n_logs {
         let block_number = c.u64()?;
         let block_hash = c.arr::<32>()?;
+        let block_timestamp = if timestamps {
+            match c.take(1)?.first().copied()? {
+                0 => None,
+                1 => Some(c.u64()?),
+                _ => return None,
+            }
+        } else {
+            None
+        };
         let tx_hash = c.arr::<32>()?;
         let tx_index = c.u32()?;
         let log_index = c.u32()?;
@@ -1912,7 +2072,7 @@ fn parse_body(
         let data = c.bytes()?.to_vec();
         logs.insert(
             (block_number, log_index),
-            StoredLog { block_number, block_hash, tx_hash, tx_index, log_index, address, topics, data },
+            StoredLog { block_number, block_hash, block_timestamp, tx_hash, tx_index, log_index, address, topics, data },
         );
     }
     Some((coverage, cursor, logs))
@@ -2094,6 +2254,7 @@ mod tests {
         StoredLog {
             block_number: bn,
             block_hash: [0xbb; 32],
+            block_timestamp: None,
             tx_hash: [0xcc; 32],
             tx_index: 0,
             log_index: li,
@@ -3551,6 +3712,132 @@ mod tests {
         // And the union refuses a positions mismatch the same way.
         let pushed = config(vec![watch_topic(WALLET, &[2], 0)]);
         assert_eq!(pushed.union_with(&merged.config.watch), None);
+    }
+
+    // -----------------------------------------------------------------------
+    // Block timestamps (#940).
+    // -----------------------------------------------------------------------
+
+    fn dated(bn: u64, li: u32, a: [u8; 20], t: u64) -> StoredLog {
+        StoredLog { block_timestamp: Some(t), ..log(bn, li, a, vec![topic(1)]) }
+    }
+
+    #[test]
+    fn a_dated_log_makes_a_v4_frame_that_keeps_its_timestamp() {
+        let cfg = config(vec![watch_all(addr(1), 0)]);
+        let mut ix = LogIndex::new(cfg.clone()).unwrap();
+        ix.append_block(10, [0xbb; 32], vec![dated(10, 0, addr(1), 1_700_000_000)]).unwrap();
+        ix.append_block(11, [0xbb; 32], vec![log(11, 0, addr(1), vec![topic(1)])]).unwrap();
+        let bytes = ix.serialize(&tag());
+        assert_eq!(bytes[4..8], VERSION_TIMESTAMPS.to_le_bytes(), "an address-only index with a date is v4");
+        assert!(SnapshotId::of_frame(&bytes).is_some(), "a v4 frame can carry a finality claim");
+
+        let own = LogIndex::deserialize(&cfg, &tag(), &bytes).expect("v4 loads for its config");
+        assert_eq!(own.logs, ix.logs);
+        let (_, portable) = LogIndex::deserialize_portable(&bytes).expect("v4 is importable");
+        assert_eq!(portable.logs, ix.logs);
+        assert_eq!(portable.config.watch, ix.config.watch);
+        assert_eq!(portable.undated_blocks(8, 0, |_| false), vec![(11, [0xbb; 32])]);
+        // A damaged presence byte is a corrupt frame, never a guessed date.
+        // The last record is block 11's: its presence byte, then tx hash,
+        // tx index, log index, address, one topic, three bytes of data.
+        let at = bytes.len() - (32 + 4 + 4 + 20 + 4 + 32 + 4 + 3) - 1;
+        assert_eq!(bytes[at], 0, "the undated log's presence byte");
+        let mut bad = bytes.clone();
+        bad[at] = 2;
+        let sum = fnv64(&bad[V2_CHECKSUM_AT + 8..]);
+        bad[V2_CHECKSUM_AT..V2_CHECKSUM_AT + 8].copy_from_slice(&sum.to_le_bytes());
+        assert!(LogIndex::deserialize_portable(&bad).is_none());
+
+        // The clamp decides on what it writes: with the dated block left out,
+        // the frame stays v2.
+        let mut later = LogIndex::new(cfg).unwrap();
+        later.append_block(10, [0xbb; 32], vec![log(10, 0, addr(1), vec![topic(1)])]).unwrap();
+        later.append_block(11, [0xbb; 32], vec![dated(11, 0, addr(1), 1_700_000_012)]).unwrap();
+        assert_eq!(later.serialize_clamped(&tag(), 10)[4..8], VERSION.to_le_bytes());
+        assert_eq!(later.serialize_clamped(&tag(), 11)[4..8], VERSION_TIMESTAMPS.to_le_bytes());
+    }
+
+    #[test]
+    fn logs_from_an_older_frame_are_undated_until_dated_from_their_hash() {
+        // A v2 frame (an index written before #940, or a seed): every log
+        // loads without a timestamp.
+        let cfg = config(vec![watch_all(addr(1), 0)]);
+        let mut old = LogIndex::new(cfg.clone()).unwrap();
+        for n in 10..=12 {
+            old.append_block(n, [n as u8; 32], vec![]).unwrap();
+        }
+        old.logs.insert((10, 0), StoredLog { block_hash: [10; 32], ..log(10, 0, addr(1), vec![]) });
+        old.logs.insert((10, 1), StoredLog { block_hash: [10; 32], ..log(10, 1, addr(1), vec![]) });
+        old.logs.insert((12, 0), StoredLog { block_hash: [12; 32], ..log(12, 0, addr(1), vec![]) });
+        let bytes = old.serialize(&tag());
+        assert_eq!(bytes[4..8], VERSION.to_le_bytes());
+        let mut ix = LogIndex::deserialize(&cfg, &tag(), &bytes).unwrap();
+        assert_eq!(ix.undated_block_count(), 2);
+        assert_eq!(ix.undated_blocks(8, 0, |_| false), vec![(12, [12; 32]), (10, [10; 32])], "newest first");
+        assert_eq!(ix.undated_blocks(1, 0, |_| false), vec![(12, [12; 32])]);
+        assert_eq!(ix.undated_blocks(8, 0, |n| n == 12), vec![(10, [10; 32])]);
+        assert_eq!(ix.undated_blocks(8, 11, |_| false), vec![(12, [12; 32])], "nothing below the floor");
+
+        // A header of another block at that height dates nothing.
+        assert_eq!(ix.date_block(10, &[0xee; 32], 1), 0);
+        assert_eq!(ix.undated_block_count(), 2);
+        // The block's own header dates both its logs, and the block leaves
+        // the work list.
+        assert_eq!(ix.date_block(10, &[10; 32], 1_700_000_120), 2);
+        assert_eq!(ix.undated_blocks(8, 0, |_| false), vec![(12, [12; 32])]);
+        let served = ix.query(&filter(10, 12, addr(1))).unwrap();
+        assert_eq!(served.iter().map(|l| l.block_timestamp).collect::<Vec<_>>(), vec![
+            Some(1_700_000_120),
+            Some(1_700_000_120),
+            None
+        ]);
+        // Dating again changes nothing.
+        assert_eq!(ix.date_block(10, &[10; 32], 5), 0);
+
+        // The checkpoint keeps the dates: v4 now, and it reloads as dated.
+        let bytes = ix.serialize(&tag());
+        assert_eq!(bytes[4..8], VERSION_TIMESTAMPS.to_le_bytes());
+        let back = LogIndex::deserialize(&cfg, &tag(), &bytes).unwrap();
+        assert_eq!(back.logs, ix.logs);
+        assert_eq!(back.undated_block_count(), 1);
+
+        // A rewind takes the undated block above the fork point with it.
+        ix.rewind_above(11);
+        assert_eq!(ix.undated_block_count(), 0);
+        assert!(ix.undated_blocks(8, 0, |_| false).is_empty());
+    }
+
+    #[test]
+    fn appending_keeps_the_undated_set_in_step() {
+        let mut ix = LogIndex::new(config(vec![watch_all(addr(1), 0), watch_all(addr(2), 0)])).unwrap();
+        ix.append_block(5, [0xbb; 32], vec![log(5, 0, addr(1), vec![]), dated(5, 1, addr(2), 60)]).unwrap();
+        ix.append_block(6, [0xbb; 32], vec![dated(6, 0, addr(1), 72)]).unwrap();
+        ix.backfill_block(4, [0xbb; 32], vec![log(4, 0, addr(2), vec![])]).unwrap();
+        assert_eq!(ix.undated_blocks(8, 0, |_| false), vec![(5, [0xbb; 32]), (4, [0xbb; 32])]);
+        // Unwatching the entry that stored block 4's only log drops it from
+        // the work list too; block 5 keeps its undated log of addr(1).
+        assert_eq!(ix.unwatch(&[WatchKey::Address(addr(2))]), 1);
+        assert_eq!(ix.undated_blocks(8, 0, |_| false), vec![(5, [0xbb; 32])]);
+        assert_eq!(ix.date_block(5, &[0xbb; 32], 60), 1);
+        assert_eq!(ix.undated_block_count(), 0);
+    }
+
+    #[test]
+    fn a_merge_keeps_the_date_one_source_has() {
+        let cfg = config(vec![watch_all(addr(1), 0)]);
+        let mut a = LogIndex::new(cfg.clone()).unwrap();
+        a.append_block(10, [0xbb; 32], vec![dated(10, 0, addr(1), 1_700_000_000)]).unwrap();
+        a.append_block(11, [0xbb; 32], vec![]).unwrap();
+        let mut b = LogIndex::new(cfg).unwrap();
+        b.append_block(9, [0xbb; 32], vec![]).unwrap();
+        b.append_block(10, [0xbb; 32], vec![log(10, 0, addr(1), vec![topic(1)])]).unwrap();
+        // Each source covers a block the other does not, so both stay in, and
+        // b's undated copy of the log comes last.
+        let (_, merged) = LogIndex::merge(vec![(tag(), a), (tag(), b)]).unwrap();
+        let only = merged.logs.values().next().unwrap();
+        assert_eq!(only.block_timestamp, Some(1_700_000_000));
+        assert_eq!(merged.undated_block_count(), 0);
     }
 }
 

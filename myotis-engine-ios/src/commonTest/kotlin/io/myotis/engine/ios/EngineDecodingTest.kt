@@ -54,7 +54,7 @@ class EngineDecodingTest {
             """"finalizedBlockNumber":0,"executionBlockNumber":0,"elHunting":false,""" +
             """"peerHeaderRequests":0,"peerHeaderRequestsServed":0,""" +
             """"peerBodyRequests":0,"peerBodyRequestsServed":0,"upgradeAdvisory":null,""" +
-            """"dataUsage":null,"networkMetering":"UNKNOWN"}"""
+            """"dataUsage":null,"networkMetering":"UNKNOWN","dnsDiscovery":null}"""
 
     /** A synthetic catching-up shape (real running numbers, the EL counts too). */
     private val catchingUp =
@@ -103,6 +103,7 @@ class EngineDecodingTest {
         assertEquals(0L, s.optimisticBlockNumber)
         assertFalse(s.lcHunting)
         assertNull(s.upgradeAdvisory)
+        assertNull(s.dnsDiscoveryWarning, "no discovery warning when the engine names none")
         assertFalse(EngineDecoding.status(notStarted).serveable)
     }
 
@@ -513,7 +514,8 @@ class EngineDecodingTest {
             """"gasUsed":"0xc738","from":"0x${"cc".repeat(20)}","to":"0x${"bb".repeat(20)}","contractAddress":null,""" +
             """"effectiveGasPrice":"0x2cb417800","status":"0x1","type":"0x2","logsBloom":"0x${"00".repeat(256)}",""" +
             """"logs":[{"address":"0x${"aa".repeat(20)}","topics":["0x${"11".repeat(32)}"],"data":"0xdead",""" +
-            """"blockNumber":"0x1406f40","blockHash":"0x${"99".repeat(32)}","transactionHash":"0x${"a1".repeat(32)}",""" +
+            """"blockNumber":"0x1406f40","blockHash":"0x${"99".repeat(32)}","blockTimestamp":"0x671db480",""" +
+            """"transactionHash":"0x${"a1".repeat(32)}",""" +
             """"transactionIndex":"0x2","logIndex":"0x7","removed":false}]}"""
         assertEquals(receipt, EngineDecoding.objectOrNullLiteral(receipt, "receipt"))
         assertEquals("null", EngineDecoding.objectOrNullLiteral("null", "receipt"))

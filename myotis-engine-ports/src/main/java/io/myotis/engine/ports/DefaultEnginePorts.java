@@ -1,6 +1,6 @@
 package io.myotis.engine.ports;
 
-import io.myotis.api.ports.DnsServers;
+import io.myotis.api.ports.DnsTxtLookup;
 import io.myotis.api.ports.EnginePorts;
 import io.myotis.api.ports.HttpGateway;
 import io.myotis.api.ports.NodeKeyStore;
@@ -18,11 +18,11 @@ import java.util.Objects;
  * via {@link #ports()}.
  *
  * <p><b>Which engine reads what.</b> The engine library ships the Rust engine, and it
- * takes two of these ports: {@code dnsServers} (EIP-1459 resolution) and
- * {@code httpGateway} (CCIP-Read). Its peer caches and its sync snapshot it keeps
- * ITSELF, under {@link io.myotis.api.EngineConfig#dataDir()} — in the same file names
- * as {@link NetworkFiles}, so a consumer that passes one directory as both the config's
- * {@code dataDir} and this {@code cacheDir} finds the engine's files at
+ * takes two of these ports: {@code dnsTxtLookup} (EIP-1459 resolution, through the OS
+ * lookup API) and {@code httpGateway} (CCIP-Read). Its peer caches and its sync
+ * snapshot it keeps ITSELF, under {@link io.myotis.api.EngineConfig#dataDir()} — in
+ * the same file names as {@link NetworkFiles}, so a consumer that passes one directory
+ * as both the config's {@code dataDir} and this {@code cacheDir} finds the engine's files at
  * {@link #peerCacheFile()}, {@link #clPeerCacheFile()} and {@link #syncSnapshot()}.
  * Its node identity is ephemeral: a fresh key per run, on both the EL and the CL side
  * — it reads no key file, and a {@code nodekey[-net].hex} seeded under {@code dataDir}
@@ -45,18 +45,18 @@ public final class DefaultEnginePorts implements Closeable {
     private final NodeKeyStore keyStore;
     private final FilePeerCache peerCache;
     private final FileClPeerCache clPeerCache;
-    private final DnsServers dnsServers;
+    private final DnsTxtLookup dnsTxtLookup;
     private final HttpGateway httpGateway;
 
     private DefaultEnginePorts(String network, Path cacheDir, NodeKeyStore keyStore,
                                FilePeerCache peerCache, FileClPeerCache clPeerCache,
-                               DnsServers dnsServers, HttpGateway httpGateway) {
+                               DnsTxtLookup dnsTxtLookup, HttpGateway httpGateway) {
         this.network = network;
         this.cacheDir = cacheDir;
         this.keyStore = keyStore;
         this.peerCache = peerCache;
         this.clPeerCache = clPeerCache;
-        this.dnsServers = dnsServers;
+        this.dnsTxtLookup = dnsTxtLookup;
         this.httpGateway = httpGateway;
     }
 
@@ -68,14 +68,15 @@ public final class DefaultEnginePorts implements Closeable {
      *                         ({@link io.myotis.api.MyotisEngine#canonicalNetworkName}) —
      *                         refused otherwise (see {@link NetworkFiles#suffix}), never
      *                         silently given a second set of files
-     * @param dnsServersOrNull the host's DNS servers for EIP-1459 resolution — a mobile
-     *                         host supplies the active network's (Android has no system
-     *                         resolver config the engine could read); {@code null} on a
-     *                         host whose system DNS the resolver can use (desktop, daemon)
+     * @param dnsTxtLookupOrNull the host's DNS TXT lookups for EIP-1459 resolution, over
+     *                         the OS lookup API (Android: {@code DnsResolver.rawQuery}) —
+     *                         only that honours Private DNS, VPN and per-app rules; a
+     *                         mobile host must supply one. {@code null} on a host whose
+     *                         system DNS the engine can read itself (desktop, daemon)
      * @throws java.io.UncheckedIOException when a directory cannot be created
      */
     public static DefaultEnginePorts forNetwork(Path keyDir, Path cacheDir, String network,
-                                                DnsServers dnsServersOrNull) {
+                                                DnsTxtLookup dnsTxtLookupOrNull) {
         Objects.requireNonNull(keyDir, "keyDir");
         Objects.requireNonNull(cacheDir, "cacheDir");
         NetworkFiles.suffix(network); // validates the name
@@ -91,13 +92,13 @@ public final class DefaultEnginePorts implements Closeable {
                 FileNodeKeyStore.inDirectory(keyDir),
                 new FilePeerCache(NetworkFiles.peerCache(cacheDir, network)),
                 new FileClPeerCache(NetworkFiles.clPeerCache(cacheDir, network)),
-                dnsServersOrNull,
+                dnsTxtLookupOrNull,
                 new UrlConnectionHttpGateway());
     }
 
     /** The {@link EnginePorts} for {@code create()}; the engine's default logger and clock. */
     public EnginePorts ports() {
-        return new EnginePorts(keyStore, peerCache, clPeerCache, dnsServers, httpGateway, null, null);
+        return new EnginePorts(keyStore, peerCache, clPeerCache, dnsTxtLookup, httpGateway, null, null);
     }
 
     public String network() { return network; }
@@ -117,7 +118,7 @@ public final class DefaultEnginePorts implements Closeable {
     /** The CL peer-cache file under the cache directory ({@link NetworkFiles#clPeerCache}). */
     public Path clPeerCacheFile() { return clPeerCache.cacheFile(); }
 
-    public DnsServers dnsServers() { return dnsServers; }
+    public DnsTxtLookup dnsTxtLookup() { return dnsTxtLookup; }
 
     public HttpGateway httpGateway() { return httpGateway; }
 

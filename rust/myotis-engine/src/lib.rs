@@ -217,8 +217,10 @@ uniffi::setup_scaffolding!();
 ///      last caller wins for every network in the process. An additive
 ///      function — bumped so a JVM host that switches it on is never paired
 ///      with an engine that silently lacks it. The JVM desktop and daemon
-///      (`RustMyotisEngine.create`, when the host passes no DnsServers port)
-///      and myotis-rpcd call it; iOS and the Node addon do not yet.
+///      (`RustMyotisEngine.create`) and myotis-rpcd call it. (Superseded for
+///      the resolver itself by v64's host lookup, which every host now supplies
+///      or leaves unset for the system's servers; the switch remains and every
+///      host turns it on.)
 /// v40: added create_access_list_json (UniFFI, the C ABI and Node):
 ///      eth_createAccessList for the FULL JSON-RPC transaction object — the
 ///      EIP-2930 access list the transaction touches, built as geth builds it
@@ -436,7 +438,37 @@ uniffi::setup_scaffolding!();
 ///      back with a page's others. A kept verdict carries it too, so the pages that show one
 ///      do. A payload extension, no signature change — bumped, as v41 and v52 were, so a
 ///      host that dates the history's rows is never paired with an engine that cannot.
-pub const ABI_VERSION: i32 = 61;
+/// v62: `set_address_history_config_json` takes `"importers": {"<chain id>": "0x…", …}` in
+///      place of `"importer"`: a key per chain (decimal chain ids), so one engine reads each
+///      chain's index under its own importer. A chain the map does not name is refused like
+///      `"importer": null` (-32602), for that chain only; both fields at once are refused, as
+///      is a chain id or a setting given twice. `"importer"` is unchanged. A payload extension,
+///      no signature change — bumped, as v61 was, so a host that sets a key per chain is
+///      never paired with an engine that refuses the map as an unknown setting.
+/// v63: "blockTimestamp" on logs and activity touches (#940). Every log of
+///      `get_logs_json` and of the receipt shapes (`get_transaction_receipt_json`,
+///      `get_block_receipts_json`) carries the block's timestamp as a hex quantity, after
+///      `blockHash`, as geth writes it on logs; every touch of `address_activity_json`
+///      carries it as a number. Each from the block's verified header. A log the index
+///      restored from a snapshot written before v63 (or from a seed) has none until the
+///      engine has dated it from the header its stored `blockHash` names, and leaves the
+///      field out until then; so has a log of an imported or dropped-in file, whose dates
+///      are dropped on load and re-derived the same way. The index's snapshot becomes MLIX v4 once a log in it is
+///      dated, which engines before v63 do not load. A payload extension, no signature
+///      change — bumped, as v61 was, so a host that dates logs and touches is never paired
+///      with an engine that omits the field.
+/// v64: EIP-1459 DNS discovery over the HOST's TXT lookup (#809): added
+///      `set_dns_txt_lookup` (UniFFI foreign trait `DnsTxtLookup`, C ABI
+///      `myotis_txt_lookup_fn`) — the host performs the lookups through its OS
+///      resolver API, so Private DNS, VPN DNS and per-app network rules are
+///      honoured; the walk is no longer desktop-only. Only the device's system
+///      resolvers are asked, never a public fallback, and a refusal means no
+///      walk. The status JSON gained `dnsDiscovery` (the reason discovery is
+///      unavailable, or null), engine-wide. Additive functions and key, bumped
+///      so a host that implements the port is never paired with an engine that
+///      ignores it. `RustChainHandle` reads the key; the JVM desktop/daemon,
+///      Android, iOS and the Node addon call the setter.
+pub const ABI_VERSION: i32 = 64;
 
 // Keep the workspace edge alive so `cargo build -p myotis-engine` type-checks the
 // consensus crate too.

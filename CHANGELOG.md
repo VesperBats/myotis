@@ -19,6 +19,97 @@ its trust anchors and release checks.
 
 ## [Unreleased]
 
+### Added
+
+- EIP-1459 DNS discovery on every platform (#809). The engine walks the ENR
+  trees through the host's own DNS TXT lookup — `DnsResolver.rawQuery` on
+  Android, `DNSServiceQueryRecord` on iOS — so Private DNS, VPN DNS and
+  per-app network rules apply; on the desktop, where there is no such port,
+  it reads the system's resolver configuration itself. Only the resolvers the
+  device is configured with are ever asked: the public fallbacks
+  (`1.1.1.1`/`8.8.8.8`) are gone from the Java engine, so a
+  DNS-over-TLS/`dnscrypt-proxy`/Tor `DNSPort` set-up is not routed around. A
+  resolver that answers no TXT is respected — discovery stays off, the reason
+  is logged once and reported as the status JSON's `dnsDiscovery` (shown by
+  the apps) — and the walk still stays off under Tor.
+- Logs and activity touches carry their block's timestamp (#940). Every log
+  of `eth_getLogs` and of a receipt (`eth_getTransactionReceipt`,
+  `eth_getBlockReceipts`) has `blockTimestamp` (a hex quantity, after
+  `blockHash`, as geth writes it), and every touch of the address activity
+  has `blockTimestamp` (unix seconds), each from the block's verified header,
+  so a wallet can date the rows it builds from them. The Java engine's
+  receipts carry it too.
+- The log index dates the logs it already holds: a log indexed before this
+  release, or restored from a seed, has no timestamp, and neither has a log
+  of an imported or dropped-in file (its dates are only its writer's word,
+  so they are dropped on load). The engine now reads the header of the block
+  each one names in the background (headers by number from the snap pool,
+  newest blocks first, held on a metered network and while the backfill
+  walk is paused) and takes the timestamp of the one whose hash is the log's
+  stored `blockHash`. Until then such a log leaves the field out; a block
+  before Gnosis Chain's merge (an AuRa header) stays undated. Myotis never
+  guesses a date.
+
+### Changed
+
+- Engine ABI 64 (0.1.25 shipped 62): the host's TXT lookup
+  (`set_dns_txt_lookup`, and `myotis_set_dns_txt_lookup` with its release
+  callback — a replaced lookup's `user_data` may be freed only once the engine
+  says so) and the status JSON's `dnsDiscovery` reason (#809); ABI 63's
+  `blockTimestamp` on logs and activity touches (#940).
+- The log index's snapshot is written as MLIX v4 once a log in it carries a
+  timestamp; v1-v3 files still load. An engine before ABI 63 does not load a
+  v4 file (it re-indexes).
+- **Breaking for embedders of the engine libraries** (#809): a host that wants
+  its own resolver asked (Android, iOS) now hands the engine a
+  `DnsTxtLookup` port — `EnginePorts` gains a `dnsTxtLookup` component, and
+  `DnsServers`/`DnsServerProvider` are gone (a host no longer supplies server
+  addresses). `StatusSnapshot` gains `dnsDiscoveryWarning` (the status JSON's
+  `dnsDiscovery`). Recompile against `myotis-api`; a host that supplies no
+  port still walks on the desktop, through the system's configured servers.
+
+### Fixed
+
+- ENS ownership on mainnet: ENSv2 has been live there since block 26,284,289
+  (2026-10-27), and every mainnet name's ownership was refused since ("ENSv2
+  decides this name's ownership…"). Both engines now pin mainnet's ENSv1
+  mirror, so a name not migrated to ENSv2 (vitalik.eth) shows its v1 owner
+  again, and a name ENSv2 names no resolver for (its own or a parent's) and
+  that neither ENSv2's registries nor v1 hold reads as nothing on chain
+  instead of the refusal. Names registered in ENSv2 stay refused until the
+  engine reads ENSv2's registries (#937, #671).
+
+## [0.1.25] - 2026-11-26
+
+### Added
+
+- Address history: the settings take an importer key per chain,
+  `"importers": {"1": "0x…", "100": "0x…"}` keyed by the decimal chain id, so
+  one engine reads Ethereum's and Gnosis Chain's addr1 indexes, each under its
+  own importer. A read on a chain the map does not name is refused with
+  `-32602`, for that chain only. `"importer"` (one key for every chain) is
+  unchanged; both at once are refused, and so is a malformed chain id or key,
+  or a chain id or setting given twice. The daemon and `myotis-rpcd` log at
+  start the importer they trust on each chain (#933).
+- Deep blocks on Gnosis Chain: the bundled checkpoint table (D1) now covers
+  Gnosis Chain too (owner's decision, 2026-11-25), so a block or its receipts
+  deeper than the 512-block window verifies there as on mainnet, and the
+  address history's per-entry check verifies Gnosis entries of any age after
+  the merge (block 25,349,537 on). The table is the hash of every 1024th block
+  from genesis to block 49,469,393, about 1.55 MB in every app that embeds the
+  Rust engine; its top is a beacon-attested finalized block. A block from
+  before the merge (an AuRa header) is still refused, now in words that say
+  so (#934).
+
+### Changed
+
+- Engine ABI 62 (0.1.24 shipped 61): the per-chain importer keys (#933).
+- Trust anchors: the embedded checkpoints of mainnet, Gnosis, Sepolia and
+  Chiado moved to 2026-11-26 (mainnet slot 15,737,664, Gnosis slot
+  31,336,704, Sepolia slot 11,661,888, Chiado slot 26,056,176) in the Java and
+  Rust engines, and mainnet's in the Go engine too. The mainnet checkpoint
+  table extends to block 26,497,669, cross-checked against a second node.
+
 ## [0.1.24] - 2026-11-25
 
 ### Added
@@ -770,7 +861,8 @@ MetaMask; ENS with CCIP-Read; mainnet and Gnosis Chain; the Android app, the
 shared Compose Multiplatform UI and the macOS dmg; and `:myotis-api`, the
 engine contract (#1 to #123).
 
-[Unreleased]: https://github.com/biafra23/myotis/compare/v0.1.24...HEAD
+[Unreleased]: https://github.com/biafra23/myotis/compare/v0.1.25...HEAD
+[0.1.25]: https://github.com/biafra23/myotis/compare/v0.1.24...v0.1.25
 [0.1.24]: https://github.com/biafra23/myotis/compare/v0.1.23...v0.1.24
 [0.1.23]: https://github.com/biafra23/myotis/compare/v0.1.22...v0.1.23
 [0.1.22]: https://github.com/biafra23/myotis/compare/v0.1.21...v0.1.22

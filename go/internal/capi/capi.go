@@ -2,7 +2,7 @@
 // part 1b): the handle table, lifecycle, and JSON plumbing that
 // cmd/myotis-capi exports as a c-shared library for JVM JNA consumers.
 //
-// The contract is rust/include/myotis_engine.h (ABI 61). The Go engine
+// The contract is rust/include/myotis_engine.h (ABI 64). The Go engine
 // is the READ engine of that contract: the lifecycle functions, the
 // account/storage verified reads, status, and the log drain are
 // FUNCTIONAL; every other exported symbol exists (so the host's
@@ -60,7 +60,7 @@ import (
 // fetch), the remembered stale-anchor policy (59 =
 // myotis_set_stale_anchor_policy) is APPLIED for ASK and CONTINUE and
 // refused only for its fetch-backed CHECKPOINT code.
-const MyotisABIVersion = 61
+const MyotisABIVersion = 64
 
 // ReadBudget is the wall-clock cap on one blocking verified read — the
 // same ~90 s budget the Rust twin gives its reads, so a host's JNA
@@ -81,6 +81,12 @@ var (
 	// though the Go engine does not yet count bytes against it.
 	dnsDiscovery = true
 	metering     int32
+
+	// The TXT-lookup callback a host registered, if any. The Go sweep reads
+	// the system's configured resolvers in-process and cannot call back into
+	// a host, so this is recorded (for set_dns_txt_lookup's contract and the
+	// "accepted, not consulted" warning) and otherwise unused.
+	txtLookupRegistered bool
 )
 
 // entry is one handle's state. Every field except eng is guarded by
@@ -1097,6 +1103,27 @@ func SetDNSDiscovery(on bool) bool {
 	// (false ≠ its request), and asking for on is applied.
 	_ = on
 	return dnsDiscovery
+}
+
+// SetDNSTxtLookup records whether a host supplied a TXT-lookup callback and
+// reports the state of DNS discovery, which is fixed on in this engine. The
+// callback itself is the C ABI's business (see cmd/myotis-capi): the Go walk
+// asks the system's configured resolvers directly and never calls back, so a
+// host that needs the OS's own resolver semantics gets them from the Rust
+// engine, not here.
+func SetDNSTxtLookup(registered bool) bool {
+	mu.Lock()
+	txtLookupRegistered = registered
+	mu.Unlock()
+	return dnsDiscovery
+}
+
+// DNSTxtLookupRegistered reports whether a host registered a TXT callback —
+// false means the Go walk's own resolver list is all there is.
+func DNSTxtLookupRegistered() bool {
+	mu.Lock()
+	defer mu.Unlock()
+	return txtLookupRegistered
 }
 
 func SetNetworkMetering(code int32) bool {

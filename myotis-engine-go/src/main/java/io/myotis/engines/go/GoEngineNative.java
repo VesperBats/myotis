@@ -58,7 +58,7 @@ final class GoEngineNative {
      *  the GO constant against the header, NOT this mirror (PR #832 round-4
      *  review): a stale copy here reads a current library as "ABI mismatch →
      *  unavailable" with every native-backed test skipping green. */
-    static final int EXPECTED_ABI_VERSION = 61;
+    static final int EXPECTED_ABI_VERSION = 64;
 
     /** {@code myotis_create} sentinel: canonical network this build does not host
      *  (the Go build: everything but mainnet, until the multichain step). Matches
@@ -271,6 +271,18 @@ final class GoEngineNative {
         return LIB.myotis_set_dns_discovery((byte) (on ? 1 : 0)) != 0;
     }
 
+    /** Whether a host registered a TXT lookup. The Go walk never calls it back
+     *  (it has no port); the native side only records the fact. */
+    static boolean nativeSetDnsTxtLookup(boolean registered) {
+        // JNA cannot wrap the host's Java Function as a C function pointer, so a
+        // non-null placeholder says "one was registered": the Go side only checks
+        // whether the pointer is NULL, it never calls through it. No release
+        // function either — the Go walk never invokes the callback, and the
+        // placeholder has nothing to free.
+        Pointer placeholder = registered ? new Pointer(1) : Pointer.NULL;
+        return LIB.myotis_set_dns_txt_lookup(placeholder, Pointer.NULL, Pointer.NULL) != 0;
+    }
+
     static boolean nativeSetNetworkMetering(int code) {
         return LIB.myotis_set_network_metering(code) != 0;
     }
@@ -307,6 +319,7 @@ final class GoEngineNative {
         byte myotis_accept_stale_anchor(long handle);
         byte myotis_set_stale_anchor_policy(long handle, int policy);
         byte myotis_set_dns_discovery(byte on);
+        byte myotis_set_dns_txt_lookup(Pointer lookup, Pointer release, Pointer userData);
         byte myotis_set_network_metering(int code);
         int myotis_network_metering();
         void myotis_string_free(Pointer s);

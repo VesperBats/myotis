@@ -649,6 +649,28 @@ internal open class UniffiForeignFutureResultVoid(
 internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
     fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultVoid.UniffiByValue,)
 }
+internal interface UniffiCallbackInterfaceDnsTxtLookupMethod0 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`name`: RustBuffer.ByValue,`uniffiOutReturn`: RustBuffer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+@Structure.FieldOrder("uniffiFree", "uniffiClone", "txt")
+internal open class UniffiVTableCallbackInterfaceDnsTxtLookup(
+    @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+    @JvmField internal var `uniffiClone`: UniffiCallbackInterfaceClone? = null,
+    @JvmField internal var `txt`: UniffiCallbackInterfaceDnsTxtLookupMethod0? = null,
+) : Structure() {
+    class UniffiByValue(
+        `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+        `uniffiClone`: UniffiCallbackInterfaceClone? = null,
+        `txt`: UniffiCallbackInterfaceDnsTxtLookupMethod0? = null,
+    ): UniffiVTableCallbackInterfaceDnsTxtLookup(`uniffiFree`,`uniffiClone`,`txt`,), Structure.ByValue
+
+   internal fun uniffiSetValue(other: UniffiVTableCallbackInterfaceDnsTxtLookup) {
+        `uniffiFree` = other.`uniffiFree`
+        `uniffiClone` = other.`uniffiClone`
+        `txt` = other.`txt`
+    }
+
+}
 
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
@@ -770,6 +792,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_myotis_engine_checksum_func_set_dns_discovery(
     ): Int
+    external fun uniffi_myotis_engine_checksum_func_set_dns_txt_lookup(
+    ): Int
     external fun uniffi_myotis_engine_checksum_func_set_log_index_config(
     ): Int
     external fun uniffi_myotis_engine_checksum_func_set_network_metering(
@@ -796,6 +820,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_myotis_engine_checksum_func_verify_address_history_json(
     ): Int
+    external fun uniffi_myotis_engine_checksum_method_dnstxtlookup_txt(
+    ): Int
     external fun ffi_myotis_engine_uniffi_contract_version(
     ): Int
 
@@ -807,10 +833,13 @@ internal object UniffiLib {
 
     init {
         Native.register(UniffiLib::class.java, findLibraryName(componentName = "myotis_engine"))
+        uniffiCallbackInterfaceDnsTxtLookup.register(this)
         
     }
 
     internal fun ensureInitialized() = Unit
+    external fun uniffi_myotis_engine_fn_init_callback_vtable_dnstxtlookup(`vtable`: UniffiVTableCallbackInterfaceDnsTxtLookup,
+    ): Unit
     external fun uniffi_myotis_engine_fn_func_accept_stale_anchor(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
     external fun uniffi_myotis_engine_fn_func_address_activity_json(`handle`: Long,`afterBlock`: Long,uniffi_out_err: UniffiRustCallStatus, 
@@ -906,6 +935,8 @@ internal object UniffiLib {
     external fun uniffi_myotis_engine_fn_func_set_address_history_config_json(`configJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_myotis_engine_fn_func_set_dns_discovery(`on`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
+    external fun uniffi_myotis_engine_fn_func_set_dns_txt_lookup(`lookup`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
     external fun uniffi_myotis_engine_fn_func_set_log_index_config(`handle`: Long,`configJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
@@ -1190,10 +1221,13 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_myotis_engine_checksum_func_set_activity_watch() and 0xFFFF) != 19585) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_myotis_engine_checksum_func_set_address_history_config_json() and 0xFFFF) != 4846) {
+    if ((lib.uniffi_myotis_engine_checksum_func_set_address_history_config_json() and 0xFFFF) != 10462) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_myotis_engine_checksum_func_set_dns_discovery() and 0xFFFF) != 13006) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_myotis_engine_checksum_func_set_dns_txt_lookup() and 0xFFFF) != 41170) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_myotis_engine_checksum_func_set_log_index_config() and 0xFFFF) != 49994) {
@@ -1233,6 +1267,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_myotis_engine_checksum_func_verify_address_history_json() and 0xFFFF) != 14679) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_myotis_engine_checksum_method_dnstxtlookup_txt() and 0xFFFF) != 19696) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -1326,7 +1363,38 @@ object UniffiWithHandle
  *
  * @suppress
  * */
-object NoHandle
+object NoHandle// Magic number for the Rust proxy to call using the same mechanism as every other method,
+// to free the callback once it's dropped by Rust.
+internal const val IDX_CALLBACK_FREE = 0
+// Callback return codes
+internal const val UNIFFI_CALLBACK_SUCCESS = 0
+internal const val UNIFFI_CALLBACK_ERROR = 1
+internal const val UNIFFI_CALLBACK_UNEXPECTED_ERROR = 2
+
+/**
+ * @suppress
+ */
+public abstract class FfiConverterCallbackInterface<CallbackInterface: Any>: FfiConverter<CallbackInterface, Long> {
+    internal val handleMap = UniffiHandleMap<CallbackInterface>()
+
+    internal fun drop(handle: Long) {
+        handleMap.remove(handle)
+    }
+
+    override fun lift(value: Long): CallbackInterface {
+        return handleMap.get(value)
+    }
+
+    override fun read(buf: ByteBuffer) = lift(buf.getLong())
+
+    override fun lower(value: CallbackInterface) = handleMap.insert(value)
+
+    override fun allocationSize(value: CallbackInterface) = 8UL
+
+    override fun write(value: CallbackInterface, buf: ByteBuffer) {
+        buf.putLong(lower(value))
+    }
+}
 
 /**
  * @suppress
@@ -1457,6 +1525,159 @@ public object FfiConverterString: FfiConverter<String, RustBuffer.ByValue> {
 
 
 
+
+/**
+ * Why a host's TXT lookup produced no answer. Only the status/log line keeps
+ * the text; the walk treats both as a refusal, exactly like `None`.
+ */
+sealed class HostTxtException: kotlin.Exception() {
+    
+    /**
+     * The host threw, or could not marshal its answer.
+     */
+    class Host(
+        
+        val `reason`: kotlin.String
+        ) : HostTxtException() {
+        override val message
+            get() = "reason=${ `reason` }"
+    }
+    
+
+    
+
+
+    companion object ErrorHandler : UniffiRustCallStatusErrorHandler<HostTxtException> {
+        override fun lift(error_buf: RustBuffer.ByValue): HostTxtException = FfiConverterTypeHostTxtError.lift(error_buf)
+    }
+
+    
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeHostTxtError : FfiConverterRustBuffer<HostTxtException> {
+    override fun read(buf: ByteBuffer): HostTxtException {
+        
+
+        return when(buf.getInt()) {
+            1 -> HostTxtException.Host(
+                FfiConverterString.read(buf),
+                )
+            else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: HostTxtException): ULong {
+        return when(value) {
+            is HostTxtException.Host -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`reason`)
+            )
+        }
+    }
+
+    override fun write(value: HostTxtException, buf: ByteBuffer) {
+        when(value) {
+            is HostTxtException.Host -> {
+                buf.putInt(1)
+                FfiConverterString.write(value.`reason`, buf)
+                Unit
+            }
+        }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
+    }
+
+}
+
+
+
+
+
+/**
+ * The host's own TXT lookups for the EIP-1459 walk (#809), implemented over
+ * the OS lookup API that honours the user's resolver settings (Android:
+ * `DnsResolver.rawQuery`). The JVM desktop leaves it unset — it has a system
+ * resolver configuration the engine reads itself.
+ *
+ * A *callback* interface, not a foreign-implemented object: the host never
+ * gets one back from Rust, and the object form would drag
+ * `java.lang.ref.Cleaner` (API 33) into the Android bindings past minSdk 29.
+ */
+public interface DnsTxtLookup {
+    
+    /**
+     * The TXT records at `name`, each its segments concatenated (empty when the
+     * name has none), or `None` when the resolver refused the query or it
+     * failed. A refusal is respected: the engine asks no other server.
+     *
+     * A `Result` so a failing host cannot abort the process: UniFFI cannot lift
+     * a foreign exception into `None` (it panics the engine, which is
+     * `panic = abort`), so [`HostTxtError`] carries "the host's lookup failed".
+     */
+    fun `txt`(`name`: kotlin.String): List<kotlin.String>?
+    
+    companion object
+}
+
+
+
+// Put the implementation in an object so we don't pollute the top-level namespace
+internal object uniffiCallbackInterfaceDnsTxtLookup {
+    internal object `txt`: UniffiCallbackInterfaceDnsTxtLookupMethod0 {
+        override fun callback(`uniffiHandle`: Long,`name`: RustBuffer.ByValue,`uniffiOutReturn`: RustBuffer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeDnsTxtLookup.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`txt`(
+                    FfiConverterString.lift(`name`),
+                )
+            }
+            val writeReturn = { value: List<kotlin.String>? -> uniffiOutReturn.setValue(FfiConverterOptionalSequenceString.lower(value)) }
+            uniffiTraitInterfaceCallWithError(
+                uniffiCallStatus,
+                makeCall,
+                writeReturn,
+                { e: HostTxtException -> FfiConverterTypeHostTxtError.lower(e) }
+            )
+        }
+    }
+
+    internal object uniffiFree: UniffiCallbackInterfaceFree {
+        override fun callback(handle: Long) {
+            FfiConverterTypeDnsTxtLookup.handleMap.remove(handle)
+        }
+    }
+
+    internal object uniffiClone: UniffiCallbackInterfaceClone {
+        override fun callback(handle: Long): Long {
+            return FfiConverterTypeDnsTxtLookup.handleMap.clone(handle)
+        }
+    }
+
+    internal var vtable = UniffiVTableCallbackInterfaceDnsTxtLookup.UniffiByValue(
+        uniffiFree,
+        uniffiClone,
+        `txt`,
+    )
+
+    // Registers the foreign callback with the Rust side.
+    // This method is generated for each callback interface.
+    internal fun register(lib: UniffiLib) {
+        lib.uniffi_myotis_engine_fn_init_callback_vtable_dnstxtlookup(vtable)
+    }
+}
+
+/**
+ * The ffiConverter which transforms the Callbacks in to handles to pass to Rust.
+ *
+ * @suppress
+ */
+public object FfiConverterTypeDnsTxtLookup: FfiConverterCallbackInterface<DnsTxtLookup>()
+
+
+
+
 /**
  * @suppress
  */
@@ -1482,6 +1703,98 @@ public object FfiConverterOptionalString: FfiConverterRustBuffer<kotlin.String?>
         } else {
             buf.put(1)
             FfiConverterString.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeDnsTxtLookup: FfiConverterRustBuffer<DnsTxtLookup?> {
+    override fun read(buf: ByteBuffer): DnsTxtLookup? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeDnsTxtLookup.read(buf)
+    }
+
+    override fun allocationSize(value: DnsTxtLookup?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeDnsTxtLookup.allocationSize(value)
+        }
+    }
+
+    override fun write(value: DnsTxtLookup?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeDnsTxtLookup.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalSequenceString: FfiConverterRustBuffer<List<kotlin.String>?> {
+    override fun read(buf: ByteBuffer): List<kotlin.String>? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterSequenceString.read(buf)
+    }
+
+    override fun allocationSize(value: List<kotlin.String>?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterSequenceString.allocationSize(value)
+        }
+    }
+
+    override fun write(value: List<kotlin.String>?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterSequenceString.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.String>> {
+    override fun read(buf: ByteBuffer): List<kotlin.String> {
+        val len = buf.getInt()
+        return List<kotlin.String>(len) {
+            FfiConverterString.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<kotlin.String>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterString.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<kotlin.String>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterString.write(it, buf)
         }
     }
 }
@@ -2291,6 +2604,9 @@ public object FfiConverterOptionalString: FfiConverterRustBuffer<kotlin.String?>
          * The address history's settings, engine-wide (#899): `{"importer": "0x…" | null,
          * "swarm": {"network": "mainnet"} | {"network": "dev", "networkId", "bootnodes"}}`,
          * applied whole. `{}`, or the permanent `{"error","code":-32602}`. ABI >= 60.
+         * ABI >= 62: `"importers": {"<chain id>": "0x…", …}` in place of `"importer"`, a key per
+         * chain (decimal chain ids); a read on a chain the map does not name is refused (-32602),
+         * and both fields at once are refused.
          */ fun `setAddressHistoryConfigJson`(`configJson`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCall() { _status ->
@@ -2315,6 +2631,24 @@ public object FfiConverterOptionalString: FfiConverterRustBuffer<kotlin.String?>
     
         
         FfiConverterBoolean.lower(`on`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Hand the engine the host's TXT lookups, or take them back with `None` —
+         * which leaves the walk to the system's configured servers where the platform
+         * has them (desktop) and unavailable where it doesn't. Supplying one also
+         * allows DNS discovery. Process-global, not per-handle: it is the device's
+         * resolver. Returns the state now in force.
+         */ fun `setDnsTxtLookup`(`lookup`: DnsTxtLookup?): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_myotis_engine_fn_func_set_dns_txt_lookup(
+    
+        
+        FfiConverterOptionalTypeDnsTxtLookup.lower(`lookup`),_status)
 }
     )
     }

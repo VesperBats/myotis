@@ -37,7 +37,7 @@ final class RustEngineNative {
     private static final Logger log = LoggerFactory.getLogger(RustEngineNative.class);
 
     /** Must match {@code ABI_VERSION} in rust/myotis-engine/src/lib.rs. */
-    static final int EXPECTED_ABI_VERSION = 61; // 61: the address-history verdicts carry blockTimestamp; 60: address_history_json + verify_address_history_json + set_address_history_config_json (#899); 59: set_stale_anchor_policy; 58: refresh_anchor_from_checkpointz (checkpointz recovery); 57: myotis_set_listen_ports (C ABI only; P2P listen ports); 56: log-index allowMetered + meteredHold (metered-download hold); 55: simulate_v1_json (#716); 54: debug_trace_call_json (#716); 53: get_raw_transaction_by_hash_json + get_raw_transaction_by_block_json (#715); 52: account and call JSON carry the proven blockHash; 51: set_activity_watch + address_activity_json (#691); 50: dataUsage + networkMetering in the status, set_network_metering; 49: ens offchain envelope carries reverseClaim; 48: log-index topic entries (#673); 47: resolve_block_hash_json, get_proof_json takes a block hash; 46: get_proof_json; 45: check_raw_transaction_json; 44: send_raw_transaction_json refuses non-transactions (-32602)
+    static final int EXPECTED_ABI_VERSION = 64; // 64: the host's TXT lookup (set_dns_txt_lookup) + the status's dnsDiscovery (#809); 63: logs (eth_getLogs, receipts) and activity touches carry blockTimestamp (#940); 62: the address-history settings take a key per chain (importers); 61: the address-history verdicts carry blockTimestamp; 60: address_history_json + verify_address_history_json + set_address_history_config_json (#899); 59: set_stale_anchor_policy; 58: refresh_anchor_from_checkpointz (checkpointz recovery); 57: myotis_set_listen_ports (C ABI only; P2P listen ports); 56: log-index allowMetered + meteredHold (metered-download hold); 55: simulate_v1_json (#716); 54: debug_trace_call_json (#716); 53: get_raw_transaction_by_hash_json + get_raw_transaction_by_block_json (#715); 52: account and call JSON carry the proven blockHash; 51: set_activity_watch + address_activity_json (#691); 50: dataUsage + networkMetering in the status, set_network_metering; 49: ens offchain envelope carries reverseClaim; 48: log-index topic entries (#673); 47: resolve_block_hash_json, get_proof_json takes a block hash; 46: get_proof_json; 45: check_raw_transaction_json; 44: send_raw_transaction_json refuses non-transactions (-32602)
 
     private static final boolean AVAILABLE = load();
 
@@ -203,13 +203,23 @@ final class RustEngineNative {
     }
 
     /**
-     * Allow or forbid EIP-1459 DNS discovery — the EL node lists, walked over the
-     * system resolver (#539) — for every network this process runs. Off until a
-     * host switches it on; never used while Tor is enabled. Returns the state now
-     * in force. Process-global, not per-handle.
+     * Allow or forbid EIP-1459 DNS discovery — the EL node lists (#539) — for
+     * every network this process runs. Off until a host switches it on; never used
+     * while Tor is enabled. Returns the state now in force. Process-global, not
+     * per-handle.
      */
     static boolean nativeSetDnsDiscovery(boolean on) {
         return Myotis_engineKt.setDnsDiscovery(on);
+    }
+
+    /**
+     * Hand the engine the host's DNS TXT lookups (#809) — the OS lookup API, which
+     * is the only way the user's resolver settings (Private DNS, VPN, per-app
+     * rules) are honoured — or take them back with null. Supplying one also allows
+     * discovery. Process-global, not per-handle.
+     */
+    static boolean nativeSetDnsTxtLookup(uniffi.myotis_engine.DnsTxtLookup lookup) {
+        return Myotis_engineKt.setDnsTxtLookup(lookup);
     }
 
     /**

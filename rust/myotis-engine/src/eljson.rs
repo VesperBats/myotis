@@ -322,11 +322,15 @@ pub fn block_json(b: &VerifiedBlock) -> String {
 ///   stateRoot receipt gets neither `status` nor `root`).
 /// - `logIndex` is BLOCK-global (`log_index_base` + the position in this
 ///   receipt), and every log carries `removed: false`.
+/// - Every log carries `blockTimestamp` (ABI 63, #940), the block's own from
+///   its verified header, after `blockHash` as on a `get_logs_json` log (geth
+///   writes it on logs too).
 pub fn receipt_json(r: &VerifiedReceipt) -> String {
     let tx_hash = hex0x(&r.tx_hash);
     let block_hash = hex0x(&r.block_hash);
     let tx_index = hex_quantity(r.tx_index);
     let block_number = hex_quantity(r.block_number);
+    let block_timestamp = hex_quantity(r.block_timestamp);
     let mut s = String::with_capacity(1024);
     s.push_str("{\"transactionHash\":\"");
     s.push_str(&tx_hash);
@@ -402,6 +406,8 @@ pub fn receipt_json(r: &VerifiedReceipt) -> String {
         s.push_str(&block_number);
         s.push_str("\",\"blockHash\":\"");
         s.push_str(&block_hash);
+        s.push_str("\",\"blockTimestamp\":\"");
+        s.push_str(&block_timestamp);
         s.push_str("\",\"transactionHash\":\"");
         s.push_str(&tx_hash);
         s.push_str("\",\"transactionIndex\":\"");
@@ -1405,7 +1411,8 @@ fn be_to_decimal(bytes: &[u8]) -> String {
 /// hosts' parsers and their golden tests pin this shape:
 /// `{"from":n,"to":n,"base":{"block":n,"hash":"0x…"|null},
 ///   "gaps":{"account":[[a,b],…],"log":[…]},
-///   "touched":[{"address":"0x…","block":n,"blockHash":"0x…","via":["account"?,"log"?]},…],
+///   "touched":[{"address":"0x…","block":n,"blockHash":"0x…","blockTimestamp":n,
+///               "via":["account"?,"log"?]},…],
 ///   "watching":["0x…",…]}`.
 pub fn activity_json(r: &myotis_net::el::activity::ActivityReport) -> String {
     fn ranges(s: &mut String, gaps: &[(u64, u64)]) {
@@ -1438,10 +1445,11 @@ pub fn activity_json(r: &myotis_net::el::activity::ActivityReport) -> String {
         }
         let via: Vec<String> = t.via.iter().map(|v| format!("\"{}\"", v.as_str())).collect();
         s.push_str(&format!(
-            "{{\"address\":\"{}\",\"block\":{},\"blockHash\":\"{}\",\"via\":[{}]}}",
+            "{{\"address\":\"{}\",\"block\":{},\"blockHash\":\"{}\",\"blockTimestamp\":{},\"via\":[{}]}}",
             hex0x_var(&t.address),
             t.block,
             hex0x(&t.block_hash),
+            t.block_timestamp,
             via.join(",")
         ));
     }
@@ -1474,8 +1482,20 @@ mod tests {
             account_gaps: vec![(101, 103)],
             log_gaps: vec![(103, 103)],
             touched: vec![
-                Touch { address: [0xaa; 20], block: 102, block_hash: [0x22; 32], via: vec![Via::Log] },
-                Touch { address: [0xbb; 20], block: 103, block_hash: [0x33; 32], via: vec![Via::Account, Via::Log] },
+                Touch {
+                    address: [0xaa; 20],
+                    block: 102,
+                    block_hash: [0x22; 32],
+                    block_timestamp: 1_700_000_100,
+                    via: vec![Via::Log],
+                },
+                Touch {
+                    address: [0xbb; 20],
+                    block: 103,
+                    block_hash: [0x33; 32],
+                    block_timestamp: 1_700_000_112,
+                    via: vec![Via::Account, Via::Log],
+                },
             ],
             watching: vec![[0xaa; 20], [0xbb; 20]],
         };
@@ -1484,8 +1504,8 @@ mod tests {
             format!(
                 "{{\"from\":101,\"to\":103,\"base\":{{\"block\":100,\"hash\":\"0x{h11}\"}},\
                  \"gaps\":{{\"account\":[[101,103]],\"log\":[[103,103]]}},\
-                 \"touched\":[{{\"address\":\"0x{aa}\",\"block\":102,\"blockHash\":\"0x{h22}\",\"via\":[\"log\"]}},\
-                 {{\"address\":\"0x{bb}\",\"block\":103,\"blockHash\":\"0x{h33}\",\"via\":[\"account\",\"log\"]}}],\
+                 \"touched\":[{{\"address\":\"0x{aa}\",\"block\":102,\"blockHash\":\"0x{h22}\",\"blockTimestamp\":1700000100,\"via\":[\"log\"]}},\
+                 {{\"address\":\"0x{bb}\",\"block\":103,\"blockHash\":\"0x{h33}\",\"blockTimestamp\":1700000112,\"via\":[\"account\",\"log\"]}}],\
                  \"watching\":[\"0x{aa}\",\"0x{bb}\"]}}",
                 h11 = "11".repeat(32),
                 h22 = "22".repeat(32),
@@ -2365,6 +2385,7 @@ mod tests {
             tx_index: 2,
             block_hash: [0x99; 32],
             block_number: 21_000_000,
+            block_timestamp: 1_730_000_000,
             gas_used: 51_000,
             log_index_base: 7,
             receipt: DecodedReceipt {
@@ -2430,6 +2451,7 @@ mod tests {
         assert_eq!(log["data"], "0xdead");
         assert_eq!(log["blockNumber"], "0x1406f40");
         assert_eq!(log["blockHash"], hex0x(&[0x99; 32]));
+        assert_eq!(log["blockTimestamp"], "0x671db480"); // 1_730_000_000, the block's
         assert_eq!(log["transactionHash"], hex0x(&[0xa1; 32]));
         assert_eq!(log["transactionIndex"], "0x2");
         assert_eq!(log["logIndex"], "0x7"); // block-global: base 7 + position 0
@@ -2661,8 +2683,11 @@ mod tests {
 
 /// eth_getLogs result: a JSON array whose per-log shape matches the log
 /// objects `receipt_json` emits (address/topics/data/blockNumber/blockHash/
-/// transactionHash/transactionIndex/logIndex/removed) — one shape for logs
-/// everywhere, golden-pinned.
+/// blockTimestamp/transactionHash/transactionIndex/logIndex/removed) — one
+/// shape for logs everywhere, golden-pinned. `blockTimestamp` (ABI 63, #940)
+/// is the block's, from the verified header the log was indexed under; a log
+/// restored from an index written before it has none until the reader has
+/// dated it from its block's header, and leaves the field out until then.
 pub fn get_logs_json(logs: &[myotis_net::el::logindex::StoredLog]) -> String {
     let mut s = String::with_capacity(2 + logs.len() * 256);
     s.push('[');
@@ -2687,6 +2712,10 @@ pub fn get_logs_json(logs: &[myotis_net::el::logindex::StoredLog]) -> String {
         s.push_str(&hex_quantity(log.block_number));
         s.push_str("\",\"blockHash\":\"");
         s.push_str(&hex0x(&log.block_hash));
+        if let Some(t) = log.block_timestamp {
+            s.push_str("\",\"blockTimestamp\":\"");
+            s.push_str(&hex_quantity(t));
+        }
         s.push_str("\",\"transactionHash\":\"");
         s.push_str(&hex0x(&log.tx_hash));
         s.push_str("\",\"transactionIndex\":\"");
@@ -2783,6 +2812,7 @@ mod get_logs_json_tests {
         let log = StoredLog {
             block_number: 0x64,
             block_hash: [0x22; 32],
+            block_timestamp: Some(0x6553_f100),
             tx_hash: [0x33; 32],
             tx_index: 1,
             log_index: 5,
@@ -2792,16 +2822,23 @@ mod get_logs_json_tests {
         };
         let expected = format!(
             "[{{\"address\":\"0x{}\",\"topics\":[\"0x{}\",\"0x{}\"],\"data\":\"0xdead\",\
-\"blockNumber\":\"0x64\",\"blockHash\":\"0x{}\",\"transactionHash\":\"0x{}\",\
-\"transactionIndex\":\"0x1\",\"logIndex\":\"0x5\",\"removed\":false}}]",
+\"blockNumber\":\"0x64\",\"blockHash\":\"0x{}\",\"blockTimestamp\":\"0x6553f100\",\
+\"transactionHash\":\"0x{}\",\"transactionIndex\":\"0x1\",\"logIndex\":\"0x5\",\"removed\":false}}]",
             "11".repeat(20),
             "aa".repeat(32),
             "bb".repeat(32),
             "22".repeat(32),
             "33".repeat(32),
         );
-        assert_eq!(super::get_logs_json(&[log]), expected);
+        assert_eq!(super::get_logs_json(std::slice::from_ref(&log)), expected);
         assert_eq!(super::get_logs_json(&[]), "[]");
+        // A log restored from an index written before #940, not dated yet:
+        // the field is left out, never guessed.
+        let undated = StoredLog { block_timestamp: None, ..log };
+        assert_eq!(
+            super::get_logs_json(&[undated]),
+            expected.replace(",\"blockTimestamp\":\"0x6553f100\"", "")
+        );
     }
 
     #[test]

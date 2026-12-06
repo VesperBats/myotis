@@ -75,6 +75,18 @@ class TypedEngineTest {
             return true
         }
         override fun networkMetering() = metering
+        var txtLookup: TxtLookupOwner? = null
+        var dnsDiscovery = false
+        // Both natives report the state in force, not success.
+        override fun setDnsTxtLookup(owner: TxtLookupOwner?): Boolean {
+            txtLookup = owner
+            if (owner != null) dnsDiscovery = true
+            return dnsDiscovery
+        }
+        override fun setDnsDiscovery(on: Boolean): Boolean {
+            dnsDiscovery = on
+            return dnsDiscovery
+        }
         override fun requestAccountJson(handle: Long, address: String, block: String): String {
             calls += "account $address $block"
             return account
@@ -207,6 +219,19 @@ class TypedEngineTest {
         assertEquals(1, native.metering)
         engine.setNetworkMetering(NetworkMetering.UNKNOWN)
         assertEquals(0, native.metering)
+    }
+
+    @Test
+    fun dnsDiscoveryInstallsTheDeviceLookupAndCrosses() {
+        engine.enableDnsDiscovery()
+        assertNotNull(native.txtLookup)
+        assertTrue(native.dnsDiscovery)
+        // Both setters report the state in force, not success: switching off is
+        // `false`, and taking the lookup back with the walk off stays `false`.
+        assertFalse(engine.setDnsDiscovery(false))
+        assertNotNull(native.txtLookup, "switching off keeps the lookup installed")
+        assertFalse(engine.setDnsTxtLookup(null))
+        assertNull(native.txtLookup)
     }
 
     // ---- the reads ----

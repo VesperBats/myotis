@@ -21,14 +21,15 @@ The rule this rests on is the carve-out for Swarm reads of the address index in
 - **Each entry verified on request.** `myotis_verifyAddressHistoryEntries` checks the entries a
   host shows, by role, against a verified block and its verified receipts, fetched over devp2p.
   Deep blocks verify through the bundled checkpoint table (the D1 rule), which covers mainnet
-  only so far. The answer per entry
+  and Gnosis Chain. The answer per entry
   is `verified`, `contradicted`, `unverified` or `unavailable`. A verified transaction entry
   carries its hash, sender, recipient and value. A final verdict is kept in the node's memory
   (up to 50,000, dropped on a restart, a re-anchor or the table's alarm), and later pages show
   it.
 - **What stays on the importer's word.** The list's *completeness* (an entry left out) and its
-  `TRACE` entries. The answer names the importer key it rests on, and every block range the
-  index does not cover (`headGap`, `tailGap`, `gaps`), never a shorter list.
+  `TRACE` entries. The answer names the importer key it rests on (the one set for its chain),
+  and every block range the index does not cover (`headGap`, `tailGap`, `gaps`), never a
+  shorter list.
 
 ## Building with the reader
 
@@ -80,9 +81,27 @@ One JSON object, applied whole or refused:
 }
 ```
 
-- **`importer`**: the key the index is signed with. An *experimental* setting: you trust that
-  importer for the list's completeness. `null` refuses every read. The daemon and `myotis-rpcd`
-  log at start which importer they trust.
+- **`importer`**: the key the index is signed with, one key for every chain. An *experimental*
+  setting: you trust that importer for the list's completeness. `null` refuses every read.
+- **`importers`**, in place of `importer` (ABI 62): a key per chain, keyed by the decimal chain
+  id, so one engine reads each chain's index under its own importer:
+
+  ```json
+  {
+    "importers": {
+      "1": "0xb11B5F07FEb04076c21092A64eb827f418087241",
+      "100": "0xE7795B93916b361F1aF8610A16ef8E1190319335"
+    },
+    "swarm": { "network": "mainnet" }
+  }
+  ```
+
+  A read on a chain the map does not name is refused (`-32602`), as every read is with
+  `"importer": null`; `{}` names no chain. Both `importer` and `importers` at once are refused,
+  and so is a chain id that is not a plain decimal (no sign, no leading zero, not `0`), an
+  invalid key, or a chain id given twice.
+- The daemon and `myotis-rpcd` log at start which importer they trust, on every chain or on
+  each chain the map names.
 - **`swarm`**: `{"network": "mainnet"}` (Swarm mainnet's bootnodes, the default), or for a
   local network `{"network": "dev", "networkId": <id>, "bootnodes": ["<multiaddr>", …]}`.
 
@@ -131,8 +150,10 @@ from its verified header), the roles `confirmed` / `contradicted` /
 ERC-20/721 `transfer` the address is a party of. An entry that could not be checked carries
 only its `state` and a `reason`: `unavailable` when the block or its receipts could not be
 read now (ask again), `unverified` when the node cannot anchor the block or the checkpoint
-table's alarm is raised (asking again does not help). The table covers mainnet only: on the
-other networks an entry below the 512-block window comes back `unverified` this way. A call
+table's alarm is raised (asking again does not help). The table covers mainnet and Gnosis
+Chain: on the other networks (Sepolia, Chiado) an entry below the 512-block window comes back
+`unverified` this way. On Gnosis Chain so does an entry from before the merge (block
+25,349,536 and below): its AuRa header does not decode here, though the table holds its hash. A call
 takes at most 90 s, newest blocks first.
 
 ### The daemon's IPC

@@ -42,6 +42,8 @@ internal object RustNativeEngine : NativeEngine {
         RustEngine.refreshAnchorFromCheckpointz(handle, allowUnconfirmed)
     override fun setStaleAnchorPolicy(handle: Long, policy: Int) = RustEngine.setStaleAnchorPolicy(handle, policy)
     override fun statusJson(handle: Long) = RustEngine.statusJson(handle)
+    override fun setDnsTxtLookup(owner: TxtLookupOwner?) = RustEngine.setDnsTxtLookup(owner)
+    override fun setDnsDiscovery(on: Boolean) = RustEngine.setDnsDiscovery(on)
     override fun setNetworkMetering(code: Int) = RustEngine.setNetworkMetering(code)
     override fun networkMetering() = RustEngine.networkMetering()
 

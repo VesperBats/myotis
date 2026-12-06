@@ -1,6 +1,7 @@
 package io.myotis.ios
 
 import io.myotis.engine.ios.RustEngine
+import io.myotis.engine.ios.systemTxtLookup
 import io.myotis.jsonrpc.MyotisRpcServer
 import io.myotis.ui.AccountResult
 import io.myotis.ui.BlockLookupResult
@@ -88,6 +89,8 @@ class IosNodeController(
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val lifecycleLane = Dispatchers.IO.limitedParallelism(1)
     private val bootMutex = Mutex()
+    /** The engine's DNS TXT lookup is process-wide (#809): install it once, not per network. */
+    private var dnsLookupInstalled = false
 
     private val stateLock = NSLock()
     private val handles = mutableMapOf<String, Long>()
@@ -281,6 +284,15 @@ class IosNodeController(
         // they do (it becomes visible once the handle is published). Both failure
         // paths remove the mark; drop() removes it on teardown.
         locked { startMarks[net] = TimeSource.Monotonic.markNow() }
+        // EIP-1459 DNS discovery (#809): the engine's TXT lookups go through the
+        // system resolver, so the device's own DNS settings (VPN, Private Relay,
+        // profiles) apply. Install the lookup once — it also allows the walk, and
+        // the engine still skips it under Tor. Without one, iOS would walk nothing:
+        // hickory has no system resolver config on Apple targets.
+        if (!dnsLookupInstalled) {
+            RustEngine.setDnsTxtLookup(systemTxtLookup())
+            dnsLookupInstalled = true
+        }
         val handle = RustEngine.create(net, dataDir)
         if (handle < 1) {
             logs.append("ERROR failed to create the $net stack (sentinel $handle)")
@@ -773,6 +785,7 @@ class IosNodeController(
             },
             networkMetering = (o["networkMetering"] as? JsonPrimitive)?.takeIf { it.isString }?.content,
             checkpointAlarm = (o["checkpointAlarm"] as? JsonPrimitive)?.takeIf { it.isString }?.content,
+            dnsDiscoveryWarning = (o["dnsDiscovery"] as? JsonPrimitive)?.takeIf { it.isString }?.content,
         )
     }
 }

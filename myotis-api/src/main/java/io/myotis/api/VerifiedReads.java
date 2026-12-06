@@ -283,7 +283,10 @@ public interface VerifiedReads {
      * index: the log-array JSON, an {@code {"error": ...}} object carrying
      * coverage/config detail, or {@code null} when the engine has no index
      * (the default — the Java engine does not implement the index yet and
-     * answers with the strict retryable error).
+     * answers with the strict retryable error). From ABI 63 each log carries
+     * {@code blockTimestamp} (hex), its block's from the verified header; a
+     * log the index restored from a snapshot written before it leaves the
+     * field out until the engine has dated it (#940).
      */
     default String getLogs(String filterJson) {
         return null;
@@ -533,7 +536,8 @@ public interface VerifiedReads {
      * checked it (a kept verdict shows here). Every range the index does not cover is named
      * ({@code headGap}, {@code tailGap}, {@code gaps}), never a shorter list. A retryable
      * {@code {"error"}} when Swarm did not deliver; the permanent
-     * {@code {"error","code":-32602}} for a malformed option, without an importer key, with
+     * {@code {"error","code":-32602}} for a malformed option, without an importer key for this
+     * chain ({@link MyotisEngine#setAddressHistoryConfigJson}), with
      * Tor routing on, on mobile, and on an engine without the reader.
      * Default: {@link #ADDRESS_HISTORY_REFUSED}.
      */
