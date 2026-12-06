@@ -250,7 +250,8 @@ mod tests {
                 match tx[0] {
                     0x45 | 0x46 => {
                         assert!(mainnet.is_none(), "el::tx decodes 0x{:02x}", tx[0]);
-                        let eez = decode(tx, &TX_RULES).unwrap_or_else(|e| panic!("block {}: {e}", b.number));
+                        let eez = decode(tx).unwrap_or_else(|e| panic!("block {}: {e}", b.number));
+                        eez.check(&TX_RULES).unwrap_or_else(|e| panic!("block {}: {e}", b.number));
                         let s = eez.summary();
                         assert_eq!((s.from, s.nonce, s.gas_price, s.chain_id), (Some(SYSTEM_SENDER), 0, Some(0), Some(NETWORK_ID)));
                         seen.push((b.number, eez));
