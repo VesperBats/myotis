@@ -224,15 +224,12 @@ mod tests {
         assert!(!triehash::verify(tampered.iter().map(Vec::as_slice), &header.transactions_root));
     }
 
-    /// The types the set was chosen for are in it: `0x45` (EEZ native), `0x46`
-    /// (L1 history update), `0x02`, and an empty block. `0x76` (EEZ system
-    /// transaction) is not: none occurred in 696991's blocks 1,177,000–1,217,082
-    /// or 1,622,400–1,672,400 (census, 2026-12-06).
-    ///
-    /// **Known gap, closed by part 4:** the field decoder behind fee reads and
-    /// transaction lookups (`el::tx::decode_summary`) does not know the EEZ
-    /// types yet and returns `None` for them, so those paths skip them. This
-    /// test pins today's behaviour; part 4 turns it around.
+    /// The types the set was chosen for are in it: `0x45` (native system
+    /// transaction), `0x46` (L1 history update), `0x02`, and an empty block.
+    /// The mainnet decoder (`el::tx::decode_summary`) stays `None` for both
+    /// EEZ types; `el::eez::tx` decodes and checks them, with the fields the
+    /// sequencer's RPC showed for the same transactions, and a transaction's
+    /// hash is the keccak of its raw envelope, as for every typed type.
     #[test]
     fn eez_types_decode_as_the_zone_shows_them() {
         use super::super::tx::{decode, EezTx, L1_HISTORY_CONTRACT, SYSTEM_SENDER};
@@ -286,6 +283,13 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), 3);
+        // The hashes the sequencer's RPC gives these unsigned transactions
+        // (eth_getBlockByNumber, 2026-12-06): keccak of the raw envelope, so
+        // lookups by hash (part 5) need nothing EEZ-specific.
+        let raw_of = |n: u64| &blocks.iter().find(|b| b.number == n).unwrap().txs[0];
+        let hex = |h: [u8; 32]| h.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(hex(myotis_core::keccak::keccak256(raw_of(1_201_932))), "955528c172d5e54575f52ac7a089295c2874835e63a0a9752f4f1518f099d13c");
+        assert_eq!(hex(myotis_core::keccak::keccak256(raw_of(1_672_395))), "d54714627076111f97eb8b921d69e2a4648f061b35286b567a8bed80772fffc3");
         // Two native system transactions never share a source hash.
         let sources: Vec<_> = seen
             .iter()

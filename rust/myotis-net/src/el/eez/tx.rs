@@ -3,10 +3,12 @@
 //! docs/ideas/gnosis-eez.md §7).
 //!
 //! An EEZ zone carries, next to the ordinary Ethereum types, two typed
-//! (EIP-2718) transactions that nobody signs. Their layout follows the
-//! reference implementation (Nethermind's EEZ execution branch, PR #13867:
-//! `EezConstants`, `EezNativeSystemTxDecoder`, `NativeHistoryTransaction`),
-//! checked against the RollupX 696991 golden vectors and against how the
+//! (EIP-2718) transactions that nobody signs. Their layout and every constant
+//! here follow the reference implementation, Nethermind's EEZ execution
+//! branch (PR #13867, still open) **at commit `06616aab`** (`EezConstants`,
+//! `EezChainRules`, `EezNativeSystemTxDecoder`, `NativeHistoryTransaction`),
+//! read on 2026-12-06: a later part diffs the reference against that commit.
+//! The layouts are also checked against the RollupX 696991 golden vectors and against how the
 //! zone's sequencer RPC shows them:
 //!
 //! - **`0x45`, native system transaction**:
@@ -28,11 +30,13 @@
 //!   `transactionsRoot`, so bytes it cannot read the way the reference reads
 //!   them make the summary missing (`Err`), never a guessed one: the same
 //!   rule as [`crate::el::tx::decode_summary`]'s `None`.
-//! - [`EezTx::check`] holds a decoded transaction to a zone's [`Rules`]
-//!   (chain id, the `0x45` target, the number of L1 blocks). A breach there
-//!   makes the BLOCK invalid, which is execution's verdict (part 6, with the
-//!   rest: the gas cap of a `0x45`, the order of the L1 blocks, what the
-//!   system contracts do), so a read keeps the decoded fields either way.
+//! - [`EezTx::check`] holds a decoded transaction to the reference's rules and
+//!   a zone's [`Rules`]: chain id; a `0x45`'s target and gas cap
+//!   ([`NATIVE_SYSTEM_GAS_CAP`]); a `0x46`'s 1 to [`MAX_L1_BLOCKS`] L1 blocks,
+//!   their numbers strictly increasing and no hash zero. The reference refuses
+//!   most of these while decoding; here a breach says the BLOCK is invalid,
+//!   and a read keeps the decoded fields either way. What the system
+//!   contracts do is execution's (part 6).
 //!
 //! The mainnet decoder [`crate::el::tx`] does not know these types and keeps
 //! answering `None` for them: only an EEZ network's reader calls this one
@@ -65,6 +69,10 @@ pub const L1_HISTORY_CONTRACT: [u8; 20] = {
 
 /// The gas limit of an L1 history update (the reference's `L1HistoryTxGasCap`).
 pub const L1_HISTORY_GAS: u64 = 2_000_000;
+
+/// The highest gas limit of a native system transaction (the reference's
+/// `RollupXSystemTxGasCap`: the EIP-7825 default cap, 2^24).
+pub const NATIVE_SYSTEM_GAS_CAP: u64 = 1 << 24;
 
 /// The only L1 history update version there is.
 pub const L1_HISTORY_VERSION: u64 = 1;
@@ -191,10 +199,9 @@ fn u64_field(item: &Item, what: &str) -> Result<u64, String> {
 }
 
 impl EezTx {
-    /// Hold the transaction to a zone's `rules`: its chain id, a `0x45`'s
-    /// target, a `0x46`'s 1 to [`MAX_L1_BLOCKS`] L1 blocks. `Err` says the
-    /// block carrying it breaks the zone's rules (execution's verdict, part
-    /// 6); the decoded fields stay readable either way.
+    /// Hold the transaction to the reference's rules and a zone's `rules`
+    /// (the module docs list them). `Err` says the block carrying it breaks
+    /// them; the decoded fields stay readable either way.
     pub fn check(&self, rules: &Rules) -> Result<(), String> {
         let chain_id = match self {
             EezTx::NativeSystem(t) => t.chain_id,
@@ -208,8 +215,21 @@ impl EezTx {
             EezTx::NativeSystem(t) if t.to != rules.native_system_to => {
                 Err("0x45: to is not the zone's EEZ L2 system contract".into())
             }
+            EezTx::NativeSystem(t) if t.gas > NATIVE_SYSTEM_GAS_CAP => {
+                Err(format!("0x45: gas {} above the cap {NATIVE_SYSTEM_GAS_CAP}", t.gas))
+            }
             EezTx::L1History(t) if t.blocks.is_empty() || t.blocks.len() > MAX_L1_BLOCKS => {
                 Err(format!("0x46: {} L1 blocks, expected 1 to {MAX_L1_BLOCKS}", t.blocks.len()))
+            }
+            EezTx::L1History(t) => {
+                let mut previous = 0;
+                for (number, hash) in &t.blocks {
+                    if *number <= previous || *hash == [0; 32] {
+                        return Err("0x46: L1 block numbers do not increase, or a hash is zero".into());
+                    }
+                    previous = *number;
+                }
+                Ok(())
             }
             _ => Ok(()),
         }
@@ -342,7 +362,17 @@ mod tests {
         let many: Vec<_> = (0..65).map(|n| (n, [1; 32])).collect();
         let over = dec(&history(1, 696_991, &many)).unwrap();
         assert!(over.check(&RULES).unwrap_err().contains("65 L1 blocks"));
-        assert!(checked(&history(1, 696_991, &many[..64])).is_ok());
+        let many: Vec<_> = (1..=64).map(|n| (n, [1; 32])).collect();
+        assert!(checked(&history(1, 696_991, &many)).is_ok());
+        for bad in [vec![(5, [1; 32]), (5, [2; 32])], vec![(5, [1; 32]), (3, [2; 32])], vec![(0, [1; 32])], vec![(5, [0; 32])]] {
+            let tx = dec(&history(1, 696_991, &bad)).unwrap();
+            assert!(tx.check(&RULES).unwrap_err().contains("do not increase"), "{bad:?}");
+        }
+        let gas = |g: u64| {
+            typed(0x45, &[bytes(&scalar(696_991)), bytes(&[0; 32]), bytes(&scalar(g)), bytes(&[0x11; 20]), bytes(&[]), bytes(&[])])
+        };
+        assert!(checked(&gas(NATIVE_SYSTEM_GAS_CAP)).is_ok());
+        assert!(dec(&gas(NATIVE_SYSTEM_GAS_CAP + 1)).unwrap().check(&RULES).unwrap_err().contains("cap"));
     }
 
     #[test]
@@ -357,6 +387,11 @@ mod tests {
         assert!(dec(&fields(bytes(&[0; 31]), bytes(&[]), bytes(&[]))).unwrap_err().contains("sourceHash"));
         assert!(dec(&fields(bytes(&[0; 32]), empty_list.clone(), bytes(&[]))).unwrap_err().contains("value is a list"));
         assert!(dec(&fields(bytes(&[0; 32]), bytes(&[]), empty_list)).unwrap_err().contains("data is a list"));
+        let scalars = |chain: Vec<u8>, gas: Vec<u8>| {
+            typed(0x45, &[chain, bytes(&[0; 32]), gas, bytes(&[0x11; 20]), bytes(&[]), bytes(&[])])
+        };
+        assert!(dec(&scalars(bytes(&[0, 1]), bytes(&[1]))).unwrap_err().contains("chainId"));
+        assert!(dec(&scalars(bytes(&[1]), bytes(&[1; 9]))).unwrap_err().contains("gasLimit"));
         let five = typed(0x45, &[bytes(&scalar(696_991)), bytes(&[0; 32]), bytes(&[1]), bytes(&[0x11; 20]), bytes(&[])]);
         assert!(dec(&five).unwrap_err().contains("5 fields"));
     }
@@ -387,6 +422,14 @@ mod tests {
         assert!(dec(&with(pair(&[bytes(&[0, 1]), bytes(&[0; 32])]))).unwrap_err().contains("number"));
         let blocks_bytes = typed(0x46, &[bytes(&[1]), bytes(&scalar(696_991)), bytes(&[])]);
         assert!(dec(&blocks_bytes).unwrap_err().contains("blocks is not a list"));
+        let two = typed(0x46, &[bytes(&[1]), bytes(&scalar(696_991))]);
+        assert!(dec(&two).unwrap_err().contains("2 fields"));
+        // Non-canonical scalars: a leading zero byte, or wider than 8 bytes.
+        let pairs = rlp::encode_list_payload(&pair(&[bytes(&[1]), bytes(&[1; 32])]));
+        let v0 = typed(0x46, &[bytes(&[0, 1]), bytes(&scalar(696_991)), pairs.clone()]);
+        assert!(dec(&v0).unwrap_err().contains("version"));
+        let c9 = typed(0x46, &[bytes(&[1]), bytes(&[1; 9]), pairs]);
+        assert!(dec(&c9).unwrap_err().contains("chainId"));
     }
 
     #[test]
