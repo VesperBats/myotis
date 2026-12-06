@@ -38,6 +38,7 @@
 //! their own `verifyMethod` once the owner decides to expose them.
 
 pub mod rollupx;
+pub mod tx;
 
 use std::sync::Mutex;
 

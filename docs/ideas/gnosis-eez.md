@@ -47,7 +47,7 @@ zone that exists. Measured on it:
 | Sequencer | reth (`reth/v2.11.0`), behind the public RPC |
 | Followers | Nethermind EEZ build ([NethermindEth/nethermind#13867](https://github.com/NethermindEth/nethermind/pull/13867)), eth/68–72 and snap/1; Erigon's `canepat/eez` branch (no P2P on RollupX networks, no snap) |
 | Header | 21 RLP fields; Myotis's decoder takes it |
-| New transaction types | `0x45` native, `0x46` L1 history update, `0x76` EEZ system transaction |
+| New transaction types | `0x45` native system transaction, `0x46` L1 history update, both unsigned and sent from `0xff…fe` (layouts: `el::eez::tx`); `0x76` was listed here first but is not used on RollupX, nor in the reference's EEZ code (§7) |
 
 [PR #768](https://github.com/VesperBats/myotis/pull/768) (`eez_probe`) showed
 that the session Myotis ships speaks to the Nethermind follower: eth/71 and
@@ -336,8 +336,16 @@ The parts, all into `feature/gnosis-eez` (#951):
 3. The 696991 profile (`el::eez::rollupx`: network id, genesis, fork id, the
    two pinned enodes, the registry, block time, fee floor) and golden vectors
    recorded over devp2p (`examples/record_eez_vectors.rs`); this section.
-4. Field decoding of the EEZ types: fee reads, transaction lookups, receipts
-   by transaction, the log index.
+4. Field decoding of the EEZ types (`el::eez::tx`): `0x45`
+   `[chainId, sourceHash, gasLimit, to, value, data]` and `0x46`
+   `[1, chainId, [[l1Number, l1Hash], …]]`, from the reference (Nethermind
+   PR #13867) and checked against the vectors and the sequencer's RPC; the
+   summary the receipt and transaction reads share (`from` `0xff…fe`,
+   nonce 0, gas price 0, zero signature). The mainnet decoder keeps
+   answering `None` for both, so the tip suggestion keeps skipping them,
+   which is right for transactions that pay nothing. Calling the EEZ decoder
+   from the reader (transaction lookups, receipts by transaction, the log
+   index) needs a reader that knows its network is an EEZ zone: part 5.
 5. Anchor wiring, still dev-only: a verified mainnet read of the registry
    slot → `SettledAnchor` → the L2 header by hash from L2 peers → snap reads
    at the settled state root, and the `parentHash` walk below it.
