@@ -30,3 +30,25 @@ cast proof 0x4b2760f84b83d6b3829e30a7573b0172b6d6402c \
   0x679795a0195a1b76cdebb7c51d74e058aee92919b8c3389af86ef24535e8a28d -B $B
 cast rpc debug_getRawHeader <storageProof[0].value> --rpc-url https://rollupx.eez.dev/rpc/l2
 ```
+
+## `rollupx-696991-blocks.txt`
+
+Golden vectors of RollupX 696991, used by `myotis-net/src/el/eez/rollupx.rs`. For each block:
+
+- the raw header and its hash;
+- its transactions as served;
+- its receipts as receipts-trie values.
+
+The blocks were chosen for their transaction types: #1,201,932 and #1,645,416 (`0x45`), #1,672,394 (`0x2`), #1,672,395 (`0x46`) and the empty #1,672,396. No `0x76` occurred in the ranges searched (docs/ideas/gnosis-eez.md §7).
+
+The block numbers were picked by a census of transaction types over the sequencer's public RPC (`https://rollupx.eez.dev/rpc/l2`). The bytes did not come from there: they were recorded 2026-12-06 over devp2p from the profile's pinned peers by `myotis-net/examples/record_eez_vectors.rs`, with the production session. The recorder checks each block before writing it, and the tests check it again from the bytes alone:
+
+- keccak of the header is the hash, and it decodes as that block;
+- `transactionsRoot` rebuilds from the transactions;
+- `receiptsRoot` rebuilds from the receipts.
+
+The blocks were asked for by number, so nothing here says they are canonical; that is the registry anchor's job. To recapture (another block set: `--blocks n,n,…`):
+
+```sh
+cargo run --release -p myotis-net --example record_eez_vectors
+```

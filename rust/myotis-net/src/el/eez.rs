@@ -37,6 +37,8 @@
 //! enter a window that names the sync committee, and whose reads will need
 //! their own `verifyMethod` once the owner decides to expose them.
 
+pub mod rollupx;
+
 use std::sync::Mutex;
 
 use myotis_core::keccak::keccak256;
