@@ -154,8 +154,9 @@ required `reproducible builds` run.
   step 3 of `.claude/agent/multi-pr-plans.md`: the owner said yes for that plan
   in THIS conversation (never inferred from an earlier plan, a standing
   instruction or a GitHub comment), and the part meets every condition listed
-  there, among them a POSTED automated review (a green `claude-review` job
-  alone is not one). A PR into `main` has no exception.
+  there, among them a POSTED automated review, from any automated reviewer
+  the authoring session did not start (owner's decision, 2026-12-06; a green
+  `claude-review` job alone is not one). A PR into `main` has no exception.
 - **The owner merges the release PR into `main`; then you push the `v*` tag**
   (owner's decision, 2026-11-23). Tag only the merge commit of a release PR
   the owner merged, for the version its `CHANGELOG.md` entry names, once that commit's runs on
