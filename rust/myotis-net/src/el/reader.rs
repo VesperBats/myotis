@@ -43,7 +43,7 @@ use crate::el::evm::{
     block_context, ReadAnchor, AccessListAnswer, AccessListOutcome, CallAnswer, CallOutcome, EnsOutcome, EnsQuery, EnsQueryOutcome,
     EnsRecordValue, EnsRootMode, GasOutcome, PoolOracle, SimulateAnswer, SimulateOutcome, TraceAnswer, TraceOutcome,
 };
-use crate::el::peer::{Coverage, ManagedPeer};
+use crate::el::peer::{is_timeout_error, Coverage, ManagedPeer};
 use crate::el::pool::{Enode, PeerPool, PoolConfig, PoolMemory};
 use crate::el::readstats::{pad32, AccountFact, ReadStats};
 use crate::el::receipt::DecodedReceipt;
@@ -6582,13 +6582,14 @@ impl ElReader {
                 "misses excused: the root was ours to ask, not the peer's to hold"
             );
         }
-        let misses: Vec<std::net::SocketAddr> = out
+        let timed_out = |i: usize| out.errors.iter().any(|(j, e)| *j == i && is_timeout_error(e));
+        let misses: Vec<(std::net::SocketAddr, bool)> = out
             .missed
             .iter()
             .filter(|i| !pardoned.contains(i))
-            .map(|i| peers[*i].addr())
+            .map(|i| (peers[*i].addr(), timed_out(*i)))
             .collect();
-        self.record_batch_failures(&misses, winner_served).await;
+        self.record_misses(&misses, winner_served).await;
         for idx in &out.outpaced {
             self.pool.record_snap_outpaced(peers[*idx].addr()).await;
         }
@@ -6639,9 +6640,14 @@ impl ElReader {
         let addrs = |ix: &[usize]| -> Vec<std::net::SocketAddr> {
             ix.iter().map(|i| peers[*i].addr()).collect()
         };
+        // Which misses timed out, read before the verdict consumes the errors.
+        let timed_out: Vec<usize> =
+            out.errors.iter().filter(|(_, e)| is_timeout_error(e)).map(|(i, _)| *i).collect();
         match pool_race_verdict(out, coverage, head_anchored) {
             PoolRaceVerdict::Won { idx, value, failed, outpaced } => {
-                self.record_batch_failures(&addrs(&failed), true).await;
+                let misses: Vec<(std::net::SocketAddr, bool)> =
+                    failed.iter().map(|i| (peers[*i].addr(), timed_out.contains(i))).collect();
+                self.record_misses(&misses, true).await;
                 for i in outpaced {
                     self.pool.record_snap_outpaced(peers[i].addr()).await;
                 }
@@ -9011,18 +9017,18 @@ impl ElReader {
             match self.fee_estimate_from(peer, start, top).await {
                 Ok(est) => {
                     tracing::debug!(head = head_num, peer = %peer.addr(), tried = failed.len() + 1, "fee estimate served");
-                    self.record_batch_failures(&failed, true).await;
+                    self.record_misses(&failed, true).await;
                     self.pool.record_snap_served(peer.addr()).await;
                     return Ok(est);
                 }
                 Err(e) => {
                     tracing::debug!(head = head_num, peer = %peer.addr(), error = %e, "fee estimate: peer failed");
-                    failed.push(peer.addr());
+                    failed.push((peer.addr(), is_timeout_error(&e)));
                     last_err = e;
                 }
             }
         }
-        self.record_batch_failures(&failed, false).await;
+        self.record_misses(&failed, false).await;
         Err(format!("all {total} snap peer(s) failed to serve a verifiable fee estimate: {last_err}"))
     }
 
@@ -9746,7 +9752,7 @@ impl ElReader {
             match attempt {
                 Ok(history) => {
                     tracing::debug!(oldest, count, peer = %peer.addr(), tried = failed.len() + 1, "feeHistory served");
-                    self.record_batch_failures(&failed, true).await;
+                    self.record_misses(&failed, true).await;
                     self.pool.record_snap_served(peer.addr()).await;
                     return Ok(history);
                 }
@@ -9761,18 +9767,18 @@ impl ElReader {
                     tracing::warn!(oldest, count, peer = %peer.addr(), error = %e,
                         "feeHistory: verified data we cannot build from — no peer can serve it differently, \
                          and every build of this window fails until the window moves");
-                    self.record_batch_failures(&failed, true).await;
+                    self.record_misses(&failed, true).await;
                     self.pool.record_snap_served(peer.addr()).await;
                     return Err(format!("feeHistory cannot be built from verified data: {e}"));
                 }
                 Err(FeeBuildError::Peer(e)) => {
                     tracing::debug!(oldest, count, peer = %peer.addr(), error = %e, "feeHistory: peer failed");
-                    failed.push(peer.addr());
+                    failed.push((peer.addr(), is_timeout_error(&e)));
                     last_err = e;
                 }
             }
         }
-        self.record_batch_failures(&failed, false).await;
+        self.record_misses(&failed, false).await;
         Err(format!("all {total} snap peer(s) failed to serve a verifiable feeHistory: {last_err}"))
     }
 
@@ -10606,9 +10612,22 @@ impl ElReader {
     ///
     /// `witnessed`: another peer served the same read (a won race's misses).
     /// A whole-pool failure is unwitnessed — banked live, persisted nowhere.
+    ///
+    /// No timeout evidence is passed: use it for batches whose misses are
+    /// unwitnessed, where a lapse is never noted, and [`Self::record_misses`]
+    /// where a read's error says whether it timed out.
     async fn record_batch_failures(&self, failed: &[std::net::SocketAddr], witnessed: bool) {
         for addr in failed {
-            self.pool.record_snap_failure(*addr, witnessed).await;
+            self.pool.record_snap_failure(*addr, witnessed, false).await;
+        }
+    }
+
+    /// [`Self::record_batch_failures`] with each miss's own timeout verdict
+    /// (`peer::is_timeout_error` on that read's error): a witnessed timeout
+    /// is a lapse in the pool's rate rule (#955), a fast "no" is not.
+    async fn record_misses(&self, misses: &[(std::net::SocketAddr, bool)], witnessed: bool) {
+        for (addr, silent) in misses {
+            self.pool.record_snap_failure(*addr, witnessed, *silent).await;
         }
     }
 

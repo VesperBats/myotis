@@ -178,8 +178,16 @@ its deployment block:
   a request for at least the hedge delay while a peer asked after it answered
   is moved behind the others for 30 s, and if that happens again before it
   serves anything it counts as a failed read, so a dead connection is evicted
-  after a few reads instead of lingering. Receipt polling is hedged end to
-  end, including the scan that finds the transaction's block.
+  after a few reads instead of lingering. A peer that serves some reads and
+  stalls on others never got that far, as each answer reset its count: one
+  such Gnosis peer held `eth_call` p99 at 6–13 s for four days (#955). Such
+  lapses (a read it timed out on or sat on while another peer answered it)
+  now count by rate, whatever it served in between. They are counted in
+  episodes of 30 s (a stall counts once for every 30 s it lasts), and an
+  episode counts for an hour, also across a re-dial. At the second the peer
+  stays behind the other peers that have the head after its 30 s bench too;
+  at the fourth it is evicted and saved as `snapbad`. Receipt polling is
+  hedged end to end, including the scan that finds the transaction's block.
   The optimistic tail's own fetch — the head edge that 23 s `eth_getLogs`
   waited on — is not hedged yet. Its header-window loop and its
   candidate-chunk loop each try peers one at a time with the full 15 s

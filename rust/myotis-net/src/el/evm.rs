@@ -636,7 +636,9 @@ async fn file_reports(quality: &crate::el::pool::SnapQualitySink, reports: Vec<W
     for report in reports {
         match report {
             WaveReport::Served(addr) => quality.served(addr).await,
-            WaveReport::Failed { addr, witnessed } => quality.failed(addr, witnessed).await,
+            // A wave's silence is a Cut, judged apart (`silence_verdict`,
+            // reported outpaced); what reaches here answered and failed.
+            WaveReport::Failed { addr, witnessed } => quality.failed(addr, witnessed, false).await,
         }
     }
 }
@@ -934,7 +936,11 @@ impl PoolOracle {
             if excused(*idx) {
                 continue;
             }
-            q.failed(peers[*idx].addr(), witnessed).await;
+            let timed_out = out
+                .errors
+                .iter()
+                .any(|(i, e)| i == idx && crate::el::peer::is_timeout_error(e));
+            q.failed(peers[*idx].addr(), witnessed, timed_out).await;
         }
         for idx in &out.outpaced {
             q.outpaced(peers[*idx].addr()).await;

@@ -395,6 +395,142 @@ fn outpace_verdict(streak_before: u32) -> (u32, bool) {
     (streak, streak > OUTPACES_BEFORE_STRIKE)
 }
 
+/// How long a LAPSE episode (see [`Lapses`]) counts against a peer (#955).
+/// Long enough that a peer stalling every few minutes piles them up between
+/// its serves, short enough that one bad patch is forgotten within the hour.
+const LAPSE_WINDOW: Duration = Duration::from_secs(60 * 60);
+
+/// An episode is the lapses within this long of its FIRST lapse: a stall
+/// drops every request in flight at once (an EVM prefetch has dozens), and
+/// that is one piece of evidence, not dozens. Anchored at the start on
+/// purpose, so a stall counts once per this long it lasts: anchored at the
+/// last lapse, a busy peer that lapses every 20 s between its serves would be
+/// one endless episode and never reach [`LAPSES_EVICT`]. The bench length, so
+/// a peer that lapses again right after its bench ends opens a new episode.
+const LAPSE_EPISODE_GAP: Duration = READ_FAIL_BENCH;
+
+/// Lapse episodes within [`LAPSE_WINDOW`] that move a peer behind the others
+/// of its coverage in the read ladder (the `flaky` tier of [`LadderKey`]):
+/// one stall is not held against a peer, a second within the hour is a
+/// pattern.
+const LAPSES_DEMOTE: usize = 2;
+
+/// Lapse episodes within [`LAPSE_WINDOW`] that EVICT a peer (never the sole
+/// one, never the pool's shielded BAL server) and persist it as `snapbad`,
+/// whatever it served in between (#955).
+const LAPSES_EVICT: usize = 4;
+
+/// Demotion comes first: one stall is free, and a peer is demoted before it
+/// is evicted.
+const _: () = assert!(1 < LAPSES_DEMOTE && LAPSES_DEMOTE < LAPSES_EVICT);
+
+/// A peer's recent WITNESSED lapses — SILENCE while another peer served the
+/// same read: an outpace (witnessed by construction), or a verified read it
+/// failed by timing out while another peer served it (the read's own error,
+/// `peer::is_timeout_error`, passed with the miss) — as episodes (see [`LAPSE_EPISODE_GAP`]), judged by RATE over
+/// [`LAPSE_WINDOW`], not by streak. Unlike `read_fails` and `outpaced`, a
+/// serve does NOT clear them (#955): a peer that answered some reads and went
+/// silent on others reset its streak with every answer, was never evicted, and
+/// after each 30 s bench led the ladder again, costing a hedge delay per read
+/// for four days. Unwitnessed failures (nobody served) are left out: they say
+/// more about our ask, or our own link, than about the peer (#465). So are
+/// fast refusals: a peer a block short of the tip answers "no" at once, costs
+/// a read no timeout, and stays the streak's business.
+///
+/// Kept by ADDRESS at pool level (`PoolInner::lapses`), not on the pooled
+/// peer: an evicted peer that is re-dialed inside the hour, which a pool
+/// below target does once its 30 s backoff ends, comes back `flaky` with
+/// its history, and its next lapse evicts it again, instead of leading the
+/// ladder with a clean slate (PR #956 review).
+#[derive(Debug, Default, Clone)]
+struct Lapses {
+    /// Episode start times within the window, oldest first; at most
+    /// [`LAPSES_EVICT`] kept (no verdict needs more).
+    at: std::collections::VecDeque<Instant>,
+}
+
+impl Lapses {
+    /// Note a witnessed lapse at `now`. Returns true when it opened a new
+    /// episode (false: within [`LAPSE_EPISODE_GAP`] of the last one).
+    fn note(&mut self, now: Instant) -> bool {
+        self.forget_before(now);
+        if self.at.back().is_some_and(|&t| now.saturating_duration_since(t) < LAPSE_EPISODE_GAP) {
+            return false;
+        }
+        self.at.push_back(now);
+        while self.at.len() > LAPSES_EVICT {
+            self.at.pop_front();
+        }
+        true
+    }
+
+    /// Episodes within [`LAPSE_WINDOW`] of `now`.
+    fn count(&self, now: Instant) -> usize {
+        self.at.iter().filter(|&&t| now.saturating_duration_since(t) < LAPSE_WINDOW).count()
+    }
+
+    fn forget_before(&mut self, now: Instant) {
+        while self.at.front().is_some_and(|&t| now.saturating_duration_since(t) >= LAPSE_WINDOW) {
+            self.at.pop_front();
+        }
+    }
+
+    /// The `flaky` ladder tier: [`LAPSES_DEMOTE`] or more episodes lately.
+    fn flaky(&self, now: Instant) -> bool {
+        self.count(now) >= LAPSES_DEMOTE
+    }
+}
+
+/// Live verdict on a peer's lapse RATE — pure: evict at [`LAPSES_EVICT`]
+/// episodes within the window, except the sole remaining peer (the same
+/// shield as [`read_failure_verdict`]).
+fn lapse_verdict(episodes: usize, pool_len: usize) -> bool {
+    pool_len > 1 && episodes >= LAPSES_EVICT
+}
+
+/// What a failed read does to a pooled peer — pure, so the precedence is
+/// pinned by tests (PR #956 review).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureAction {
+    /// Bank the streak at `fails` and bench the peer.
+    Bench { fails: u32 },
+    /// Evict for [`READ_FAILS_EVICT`] failures in a row.
+    EvictStreak { fails: u32 },
+    /// Evict for the lapse rate (see [`lapse_verdict`]) and persist `snapbad`.
+    EvictLapses,
+}
+
+/// The verdict on a failed read: the BAL shield holds first; then the lapse
+/// rate, on a WITNESSED failure only (it persists `snapbad`, and an
+/// unwitnessed failure persists nothing, #465), ahead of the streak, whose
+/// one failure would not persist the verdict; the streak last.
+fn failure_action(
+    fails_before: u32,
+    episodes: usize,
+    pool_len: usize,
+    shielded: bool,
+    witnessed: bool,
+) -> FailureAction {
+    let (fails, evict) = read_failure_verdict(fails_before, pool_len);
+    if shielded {
+        FailureAction::Bench { fails }
+    } else if witnessed && lapse_verdict(episodes, pool_len) {
+        FailureAction::EvictLapses
+    } else if evict {
+        FailureAction::EvictStreak { fails }
+    } else {
+        FailureAction::Bench { fails }
+    }
+}
+
+/// Does an outpace that is NOT a strike evict the peer for its lapse rate?
+/// (A strike goes through [`failure_action`] instead.) The first outpace of a
+/// streak is free for the streak rule, but it is a lapse, and it is the one
+/// an intermittently silent peer shows after each serve (#955).
+fn outpace_evicts(strike: bool, episodes: usize, pool_len: usize, shielded: bool) -> bool {
+    !strike && !shielded && lapse_verdict(episodes, pool_len)
+}
+
 /// A live pooled peer plus the address it was dialed at (so pruning a dropped
 /// peer can free its address for a future re-dial).
 struct PooledPeer {
@@ -447,7 +583,13 @@ impl PooledPeer {
 ///  3. `coverage`: its own word or a served proof put it at our anchor
 ///     (Covers), near it (Near), or said nothing usable (Unknown) —
 ///     `peer::Coverage`'s variant order;
-///  4. `unproven`: a peer that has neither served this session nor was
+///  4. `flaky`: a peer with [`LAPSES_DEMOTE`] or more lapse episodes within
+///     the hour trails the others of its coverage, after its bench too
+///     (#955: an intermittently silent peer led the ladder again after every
+///     30 s bench, and each read it stalled paid the hedge delay). Below
+///     `coverage`, so a peer that has the head still leads those that may
+///     not: asked first, they would answer a no that sends the read on;
+///  5. `unproven`: a peer that has neither served this session nor was
 ///     cache-Confirmed when dialed trails one that has — the persisted cache
 ///     now pays off on the READ path, not just the dial path (before #465 a
 ///     warm start dialed its proven servers first, which made them the OLDEST
@@ -460,12 +602,13 @@ struct LadderKey {
     behind: bool,
     benched: bool,
     coverage: Coverage,
+    flaky: bool,
     unproven: bool,
 }
 
 impl LadderKey {
-    fn new(benched: bool, coverage: Coverage, unproven: bool) -> LadderKey {
-        LadderKey { behind: coverage == Coverage::Behind, benched, coverage, unproven }
+    fn new(benched: bool, flaky: bool, coverage: Coverage, unproven: bool) -> LadderKey {
+        LadderKey { behind: coverage == Coverage::Behind, benched, coverage, flaky, unproven }
     }
 }
 
@@ -701,8 +844,9 @@ pub(crate) enum QualityOutcome {
     Served,
     /// The read failed and another peer served the same read: WITNESSED —
     /// evidence about this peer, banked live and persisted (under the
-    /// sole-peer shield).
-    Failed,
+    /// sole-peer shield). `silent`: it failed by timing out
+    /// (`peer::is_timeout_error`), which makes it a lapse (see [`Lapses`]).
+    Failed { silent: bool },
     /// The read failed and no peer served it: benched and counted toward
     /// eviction, so the live pool still rotates, but persisted NOWHERE (see
     /// `persist_verdict`).
@@ -710,9 +854,9 @@ pub(crate) enum QualityOutcome {
 }
 
 impl QualityOutcome {
-    fn failed(witnessed: bool) -> QualityOutcome {
+    fn failed(witnessed: bool, silent: bool) -> QualityOutcome {
         if witnessed {
-            QualityOutcome::Failed
+            QualityOutcome::Failed { silent }
         } else {
             QualityOutcome::FailedUnwitnessed
         }
@@ -733,6 +877,11 @@ struct PoolInner {
     cfg: Arc<EthConfig>,
     pool_cfg: PoolConfig,
     peers: Mutex<Vec<PooledPeer>>,
+    /// Recent witnessed lapses by ADDRESS (see [`Lapses`]): outlives the
+    /// pooled peer, so a re-dial inside the hour keeps its history. Holds only
+    /// addresses with an episode in the window (pruned on every note); a sync
+    /// lock, never held across an await.
+    lapses: std::sync::Mutex<HashMap<SocketAddr, Lapses>>,
     /// Addresses dialed and not yet failed — in-flight OR connected. Prevents
     /// re-dialing a live peer or racing two dials to the same address.
     attempted: Mutex<HashSet<SocketAddr>>,
@@ -1047,41 +1196,51 @@ impl PoolInner {
     }
 
     /// Bench an outpaced peer, and strike a repeat — see `record_snap_outpaced`.
+    /// Every outpace is also a witnessed lapse (see [`Lapses`]), the first of
+    /// a streak included: that one costs no strike, and it is the one an
+    /// intermittently silent peer shows after each serve (#955), so its lapse
+    /// RATE can evict the peer here even though its streak never grows.
     async fn record_outpaced(&self, addr: SocketAddr) {
         self.prune_closed().await;
-        let strike = {
-            let mut peers = self.peers.lock().await;
-            let Some(p) = peers.iter_mut().find(|p| p.addr == addr) else {
-                return;
-            };
-            let first = p.outpaced == 0;
-            let (streak, strike) = outpace_verdict(p.outpaced);
-            p.outpaced = streak;
-            p.benched_until = Some(Instant::now() + READ_FAIL_BENCH);
-            // The silent-loser event itself (#465): a request timeout never
-            // fires for a hedged loser — the race drops it the moment a winner
-            // answers — so this is where it is visible at info+, the level the
-            // hosts' log rings keep. Once per streak (an EVM prefetch has
-            // dozens of races in flight against the same first peer) and on
-            // the strike; the repeats in between stay at DEBUG.
-            if first || strike {
-                tracing::info!(
-                    %addr, streak, strike,
-                    client = ?log_client_id(&p.peer.peer_hello.client_id),
-                    "snap peer outpaced — silent while another peer served"
-                );
-            } else {
-                tracing::debug!(%addr, streak, "snap peer outpaced again (streak continues)");
-            }
-            strike
+        let now = Instant::now();
+        let mut peers = self.peers.lock().await;
+        let len = peers.len();
+        let shielded = self.shields_bal_server(&peers, addr, now);
+        let Some(p) = peers.iter_mut().find(|p| p.addr == addr) else {
+            return;
         };
-        // Outside the lock: record_quality takes it again (tokio's Mutex is
-        // not reentrant). It benches too, banks the strike under the sole-peer
-        // shield, may evict, and feeds the persisted verdict, exactly as a
-        // failed read does.
+        let first = p.outpaced == 0;
+        let (streak, strike) = outpace_verdict(p.outpaced);
+        p.outpaced = streak;
+        p.benched_until = Some(now + READ_FAIL_BENCH);
+        let episodes = self.note_lapse(p, now);
+        // The silent-loser event itself (#465): a request timeout never
+        // fires for a hedged loser — the race drops it the moment a winner
+        // answers — so this is where it is visible at info+, the level the
+        // hosts' log rings keep. Once per streak (an EVM prefetch has
+        // dozens of races in flight against the same first peer) and on
+        // the strike; the repeats in between stay at DEBUG.
+        if first || strike {
+            tracing::info!(
+                %addr, streak, strike, episodes,
+                client = ?log_client_id(&p.peer.peer_hello.client_id),
+                "snap peer outpaced — silent while another peer served"
+            );
+        } else {
+            tracing::debug!(%addr, streak, "snap peer outpaced again (streak continues)");
+        }
         if strike {
-            // Witnessed by construction: outpaced means another peer answered.
-            self.record_quality(addr, QualityOutcome::Failed).await;
+            // Outside the lock: record_quality takes it again (tokio's Mutex
+            // is not reentrant). It benches too, banks the strike under the
+            // sole-peer shield, may evict (by streak or by lapse rate), and
+            // feeds the persisted verdict, exactly as a failed read does.
+            // Witnessed by construction: outpaced means another peer
+            // answered. The lapse it notes again falls inside this one's
+            // episode (LAPSE_EPISODE_GAP), so it is not counted twice.
+            drop(peers);
+            self.record_quality(addr, QualityOutcome::Failed { silent: true }).await;
+        } else if outpace_evicts(strike, episodes, len, shielded) {
+            self.evict_for_lapses(peers, addr, episodes).await;
         }
     }
 
@@ -1095,19 +1254,23 @@ impl PoolInner {
         // clears the bench and the strike count; a failure benches the peer
         // (the read ladder tries others first, see snap_peers) and, at
         // READ_FAILS_EVICT consecutive failures, evicts it so the maintainer
-        // refills the slot with a fresh candidate. The evicted address gets
-        // the transient backoff so the dialer doesn't immediately re-dial
-        // the same laggard; its Arc drop closes the session once the ladder
-        // lets go of its clone.
+        // refills the slot with a fresh candidate. A WITNESSED timeout is
+        // also a lapse (see [`Lapses`]), which a success does not clear: at
+        // LAPSES_EVICT episodes within the hour the peer is evicted and
+        // persisted as snapbad however often it served in between (#955).
+        // The evicted address gets the transient backoff so the dialer
+        // doesn't immediately re-dial the same laggard; its Arc drop closes
+        // the session once the ladder lets go of its clone.
         // Prune first so `len` counts only LIVE peers: a corpse left in the vec
         // would let the sole-peer shield be pierced (evicting the one real
         // server while a dead entry made len look like 2). prune_closed locks
         // `peers` on its own, so it must run BEFORE we take the lock below.
         self.prune_closed().await;
         {
+            let now = Instant::now();
             let mut peers = self.peers.lock().await;
             let len = peers.len();
-            let shielded = self.shields_bal_server(&peers, addr, Instant::now());
+            let shielded = self.shields_bal_server(&peers, addr, now);
             if let Some(p) = peers.iter_mut().find(|p| p.addr == addr) {
                 if served {
                     p.benched_until = None;
@@ -1116,39 +1279,122 @@ impl PoolInner {
                     p.probe_misses = 0;
                     p.served = p.served.saturating_add(1);
                 } else {
-                    let (fails, evict) = read_failure_verdict(p.read_fails, len);
+                    // A lapse is SILENCE while another peer served: a fast "no"
+                    // (a peer a block short of the tip) costs no timeout and
+                    // is left to the streak, as is a failure nobody witnessed.
+                    let witnessed = matches!(outcome, QualityOutcome::Failed { .. });
+                    let episodes = if outcome == (QualityOutcome::Failed { silent: true }) {
+                        self.note_lapse(p, now)
+                    } else {
+                        self.lapse_count(addr, now)
+                    };
                     // The pool's one recent BAL server is benched, not evicted,
                     // while BALs are wanted: state reads go elsewhere first.
-                    if evict && !shielded {
-                        tracing::info!(%addr, fails,
-                            client = ?log_client_id(&p.peer.peer_hello.client_id),
-                            "evicting snap peer after repeated verified-read failures — \
-                             freeing the slot for a fresh candidate");
-                        if let Some(evicted) = peers.iter().find(|p| p.addr == addr) {
-                            self.note_evicted(&evicted.peer);
+                    match failure_action(p.read_fails, episodes, len, shielded, witnessed) {
+                        FailureAction::EvictLapses => {
+                            return self.evict_for_lapses(peers, addr, episodes).await;
                         }
-                        peers.retain(|p| p.addr != addr);
-                        // NOTE the order across the next awaits: the address stays
-                        // claimed in `attempted` until AFTER its backoff is
-                        // recorded, so a concurrent try_dial (which checks backoff
-                        // first, then the attempted claim) can never see this
-                        // laggard as both un-backed-off AND un-claimed and re-dial
-                        // it in the gap.
-                        drop(peers);
-                        self.record_backoff(addr, BackoffKind::Transient, Instant::now()).await;
-                        self.attempted.lock().await.remove(&addr);
-                        // fall through to the persisted verdict below
-                        return self.persist_quality(addr, outcome).await;
+                        FailureAction::EvictStreak { fails } => {
+                            tracing::info!(%addr, fails,
+                                client = ?log_client_id(&p.peer.peer_hello.client_id),
+                                "evicting snap peer after repeated verified-read failures — \
+                                 freeing the slot for a fresh candidate");
+                            self.evict_locked(peers, addr).await;
+                            // fall through to the persisted verdict below
+                            return self.persist_quality(addr, outcome).await;
+                        }
+                        // Not evicting: bank the strike and bench the peer so
+                        // the read ladder tries others first. (On the evict
+                        // arms the entry is retained away, so writing these
+                        // would be dead.)
+                        FailureAction::Bench { fails } => {
+                            p.read_fails = fails;
+                            p.benched_until = Some(now + READ_FAIL_BENCH);
+                        }
                     }
-                    // Not evicting: bank the strike and bench the peer so the
-                    // read ladder tries others first. (On the evict branch the
-                    // entry is retained away, so writing these would be dead.)
-                    p.read_fails = fails;
-                    p.benched_until = Some(Instant::now() + READ_FAIL_BENCH);
                 }
             }
         }
         self.persist_quality(addr, outcome).await;
+    }
+
+    /// Note a witnessed lapse against pooled peer `p` at `now` (see [`Lapses`],
+    /// kept by address) and return its episodes within the window. Prunes
+    /// addresses with no episode left. Logs the step into the `flaky` ladder
+    /// tier, once per crossing, at the level the hosts' log rings keep.
+    fn note_lapse(&self, p: &PooledPeer, now: Instant) -> usize {
+        let (opened, episodes) = {
+            let mut all = self.lapses.lock().unwrap_or_else(|e| e.into_inner());
+            all.retain(|_, l| l.count(now) > 0);
+            let lapses = all.entry(p.addr).or_default();
+            let opened = lapses.note(now);
+            (opened, lapses.count(now))
+        };
+        if opened && episodes == LAPSES_DEMOTE {
+            tracing::info!(
+                addr = %p.addr, episodes, served = p.served,
+                client = ?log_client_id(&p.peer.peer_hello.client_id),
+                "snap peer demoted in the read ladder — repeated lapses within the hour"
+            );
+        }
+        episodes
+    }
+
+    /// Episodes `addr` has within the window (see [`Lapses`]).
+    fn lapse_count(&self, addr: SocketAddr, now: Instant) -> usize {
+        let all = self.lapses.lock().unwrap_or_else(|e| e.into_inner());
+        all.get(&addr).map_or(0, |l| l.count(now))
+    }
+
+    /// Evict `addr` from the pool whose lock `peers` holds, and release the
+    /// lock: the evicted session is tracked until it closes, the address gets
+    /// the transient backoff so the dialer doesn't re-dial it at once, and
+    /// then its `attempted` claim is dropped. The caller logs why and records
+    /// the cache verdict.
+    async fn evict_locked(&self, mut peers: tokio::sync::MutexGuard<'_, Vec<PooledPeer>>, addr: SocketAddr) {
+        if let Some(evicted) = peers.iter().find(|p| p.addr == addr) {
+            self.note_evicted(&evicted.peer);
+        }
+        peers.retain(|p| p.addr != addr);
+        // NOTE the order across the next awaits: the address stays
+        // claimed in `attempted` until AFTER its backoff is
+        // recorded, so a concurrent try_dial (which checks backoff
+        // first, then the attempted claim) can never see this
+        // laggard as both un-backed-off AND un-claimed and re-dial
+        // it in the gap.
+        drop(peers);
+        self.record_backoff(addr, BackoffKind::Transient, Instant::now()).await;
+        self.attempted.lock().await.remove(&addr);
+    }
+
+    /// Evict `addr` for its lapse RATE (see [`lapse_verdict`]) and persist it
+    /// as `snapbad` in the same beat, so the maintainer re-dials it last, not
+    /// first as a still-confirmed server — the lockstep `READ_FAILS_EVICT`
+    /// keeps with the cache for streaks. Without this a peer that serves now
+    /// and then stays `snapok` forever: any serve re-confirms it (#955).
+    async fn evict_for_lapses(
+        &self,
+        peers: tokio::sync::MutexGuard<'_, Vec<PooledPeer>>,
+        addr: SocketAddr,
+        episodes: usize,
+    ) {
+        if let Some(p) = peers.iter().find(|p| p.addr == addr) {
+            tracing::info!(%addr, episodes, served = p.served,
+                client = ?log_client_id(&p.peer.peer_hello.client_id),
+                "evicting snap peer after repeated lapses within the hour — \
+                 freeing the slot for a fresh candidate");
+        }
+        self.evict_locked(peers, addr).await;
+        // Every lapse it counts was witnessed; the sole-peer half of
+        // persist_verdict still applies.
+        let other_live = self.peers.lock().await.iter().any(|p| p.addr != addr);
+        if !persist_verdict(true, other_live) {
+            tracing::debug!(%addr, "skipping the persisted snap verdict — no other peer live");
+            return;
+        }
+        let mut cache = self.cache.lock().await;
+        cache.record_snap_denied(addr);
+        cache.flush();
     }
 
     /// The persisted half of [`record_quality`](Self::record_quality). A serve
@@ -1171,7 +1417,7 @@ impl PoolInner {
             QualityOutcome::Served => true,
             // Nobody served: nothing to persist, no lock to take.
             QualityOutcome::FailedUnwitnessed => return,
-            QualityOutcome::Failed => {
+            QualityOutcome::Failed { .. } => {
                 let other_live = self.peers.lock().await.iter().any(|p| p.addr != addr);
                 if !persist_verdict(true, other_live) {
                     tracing::debug!(%addr, "skipping the persisted snap-failure verdict — no other peer live");
@@ -1716,6 +1962,7 @@ impl PeerPool {
             cfg,
             pool_cfg,
             peers: Mutex::new(Vec::new()),
+            lapses: std::sync::Mutex::new(HashMap::new()),
             attempted: Mutex::new(HashSet::new()),
             backoff: memory.backoff,
             discovery_table: std::sync::Mutex::new(None),
@@ -1812,7 +2059,9 @@ impl PeerPool {
     /// All live snap peers in READ-LADDER order (see [`LadderKey`]): peers
     /// whose fresh word says they lack the anchored head last, read-benched
     /// peers (see [`READ_FAIL_BENCH`]) behind unbenched ones, then by how well
-    /// their known head covers the anchored one, proven servers before
+    /// their known head covers the anchored one, peers that lapsed repeatedly
+    /// within the hour (see [`Lapses`]) behind the others of their coverage,
+    /// proven servers before
     /// unproven ones, newest connection first. Every peer stays reachable as
     /// the last resort. The verified-read ladder tries them in order, moving
     /// to the next on a failure — twin of the Java `RLPxConnector.trySnapPeer`
@@ -1842,8 +2091,9 @@ impl PeerPool {
     /// cold start (no cache-Confirmed peers) begins with a top tier of one or
     /// two, the first to serve anything, and every address leads with them
     /// until the rest are proven, as before this order. And a peer that drops
-    /// a tier (a bench, a stale word) hands its addresses to their next peer
-    /// by weight, so over a run an address reaches its top two or three peers
+    /// a tier (a bench, a stale word, or for up to an hour repeated lapses:
+    /// the `flaky` tier, see [`Lapses`]) hands its addresses to their next
+    /// peer by weight until it climbs back, so over a run an address reaches its top two or three peers
     /// (the ones its hedges use anyway): a peer's share is nearer k/P than
     /// 1/P. It does not unlink the reads from this node's IP or its node key;
     /// Tor mode does that.
@@ -1859,10 +2109,13 @@ impl PeerPool {
         let now = Instant::now();
         let peers = self.inner.peers.lock().await;
         let newest_first: Vec<&PooledPeer> = peers.iter().rev().collect();
+        let lapses = self.inner.lapses.lock().unwrap_or_else(|e| e.into_inner());
+        let flaky = |p: &PooledPeer| lapses.get(&p.addr).is_some_and(|l| l.flaky(now));
         let keys: Vec<LadderKey> = newest_first
             .iter()
-            .map(|p| LadderKey::new(p.is_benched(now), p.peer.coverage(), p.unproven()))
+            .map(|p| LadderKey::new(p.is_benched(now), flaky(p), p.peer.coverage(), p.unproven()))
             .collect();
+        drop(lapses);
         let order = match address {
             None => ladder_order(&keys),
             Some(a) => {
@@ -2090,8 +2343,12 @@ impl PeerPool {
     /// marked DENIED (deprioritized next run; dirty-gated flush). Unwitnessed
     /// — no peer served — it is benched and counted toward eviction like any
     /// failure, but never persisted (see [`QualityOutcome::FailedUnwitnessed`]).
-    pub async fn record_snap_failure(&self, addr: SocketAddr, witnessed: bool) {
-        self.inner.record_quality(addr, QualityOutcome::failed(witnessed)).await;
+    ///
+    /// `silent`: the read's own error says it timed out
+    /// (`peer::is_timeout_error`). A witnessed timeout is a lapse (see
+    /// [`Lapses`]), whatever the peer served before or after; a fast "no" is not.
+    pub async fn record_snap_failure(&self, addr: SocketAddr, witnessed: bool, silent: bool) {
+        self.inner.record_quality(addr, QualityOutcome::failed(witnessed, silent)).await;
     }
 
     /// A hedged read was answered by a peer whose request went out no earlier
@@ -3622,8 +3879,9 @@ impl SnapQualitySink {
     /// A snap fetch against `addr` failed (bad proof / transport / timeout);
     /// `witnessed` = another peer served the same read (see
     /// [`PeerPool::record_snap_failure`]).
-    pub async fn failed(&self, addr: SocketAddr, witnessed: bool) {
-        self.inner.record_quality(addr, QualityOutcome::failed(witnessed)).await;
+    /// `silent`: it timed out (see [`PeerPool::record_snap_failure`]).
+    pub async fn failed(&self, addr: SocketAddr, witnessed: bool, silent: bool) {
+        self.inner.record_quality(addr, QualityOutcome::failed(witnessed, silent)).await;
     }
 
     /// A hedged snap fetch against `addr` was outpaced by a peer whose request
@@ -4265,9 +4523,9 @@ mod tests {
             // A behind peer stays last and a benched one behind the healthy,
             // whatever the weights say: health first, privacy within a tier.
             let keys = [
-                LadderKey::new(false, Coverage::Behind, false),
-                LadderKey::new(true, Coverage::Covers, false),
-                LadderKey::new(false, Coverage::Covers, false),
+                LadderKey::new(false, false, Coverage::Behind, false),
+                LadderKey::new(true, false, Coverage::Covers, false),
+                LadderKey::new(false, false, Coverage::Covers, false),
             ];
             assert_eq!(affine_ladder_order(&keys, &[u64::MAX, u64::MAX, 0]), vec![2, 1, 0]);
             assert_eq!(affine_ladder_order(&keys, &[0, 0, 0]), ladder_order(&keys));
@@ -4275,14 +4533,14 @@ mod tests {
 
         #[test]
         fn within_a_tier_the_heavier_weight_leads() {
-            let keys = [LadderKey::new(false, Coverage::Covers, false); 3];
+            let keys = [LadderKey::new(false, false, Coverage::Covers, false); 3];
             assert_eq!(affine_ladder_order(&keys, &[1, 3, 2]), vec![1, 2, 0]);
         }
 
         #[test]
         fn the_same_address_keeps_its_order_and_others_spread_over_the_pool() {
             let nodes: Vec<[u8; 64]> = (0..8).map(node).collect();
-            let keys = [LadderKey::new(false, Coverage::Covers, false); 8];
+            let keys = [LadderKey::new(false, false, Coverage::Covers, false); 8];
             let first = |a: &[u8; 20]| {
                 let w: Vec<u64> = nodes.iter().map(|n| affinity_weight(&SALT, a, n)).collect();
                 affine_ladder_order(&keys, &w)[0]
@@ -4319,7 +4577,7 @@ mod tests {
         fn the_order_depends_on_the_secret_salt() {
             let nodes: Vec<[u8; 64]> = (0..8).map(node).collect();
             let order = |salt: &[u8; 32], a: &[u8; 20]| -> Vec<usize> {
-                let keys = [LadderKey::new(false, Coverage::Covers, false); 8];
+                let keys = [LadderKey::new(false, false, Coverage::Covers, false); 8];
                 let w: Vec<u64> = nodes.iter().map(|n| affinity_weight(salt, a, n)).collect();
                 affine_ladder_order(&keys, &w)
             };
@@ -4387,14 +4645,16 @@ mod tests {
     /// repeated read failures evict — except the sole peer.
     mod read_rotation {
         use super::super::{
-            ladder_order, outpace_verdict, read_failure_verdict, Coverage, LadderKey,
-            OUTPACES_BEFORE_STRIKE, READ_FAILS_EVICT,
+            failure_action, lapse_verdict, ladder_order, outpace_evicts, outpace_verdict,
+            read_failure_verdict, Coverage, FailureAction, Lapses, LadderKey, LAPSES_DEMOTE,
+            LAPSES_EVICT, LAPSE_EPISODE_GAP, LAPSE_WINDOW, OUTPACES_BEFORE_STRIKE, READ_FAILS_EVICT,
         };
+        use std::time::Duration;
 
         /// Keys with no head evidence and no proof — the pre-#465 ladder,
         /// which the bench flag alone ordered.
         fn bench_only(benched: &[bool]) -> Vec<LadderKey> {
-            benched.iter().map(|&b| LadderKey::new(b, Coverage::Unknown, true)).collect()
+            benched.iter().map(|&b| LadderKey::new(b, false, Coverage::Unknown, true)).collect()
         }
 
         #[test]
@@ -4424,9 +4684,9 @@ mod tests {
             // whatever else is true — one transient failure by a peer that
             // HAS the head must not drop it below peers that provably do not.
             let keys = [
-                LadderKey::new(false, Coverage::Behind, false),
-                LadderKey::new(true, Coverage::Covers, false),
-                LadderKey::new(false, Coverage::Unknown, true),
+                LadderKey::new(false, false, Coverage::Behind, false),
+                LadderKey::new(true, false, Coverage::Covers, false),
+                LadderKey::new(false, false, Coverage::Unknown, true),
             ];
             assert_eq!(ladder_order(&keys), vec![2, 1, 0]);
         }
@@ -4434,9 +4694,9 @@ mod tests {
         #[test]
         fn head_evidence_orders_the_unbenched_covers_near_unknown() {
             let keys = [
-                LadderKey::new(false, Coverage::Unknown, false),
-                LadderKey::new(false, Coverage::Near, false),
-                LadderKey::new(false, Coverage::Covers, false),
+                LadderKey::new(false, false, Coverage::Unknown, false),
+                LadderKey::new(false, false, Coverage::Near, false),
+                LadderKey::new(false, false, Coverage::Covers, false),
             ];
             assert_eq!(ladder_order(&keys), vec![2, 1, 0]);
         }
@@ -4446,9 +4706,9 @@ mod tests {
             // The warm-start case: the cache-Confirmed peer is the OLDEST
             // connection (dialed first) and used to sit at the bottom.
             let keys = [
-                LadderKey::new(false, Coverage::Unknown, true),
-                LadderKey::new(false, Coverage::Unknown, true),
-                LadderKey::new(false, Coverage::Unknown, false),
+                LadderKey::new(false, false, Coverage::Unknown, true),
+                LadderKey::new(false, false, Coverage::Unknown, true),
+                LadderKey::new(false, false, Coverage::Unknown, false),
             ];
             assert_eq!(ladder_order(&keys), vec![2, 0, 1]);
         }
@@ -4458,8 +4718,8 @@ mod tests {
             // Behind is a ranking, never an exclusion: the read still asks
             // everyone, and the retry loop rides out a genuine tip-lag race.
             let keys = [
-                LadderKey::new(true, Coverage::Behind, true),
-                LadderKey::new(false, Coverage::Behind, true),
+                LadderKey::new(true, false, Coverage::Behind, true),
+                LadderKey::new(false, false, Coverage::Behind, true),
             ];
             assert_eq!(ladder_order(&keys), vec![1, 0]);
         }
@@ -4505,6 +4765,150 @@ mod tests {
             }
             assert_eq!(evicted_at, Some(OUTPACES_BEFORE_STRIKE + READ_FAILS_EVICT));
             assert_eq!(evicted_at, Some(4));
+        }
+
+        /// #955: a peer that serves between its lapses. Each serve resets
+        /// the streak, so the outpace after it is always the free first one
+        /// and never a strike — the streak rule alone keeps the peer forever.
+        #[test]
+        fn an_intermittently_silent_peer_is_demoted_then_evicted_by_its_lapse_rate() {
+            let t0 = tokio::time::Instant::now();
+            let mut lapses = Lapses::default();
+            let mut demoted_at = None;
+            let mut evicted_at = None;
+            // A lapse every 5 minutes, a serve in between (serves leave
+            // `Lapses` alone, which is the point).
+            for n in 0..10u32 {
+                let now = t0 + Duration::from_secs(300) * n;
+                let (_, strike) = outpace_verdict(0);
+                assert!(!strike, "the streak rule never fires: every outpace follows a serve");
+                assert!(lapses.note(now));
+                if demoted_at.is_none() && lapses.flaky(now) {
+                    demoted_at = Some(n + 1);
+                }
+                if lapse_verdict(lapses.count(now), 8) {
+                    evicted_at = Some(n + 1);
+                    break;
+                }
+            }
+            assert_eq!(demoted_at, Some(LAPSES_DEMOTE as u32));
+            assert_eq!(evicted_at, Some(LAPSES_EVICT as u32));
+        }
+
+        #[test]
+        fn one_stall_is_one_episode_however_many_reads_it_drops() {
+            // An EVM prefetch has dozens of reads in flight against one peer:
+            // a stall outpaces all of them within moments.
+            let t0 = tokio::time::Instant::now();
+            let mut lapses = Lapses::default();
+            assert!(lapses.note(t0));
+            for ms in 1..50u64 {
+                assert!(!lapses.note(t0 + Duration::from_millis(ms * 100)));
+            }
+            assert_eq!(lapses.count(t0 + Duration::from_secs(5)), 1);
+            assert!(!lapses.flaky(t0 + Duration::from_secs(5)));
+            // Lapsing again once its bench is over is a new episode.
+            assert!(lapses.note(t0 + LAPSE_EPISODE_GAP));
+            assert_eq!(lapses.count(t0 + LAPSE_EPISODE_GAP), 2);
+        }
+
+        #[test]
+        fn a_stall_counts_once_per_episode_gap_it_lasts() {
+            // Anchored at the episode's first lapse: lapses every 20 s make
+            // an episode every 40 s, so a busy peer lapsing steadily between
+            // its serves still reaches the eviction count.
+            let t0 = tokio::time::Instant::now();
+            let mut lapses = Lapses::default();
+            let opened: Vec<bool> =
+                (0..4u64).map(|n| lapses.note(t0 + Duration::from_secs(20 * n))).collect();
+            assert_eq!(opened, vec![true, false, true, false]);
+            assert_eq!(lapses.count(t0 + Duration::from_secs(60)), 2);
+        }
+
+        #[test]
+        fn lapses_age_out_of_the_window() {
+            let t0 = tokio::time::Instant::now();
+            let mut lapses = Lapses::default();
+            for n in 0..LAPSES_EVICT as u32 - 1 {
+                lapses.note(t0 + LAPSE_EPISODE_GAP * n);
+            }
+            let last = t0 + LAPSE_EPISODE_GAP * (LAPSES_EVICT as u32 - 2);
+            assert!(lapses.flaky(last));
+            // A bad patch an hour ago is forgotten: back at the front, and the
+            // next lapse starts the count over instead of evicting.
+            let later = last + LAPSE_WINDOW;
+            assert_eq!(lapses.count(later), 0);
+            assert!(!lapses.flaky(later));
+            assert!(lapses.note(later));
+            assert_eq!(lapses.count(later), 1);
+            assert!(!lapse_verdict(lapses.count(later), 8));
+        }
+
+        #[test]
+        fn the_lapse_rate_never_evicts_the_sole_peer() {
+            assert!(lapse_verdict(LAPSES_EVICT, 2));
+            assert!(!lapse_verdict(LAPSES_EVICT - 1, 8));
+            assert!(!lapse_verdict(LAPSES_EVICT, 1));
+            assert!(!lapse_verdict(usize::MAX, 1));
+        }
+
+        #[test]
+        fn a_failed_read_s_verdict_shield_first_then_rate_then_streak() {
+            let e = LAPSES_EVICT;
+            // Below both thresholds: bench and bank the streak.
+            assert_eq!(failure_action(0, e - 1, 8, false, true), FailureAction::Bench { fails: 1 });
+            // The rate wins over the streak when both are due…
+            assert_eq!(failure_action(READ_FAILS_EVICT - 1, e, 8, false, true), FailureAction::EvictLapses);
+            // …but only on a witnessed failure: an unwitnessed one persists
+            // nothing, so it can only take the streak's verdict.
+            assert_eq!(
+                failure_action(READ_FAILS_EVICT - 1, e, 8, false, false),
+                FailureAction::EvictStreak { fails: READ_FAILS_EVICT }
+            );
+            assert_eq!(failure_action(0, e, 8, false, false), FailureAction::Bench { fails: 1 });
+            // The BAL shield holds against both.
+            assert_eq!(
+                failure_action(READ_FAILS_EVICT - 1, e, 8, true, true),
+                FailureAction::Bench { fails: READ_FAILS_EVICT }
+            );
+            // The sole peer: neither, and its streak is not banked.
+            assert_eq!(failure_action(READ_FAILS_EVICT - 1, e, 1, false, true), FailureAction::Bench { fails: 0 });
+        }
+
+        #[test]
+        fn a_free_first_outpace_can_still_evict_for_the_rate() {
+            // #955's shape: the outpace after a serve is never a strike.
+            assert!(outpace_evicts(false, LAPSES_EVICT, 8, false));
+            assert!(!outpace_evicts(false, LAPSES_EVICT - 1, 8, false));
+            assert!(!outpace_evicts(false, LAPSES_EVICT, 8, true), "the BAL shield holds");
+            assert!(!outpace_evicts(false, LAPSES_EVICT, 1, false), "never the sole peer");
+            // A strike is judged by failure_action instead, not twice.
+            assert!(!outpace_evicts(true, LAPSES_EVICT, 8, false));
+        }
+
+        #[test]
+        fn the_lapse_window_holds_enough_episodes_to_evict() {
+            // Episodes are at least a bench apart, so the window must hold
+            // enough of them to ever reach the eviction count.
+            assert!(LAPSE_EPISODE_GAP * LAPSES_EVICT as u32 <= LAPSE_WINDOW);
+        }
+
+        #[test]
+        fn a_flaky_peer_trails_the_others_of_its_coverage_but_leads_lesser_coverage() {
+            let keys = [
+                LadderKey::new(false, true, Coverage::Covers, false), // flaky
+                LadderKey::new(false, false, Coverage::Near, false),  // clean, near
+                LadderKey::new(true, false, Coverage::Covers, false), // benched
+                LadderKey::new(false, false, Coverage::Behind, false), // behind
+                LadderKey::new(false, false, Coverage::Covers, true), // clean, unproven
+                LadderKey::new(false, true, Coverage::Covers, true),  // flaky, unproven
+            ];
+            // The flaky peer trails the clean Covers peer, even an unproven
+            // one, but still leads the Near peer, which may lack the head.
+            assert_eq!(ladder_order(&keys), vec![4, 0, 5, 1, 2, 3]);
+            // An all-flaky pool keeps its plain order: a tier, never a veto.
+            let all = [LadderKey::new(false, true, Coverage::Covers, false); 3];
+            assert_eq!(ladder_order(&all), vec![0, 1, 2]);
         }
     }
 
@@ -5027,7 +5431,7 @@ mod tests {
         // itself is pinned by the pure `persist_verdict` tests: telling the two
         // apart through the pool takes a live second peer.)
         for witnessed in [false, true, false, true, false, true] {
-            pool.record_snap_failure(addr, witnessed).await;
+            pool.record_snap_failure(addr, witnessed, witnessed).await;
         }
         assert_eq!(ElPeerCache::load(path.clone()).peers()[0].quality, SnapQuality::Unknown);
 

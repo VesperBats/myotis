@@ -437,7 +437,8 @@ port:
   `ip⇥port⇥pubkeyHex⇥snap(1/0)[⇥snapok/snapbad][⇥fails=N]`;
   insertion-ordered, in-memory authoritative + async single-thread disk writer; `add` appends a
   line, quality changes trigger a rewrite; 3 consecutive snap failures → DENIED (deprioritized,
-  never evicted for serve failures); consecutive TCP dial failures (`fails=N`) demote a peer at 5
+  never evicted for serve failures; the Rust engine also writes DENIED when its live pool evicts a
+  peer for its lapse rate, #955); consecutive TCP dial failures (`fails=N`) demote a peer at 5
   and evict it at 50 — the only eviction path.
 - **CL peer cache** (`cl-peers-<net>.cache`): multiaddrs + failure counts (threshold 3) + served
   period ranges + bootstrap periods + light-client confirmed/denied verdicts.
