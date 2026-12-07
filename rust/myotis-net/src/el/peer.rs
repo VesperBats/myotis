@@ -364,6 +364,13 @@ impl ManagedPeer {
         self.writer.lock().await.inner.take();
     }
 
+    /// Its last request timed out and it has answered none since (see the
+    /// `timeout_streak` field): the pool's evidence that a failed read was
+    /// SILENCE, which costs every read a timeout, and not a fast "no" (#955).
+    pub(crate) fn is_silent(&self) -> bool {
+        self.timeout_streak.load(Ordering::Relaxed) > 0
+    }
+
     /// When this peer last answered one of our requests, if it ever did
     /// (see the `last_response` field).
     pub(crate) fn last_response(&self) -> Option<tokio::time::Instant> {

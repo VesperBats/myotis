@@ -33,7 +33,10 @@
 //! the state trie. [`record_snap_served`](ElPeerCache::record_snap_served) /
 //! [`record_snap_failure`](ElPeerCache::record_snap_failure) layer a learned
 //! verdict on top — a peer needs [`FAILURE_THRESHOLD`] consecutive failures (no
-//! intervening serve) to be marked DENIED, and any serve re-confirms it. Denied
+//! intervening serve) to be marked DENIED, or the live pool's verdict on its
+//! lapse rate ([`record_snap_denied`](ElPeerCache::record_snap_denied), #955:
+//! silent again and again within the hour, serving in between), and any serve
+//! re-confirms it. Denied
 //! peers are DEPRIORITIZED, not evicted (a peer that couldn't serve an old
 //! pivot may serve the current one, and is a fine plain-eth peer regardless).
 //!
@@ -548,6 +551,26 @@ impl ElPeerCache {
         }
     }
 
+    /// The live pool evicted this peer for its lapse RATE (#955: it failed or
+    /// went silent again and again within the hour, serving in between): mark
+    /// it DENIED at once, without the consecutive-failure streak that its
+    /// serves kept resetting. A later serve re-confirms it as usual — it is
+    /// dialed last until then, and evicted again if it keeps lapsing.
+    pub fn record_snap_denied(&mut self, addr: SocketAddr) {
+        if self.path.is_none() {
+            return;
+        }
+        let k = addr_key(addr);
+        let Some(e) = self.entries.get_mut(&k) else {
+            return;
+        };
+        if e.quality != SnapQuality::Denied {
+            e.quality = SnapQuality::Denied;
+            self.dirty = true;
+        }
+        self.failures.insert(k, FAILURE_THRESHOLD);
+    }
+
     /// Rewrite the file from the in-memory state (truncating) if anything
     /// changed since the last flush. Best-effort: a write error is dropped
     /// (persistence must never take the engine down).
@@ -728,6 +751,33 @@ mod tests {
         assert_eq!(c.peers()[0].quality, SnapQuality::Denied); // 3rd → denied
         c.record_snap_served(a);
         assert_eq!(c.peers()[0].quality, SnapQuality::Confirmed); // serve reconfirms
+    }
+
+    #[test]
+    fn a_lapse_rate_eviction_denies_a_confirmed_peer_at_once_and_persists_it() {
+        // #955: the peer served between its lapses, so its failure streak
+        // never reached the threshold and it stayed `snapok`.
+        let path = std::env::temp_dir().join(format!("myotis-elcache-lapses-{}.cache", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let mut c = ElPeerCache::load(path.clone());
+        let a: SocketAddr = "9.9.9.10:30303".parse().unwrap();
+        c.add(a, &pk(1), true);
+        c.record_snap_served(a);
+        assert_eq!(c.quality_of(a), Some(SnapQuality::Confirmed));
+        c.record_snap_denied(a);
+        assert_eq!(c.quality_of(a), Some(SnapQuality::Denied));
+        c.flush();
+        assert_eq!(ElPeerCache::load(path.clone()).quality_of(a), Some(SnapQuality::Denied));
+        // A further failure keeps it denied; a serve re-confirms it as usual.
+        c.record_snap_failure(a);
+        assert_eq!(c.quality_of(a), Some(SnapQuality::Denied));
+        c.record_snap_served(a);
+        assert_eq!(c.quality_of(a), Some(SnapQuality::Confirmed));
+        // An address the cache never held stays unknown to it.
+        let b: SocketAddr = "9.9.9.11:30303".parse().unwrap();
+        c.record_snap_denied(b);
+        assert_eq!(c.quality_of(b), None);
+        let _ = fs::remove_file(&path);
     }
 
     #[test]
