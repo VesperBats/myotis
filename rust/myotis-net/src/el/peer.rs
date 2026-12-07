@@ -364,13 +364,6 @@ impl ManagedPeer {
         self.writer.lock().await.inner.take();
     }
 
-    /// Its last request timed out and it has answered none since (see the
-    /// `timeout_streak` field): the pool's evidence that a failed read was
-    /// SILENCE, which costs every read a timeout, and not a fast "no" (#955).
-    pub(crate) fn is_silent(&self) -> bool {
-        self.timeout_streak.load(Ordering::Relaxed) > 0
-    }
-
     /// When this peer last answered one of our requests, if it ever did
     /// (see the `last_response` field).
     pub(crate) fn last_response(&self) -> Option<tokio::time::Instant> {
@@ -623,7 +616,7 @@ impl ManagedPeer {
                         "peer request timed out (silent streak continues)"
                     );
                 }
-                Err(format!("timed out awaiting code 0x{want_code:02x}"))
+                Err(request_timeout_error(want_code))
             }
         };
         guard.armed = false;
@@ -1455,6 +1448,39 @@ fn serve_headers(ctx: &ServeContext, payload: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     Some(messages::encode_block_headers_response(id, &raws))
+}
+
+/// The error a request ends with when the peer sent no answer within
+/// `REQUEST_TIMEOUT`. One producer, so [`is_timeout_error`] cannot drift from it.
+fn request_timeout_error(want_code: u64) -> String {
+    format!("timed out awaiting code 0x{want_code:02x}")
+}
+
+/// Pure: did a read fail by SILENCE (a request, or a deadline around one, ran
+/// out) rather than by an answer, such as a fast "no" from a peer short of the
+/// tip? The pool counts only silence as a lapse (#955), and the read's own
+/// error is the evidence: a call site passes it with the miss, so the verdict
+/// is about that read, not about whatever the connection did since.
+/// Matches wrapped errors too ("block 5: timed out awaiting …", the fee
+/// ladder's "feeHistory build timed out").
+pub(crate) fn is_timeout_error(e: &str) -> bool {
+    e.contains("timed out")
+}
+
+#[cfg(test)]
+mod timeout_error_tests {
+    use super::{is_timeout_error, request_timeout_error};
+
+    #[test]
+    fn the_request_timeout_is_silence_and_an_answer_is_not() {
+        // Producer-coupled: a rewording of the request timeout breaks here.
+        assert!(is_timeout_error(&request_timeout_error(0x16)));
+        assert!(is_timeout_error(&format!("block 5: {}", request_timeout_error(0x14))));
+        assert!(is_timeout_error("feeHistory build timed out"));
+        assert!(!is_timeout_error("empty account range"));
+        assert!(!is_timeout_error("peer disconnected: reason=4"));
+        assert!(!is_timeout_error("peer connection closed"));
+    }
 }
 
 #[cfg(test)]

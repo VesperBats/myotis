@@ -182,8 +182,9 @@ its deployment block:
   stalls on others never got that far, as each answer reset its count: one
   such Gnosis peer held `eth_call` p99 at 6–13 s for four days (#955). Such
   lapses (a read it timed out on or sat on while another peer answered it)
-  now count by rate, whatever it served in between. Lapses within 30 s of
-  each other are one, and they count for an hour. At the second the peer
+  now count by rate, whatever it served in between. They are counted in
+  episodes of 30 s (a stall counts once for every 30 s it lasts), and an
+  episode counts for an hour, also across a re-dial. At the second the peer
   stays behind the other peers that have the head after its 30 s bench too;
   at the fourth it is evicted and saved as `snapbad`. Receipt polling is
   hedged end to end, including the scan that finds the transaction's block.

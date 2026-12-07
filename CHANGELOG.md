@@ -70,16 +70,19 @@ its trust anchors and release checks.
 
 ### Fixed
 
-- Rust engine: a snap peer that answers some reads and stalls on others is
-  no longer kept for good. Every answer used to reset its failure count, so
-  it never reached the three in a row that evict a peer, and after each 30 s
-  bench it was asked first again. On a Gnosis Bee node one such peer held
-  `eth_call` p99 at 6–13 s for four days. The pool now also counts its
-  lapses, reads it timed out on or sat on while another peer answered them,
-  over the last hour, lapses within 30 s of each other as one. A fast "no"
-  is not a lapse. After two the peer is asked after the other peers that
-  have the head. After four it is evicted and saved as `snapbad`, so the next
-  start dials it last (#955).
+- Rust engine: a snap peer that keeps going silent between the reads it
+  answers is no longer kept for good. Every answer used to reset its failure
+  count, so it never reached the three in a row that evict a peer, and after
+  each 30 s bench it was asked first again. On a Gnosis Bee node one such
+  peer held `eth_call` p99 at 6–13 s for four days. The pool now also counts
+  its lapses over the last hour: reads it timed out on, or sat on, while
+  another peer answered them. A fast "no" is not a lapse. Lapses are counted
+  in episodes of 30 s, so a stall counts once for every 30 s it lasts. After
+  two episodes the peer is asked after the other peers that have the head.
+  After four it is evicted and saved as `snapbad`, which puts it last in the
+  dial order until it serves again. The count is kept by address, so a peer
+  re-dialed within the hour comes back with it, and its next lapse evicts it
+  again (#955).
 - ENS ownership on mainnet: ENSv2 has been live there since block 26,284,289
   (2026-10-27), and every mainnet name's ownership was refused since ("ENSv2
   decides this name's ownership…"). Both engines now pin mainnet's ENSv1

@@ -551,8 +551,8 @@ impl ElPeerCache {
         }
     }
 
-    /// The live pool evicted this peer for its lapse RATE (#955: it failed or
-    /// went silent again and again within the hour, serving in between): mark
+    /// The live pool evicted this peer for its lapse RATE (#955: it went
+    /// silent again and again within the hour, serving in between): mark
     /// it DENIED at once, without the consecutive-failure streak that its
     /// serves kept resetting. A later serve re-confirms it as usual — it is
     /// dialed last until then, and evicted again if it keeps lapsing.
