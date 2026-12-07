@@ -47,7 +47,7 @@ zone that exists. Measured on it:
 | Sequencer | reth (`reth/v2.11.0`), behind the public RPC |
 | Followers | Nethermind EEZ build ([NethermindEth/nethermind#13867](https://github.com/NethermindEth/nethermind/pull/13867)), eth/68–72 and snap/1; Erigon's `canepat/eez` branch (no P2P on RollupX networks, no snap) |
 | Header | 21 RLP fields; Myotis's decoder takes it |
-| New transaction types | `0x45` native, `0x46` L1 history update, `0x76` EEZ system transaction |
+| New transaction types | `0x45` native system transaction, `0x46` L1 history update, both unsigned and sent from `0xff…fe` (layouts: `el::eez::tx`); `0x76` was listed here first but is not used on RollupX, nor in the reference's EEZ code (§7) |
 
 [PR #768](https://github.com/VesperBats/myotis/pull/768) (`eez_probe`) showed
 that the session Myotis ships speaks to the Nethermind follower: eth/71 and
@@ -321,7 +321,7 @@ public). The likely first rehearsal is Chiado, and Myotis's Chiado profile
 |---|---|---|---|
 | §2 | The registry slot holds the L2 block hash of the latest settled block | Confirmed: at L1 finalized the slot named L2 #1,672,470, the sequencer's `finalized` block | — |
 | §1 | Fork id `7478b563:0`; Nethermind eth/68–72 and snap/1; 21-field header | Both peers (Nethermind v2.3/v2.4-preview): exactly that; no snap/2 | — |
-| §1 | Types `0x45`, `0x46`, `0x76` | `0x45` is rare (2 in 90,000 blocks), `0x46` lands about every 6th block, **`0x76` occurs in none** of blocks 1,177,000–1,217,082 and 1,622,400–1,672,400 | The vectors cover `0x45`, `0x46` and `0x02`; `0x76` waits for a block that carries one |
+| §1 | Types `0x45`, `0x46`, `0x76` | `0x45` is rare (2 in 90,000 blocks), `0x46` lands about every 6th block, **`0x76` occurs in none** of blocks 1,177,000–1,217,082 and 1,622,400–1,672,400 | The vectors cover `0x45`, `0x46` and `0x02`; `0x76` is not an EEZ type at all (§1) |
 | §3.2 | Settled block 55 min – 2 h behind the head | 0.4 h on 2026-12-06, but **41,256 blocks (~23 h)** during a stall on 2026-12-05 | The freshness part has to handle a day-long stall, not only the typical lag |
 | §3.3 | Serving window 16,384 by default, from outside sometimes 2–5k | Both peers served every depth up to 16,384, and the finalized root 41k back (the operators widened the window after the stall) | The window has to cover the worst lag. Ask the operators what they keep |
 | §3.4 | An 8,192-block header bound (4.5 h) covers the lag | A lag of 41,256 blocks was seen | **8,192 is too small**: size the bound to the worst lag, or refuse reads during a stall |
@@ -336,8 +336,28 @@ The parts, all into `feature/gnosis-eez` (#951):
 3. The 696991 profile (`el::eez::rollupx`: network id, genesis, fork id, the
    two pinned enodes, the registry, block time, fee floor) and golden vectors
    recorded over devp2p (`examples/record_eez_vectors.rs`); this section.
-4. Field decoding of the EEZ types: fee reads, transaction lookups, receipts
-   by transaction, the log index.
+4. Field decoding of the EEZ types (`el::eez::tx`): `0x45`
+   `[chainId, sourceHash, gasLimit, to, value, data]` and `0x46`
+   `[1, chainId, [[l1Number, l1Hash], …]]`, from the reference (Nethermind
+   PR #13867, still open, at commit `06616aab`: a later part diffs it
+   against that commit) and checked against the vectors and the sequencer's
+   RPC; the summary the receipt and transaction reads share (`from`
+   `0xff…fe`, nonce 0, gas price 0, zero signature); a hash is the keccak
+   of the raw envelope. The mainnet decoder keeps answering `None` for
+   both. Calling the EEZ decoder needs a reader that knows its network is
+   an EEZ zone, so the reader's call sites go to part 5. Each needs an
+   answer of its own, since a `0x46` lands in about every 6th block:
+   - **the tip suggestion** (`body_tips`) skips an undecodable transaction:
+     right for one that pays nothing, so it needs no change;
+   - **`eth_feeHistory` reward rows** (`strict_body_tips`) fail the whole
+     call on one: a system transaction must enter the row as a 0 tip
+     weighted by its gas used, or leave it, decided in part 5;
+   - **blocks with full transactions** (`BlockFromError::Undecodable` from
+     `decode_summary`) fail the block: they need the EEZ summary;
+   - **transaction lookups and receipts by transaction**, and the
+     **address-history check** (`el/addrcheck.rs`), all read through
+     `decode_summary`. The log index reads logs from receipts and calls no
+     transaction decoder.
 5. Anchor wiring, still dev-only: a verified mainnet read of the registry
    slot → `SettledAnchor` → the L2 header by hash from L2 peers → snap reads
    at the settled state root, and the `parentHash` walk below it.

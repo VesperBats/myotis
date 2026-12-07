@@ -58,6 +58,15 @@ pub const REGISTRY: Registry = Registry {
     rollup_id: 2,
 };
 
+/// The EEZ L2 system contract: the one `to` of a `0x45` native system
+/// transaction. The proxy on the L2, at the registry's address (see
+/// [`REGISTRY`]).
+pub const L2_SYSTEM_CONTRACT: [u8; 20] = REGISTRY.address;
+
+/// The rules of the zone's system transactions ([`super::tx`]).
+pub const TX_RULES: super::tx::Rules =
+    super::tx::Rules { chain_id: NETWORK_ID, native_system_to: L2_SYSTEM_CONTRACT };
+
 /// The L2 block time (`blockIntervalSeconds`; measured: 41,256 blocks over
 /// 82,512 s on 2026-12-05).
 pub const BLOCK_TIME: Duration = Duration::from_secs(2);
@@ -215,33 +224,81 @@ mod tests {
         assert!(!triehash::verify(tampered.iter().map(Vec::as_slice), &header.transactions_root));
     }
 
-    /// The types the set was chosen for are in it: `0x45` (EEZ native), `0x46`
-    /// (L1 history update), `0x02`, and an empty block. `0x76` (EEZ system
-    /// transaction) is not: none occurred in 696991's blocks 1,177,000–1,217,082
-    /// or 1,622,400–1,672,400 (census, 2026-12-06).
-    ///
-    /// **Known gap, closed by part 4:** the field decoder behind fee reads and
-    /// transaction lookups (`el::tx::decode_summary`) does not know the EEZ
-    /// types yet and returns `None` for them, so those paths skip them. This
-    /// test pins today's behaviour; part 4 turns it around.
+    /// The types the set was chosen for are in it: `0x45` (native system
+    /// transaction), `0x46` (L1 history update), `0x02`, and an empty block.
+    /// The mainnet decoder (`el::tx::decode_summary`) stays `None` for both
+    /// EEZ types; `el::eez::tx` decodes and checks them, with the fields the
+    /// sequencer's RPC showed for the same transactions, and a transaction's
+    /// hash is the keccak of its raw envelope, as for every typed type.
     #[test]
-    fn eez_types_are_present_and_not_yet_field_decoded() {
+    fn eez_types_decode_as_the_zone_shows_them() {
+        use super::super::tx::{decode, EezTx, L1_HISTORY_CONTRACT, SYSTEM_SENDER};
         let blocks = vector_blocks();
         let types: Vec<u8> = blocks.iter().flat_map(|b| b.txs.iter().map(|t| t[0])).collect();
         assert_eq!(types.iter().filter(|t| **t == 0x45).count(), 2);
         assert_eq!(types.iter().filter(|t| **t == 0x46).count(), 1);
         assert_eq!(types.iter().filter(|t| **t == 0x02).count(), 1);
         assert!(blocks.iter().any(|b| b.txs.is_empty()));
+        let mut seen = Vec::new();
         for b in &blocks {
             for tx in &b.txs {
-                let decoded = crate::el::tx::decode_summary(tx);
+                // The mainnet decoder never learns the EEZ types.
+                let mainnet = crate::el::tx::decode_summary(tx);
                 match tx[0] {
-                    0x45 | 0x46 => assert!(decoded.is_none(), "part 4 decodes 0x{:02x}: update this test", tx[0]),
-                    0x02 => assert!(decoded.is_some(), "a 0x02 tx decodes"),
+                    0x45 | 0x46 => {
+                        assert!(mainnet.is_none(), "el::tx decodes 0x{:02x}", tx[0]);
+                        let eez = decode(tx).unwrap_or_else(|e| panic!("block {}: {e}", b.number));
+                        eez.check(&TX_RULES).unwrap_or_else(|e| panic!("block {}: {e}", b.number));
+                        let s = eez.summary();
+                        assert_eq!((s.from, s.nonce, s.gas_price, s.chain_id), (Some(SYSTEM_SENDER), 0, Some(0), Some(NETWORK_ID)));
+                        seen.push((b.number, eez));
+                    }
+                    0x02 => assert!(mainnet.is_some(), "a 0x02 tx decodes"),
                     t => panic!("unexpected type 0x{t:02x} in the vector set"),
                 }
             }
         }
+        // Field values the sequencer's RPC showed for the same transactions
+        // (2026-12-06).
+        for (number, tx) in &seen {
+            match (number, tx) {
+                (1_201_932, EezTx::NativeSystem(n)) => {
+                    assert_eq!((n.gas, n.to), (16_777_216, L2_SYSTEM_CONTRACT));
+                    assert_eq!(n.value, 100_000_000_000_000u64.to_be_bytes()[2..].to_vec()); // 1e14 wei
+                    assert_eq!((n.input.len(), &n.input[..4]), (772, &[0xc3, 0xfb, 0x5f, 0x3d][..]));
+                }
+                (1_645_416, EezTx::NativeSystem(n)) => {
+                    assert!(n.value.is_empty());
+                    assert_eq!(n.input.len(), 2020);
+                }
+                (1_672_395, EezTx::L1History(h)) => {
+                    assert_eq!(h.version, 1);
+                    assert_eq!(h.blocks.len(), 1);
+                    assert_eq!(h.blocks[0].0, 26_570_806);
+                    assert_eq!(h.blocks[0].1[..5], [0x35, 0x96, 0x04, 0x74, 0x5c]);
+                    let s = tx.summary();
+                    assert_eq!((s.to, s.gas), (Some(L1_HISTORY_CONTRACT), 2_000_000));
+                }
+                (n, t) => panic!("unexpected system tx 0x{:02x} at block {n}", t.ty()),
+            }
+        }
+        assert_eq!(seen.len(), 3);
+        // The hashes the sequencer's RPC gives these unsigned transactions
+        // (eth_getBlockByNumber, 2026-12-06): keccak of the raw envelope, so
+        // lookups by hash (part 5) need nothing EEZ-specific.
+        let raw_of = |n: u64| &blocks.iter().find(|b| b.number == n).unwrap().txs[0];
+        let hex = |h: [u8; 32]| h.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(hex(myotis_core::keccak::keccak256(raw_of(1_201_932))), "955528c172d5e54575f52ac7a089295c2874835e63a0a9752f4f1518f099d13c");
+        assert_eq!(hex(myotis_core::keccak::keccak256(raw_of(1_672_395))), "d54714627076111f97eb8b921d69e2a4648f061b35286b567a8bed80772fffc3");
+        // Two native system transactions never share a source hash.
+        let sources: Vec<_> = seen
+            .iter()
+            .filter_map(|(_, t)| match t {
+                EezTx::NativeSystem(n) => Some(n.source_hash),
+                _ => None,
+            })
+            .collect();
+        assert_ne!(sources[0], sources[1]);
     }
 
     #[test]
