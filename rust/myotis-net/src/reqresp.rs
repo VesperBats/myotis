@@ -407,13 +407,48 @@ pub struct Behaviour {
     pub execution_payload_envelopes_by_root: RR,
 }
 
+/// The gossipsub config: the eth2 one when `eth2_gossip`, else the defaults
+/// (see [`Behaviour::with_gossip`]).
+fn gossipsub_config(eth2_gossip: bool) -> gossipsub::Config {
+    let mut b = gossipsub::ConfigBuilder::default();
+    b.validation_mode(gossipsub::ValidationMode::Anonymous);
+    if eth2_gossip {
+        b.message_id_fn(eth2_message_id)
+            .max_transmit_size(GOSSIP_MAX_SIZE)
+            // Nothing is forwarded until the early head has judged it
+            // (`ReqRespClient::report_gossip`), and it relays nothing.
+            .validate_messages()
+            .heartbeat_interval(Duration::from_millis(700))
+            .history_length(6)
+            .history_gossip(3)
+            .fanout_ttl(Duration::from_secs(60))
+            .duplicate_cache_time(Duration::from_secs(385));
+    }
+    b.build().expect("static gossipsub config")
+}
+
 impl Behaviour {
     /// `serving` ⇒ this host answers the light-client protocols, so
     /// `updates_by_range` is advertised inbound as well as outbound.
+    #[cfg(test)]
     fn new(
         local_public_key: libp2p::identity::PublicKey,
         serving: bool,
         max_established_incoming: Option<u32>,
+    ) -> Self {
+        Self::with_gossip(local_public_key, serving, max_established_incoming, false)
+    }
+
+    /// `eth2_gossip` ⇒ this host subscribes to eth2 topics (the early head,
+    /// `crate::early_head`): the spec's message id, 10 MiB cap, heartbeat and
+    /// caches, and manual validation. Otherwise gossipsub keeps its defaults
+    /// (a ~64 KiB frame cap among them), since a host that subscribes to
+    /// nothing should not read or decompress large frames to name them.
+    fn with_gossip(
+        local_public_key: libp2p::identity::PublicKey,
+        serving: bool,
+        max_established_incoming: Option<u32>,
+        eth2_gossip: bool,
     ) -> Self {
         Self {
             limits: connection_limits::Behaviour::new(
@@ -431,28 +466,8 @@ impl Behaviour {
             ),
             // Anonymous on both sides matches the eth2 wire (StrictNoSign:
             // messages carry no signature, key or seqno). A wallet subscribes
-            // to nothing, so for it this only shapes the handshake; a host
-            // running the early head (`crate::early_head`) subscribes to the
-            // block and sync-committee topics, so the message id, the size cap
-            // and manual validation are the eth2 ones from the start.
-            gossipsub: gossipsub::Behaviour::new(
-                gossipsub::MessageAuthenticity::Anonymous,
-                gossipsub::ConfigBuilder::default()
-                    .validation_mode(gossipsub::ValidationMode::Anonymous)
-                    .message_id_fn(eth2_message_id)
-                    .max_transmit_size(GOSSIP_MAX_SIZE)
-                    // Nothing is forwarded until the early head has judged it
-                    // (`ReqRespClient::report_gossip`): a block this node
-                    // cannot check is never relayed on its say-so.
-                    .validate_messages()
-                    .heartbeat_interval(Duration::from_millis(700))
-                    .history_length(6)
-                    .history_gossip(3)
-                    .fanout_ttl(Duration::from_secs(60))
-                    .duplicate_cache_time(Duration::from_secs(385))
-                    .build()
-                    .expect("static gossipsub config"),
-            )
+            // to nothing, so for it this only shapes the handshake.
+            gossipsub: gossipsub::Behaviour::new(gossipsub::MessageAuthenticity::Anonymous, gossipsub_config(eth2_gossip))
             .expect("static gossipsub behaviour"),
             status_v2: rr(protocols::STATUS_V2, ProtocolSupport::Full, RESP_TIMEOUT),
             status_v1: rr(protocols::STATUS_V1, ProtocolSupport::Full, RESP_TIMEOUT),
@@ -1367,6 +1382,17 @@ pub fn start_host(local_status: Arc<LocalStatus>) -> Result<ReqRespClient, Strin
 /// notices: the caller's `ReqRespClient` still exists and background pollers
 /// keep polling. A supervisor cannot help with a process that never exits, so
 /// detecting it is the owner's job. See `roost::serve`, which exits non-zero.
+/// [`build_swarm_with`] without the eth2 gossip settings (the tests' swarm).
+#[cfg(test)]
+fn build_swarm(
+    keypair: libp2p::identity::Keypair,
+    serving: bool,
+    max_incoming: Option<u32>,
+    traffic: Arc<crate::traffic::TrafficMeter>,
+) -> Result<Swarm<Behaviour>, String> {
+    build_swarm_with(keypair, serving, max_incoming, traffic, false)
+}
+
 /// Build the swarm: TCP (noise + mplex/yamux) or'ed with QUIC, and no DNS
 /// layer. A `/dns4/` dial address is resolved before it reaches the swarm
 /// (`resolve_dial_addrs`, every dial, through the platform's resolver), so the
@@ -1376,16 +1402,20 @@ pub fn start_host(local_status: Arc<LocalStatus>) -> Result<ReqRespClient, Strin
 /// there, and on the desktop it pulled in hickory-resolver 0.25, whose DNS
 /// response parsing has the advisories 0.26.2 fixed — libp2p moves to 0.26
 /// only in 0.57, which brings aws-lc-sys with it (see Cargo.toml).
-fn build_swarm(
+///
+/// `eth2_gossip`: a host running the early head ([`HostConfig::gossip`]),
+/// whose gossipsub takes the eth2 settings ([`Behaviour::with_gossip`]).
+fn build_swarm_with(
     keypair: libp2p::identity::Keypair,
     serving: bool,
     max_incoming: Option<u32>,
     traffic: Arc<crate::traffic::TrafficMeter>,
+    eth2_gossip: bool,
 ) -> Result<Swarm<Behaviour>, String> {
     let base = libp2p::SwarmBuilder::with_existing_identity(keypair).with_tokio();
     let idle = |c: libp2p::swarm::Config| c.with_idle_connection_timeout(Duration::from_secs(120));
     let behaviour = |key: &libp2p::identity::Keypair| {
-        Behaviour::new(key.public(), serving, max_incoming)
+        Behaviour::with_gossip(key.public(), serving, max_incoming, eth2_gossip)
     };
     // The transport is assembled here rather than by the builder's
     // `with_tcp`/`with_quic` so the bytes can be counted (`crate::traffic`):
@@ -1470,7 +1500,7 @@ pub fn start_host_with(
     // every platform; the swarm itself has no DNS layer (see `build_swarm`).
     // No meter: count into one nobody reads (tools, roost, tests).
     let traffic = config.traffic.clone().unwrap_or_default();
-    let mut swarm = build_swarm(keypair, serving, max_incoming, traffic)?;
+    let mut swarm = build_swarm_with(keypair, serving, max_incoming, traffic, config.gossip.is_some())?;
 
     let listen_addr = config.listen.clone();
     probe_exclusive_tcp_port(&listen_addr)?;

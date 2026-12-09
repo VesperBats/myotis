@@ -24,10 +24,11 @@
 //! optimistic head, only when its level reaches the configured minimum. A block
 //! becomes final only through the ordinary finality updates.
 //!
-//! Gossip hygiene: a sync-committee message that verified and counted is
-//! accepted (relayed); everything else is ignored, never rejected — a decoding
-//! gap of ours must not cost an honest peer its score. Blocks are ignored too:
-//! this node cannot check a proposer signature, so it does not relay blocks.
+//! Gossip hygiene: every message is ignored, never accepted or rejected, so
+//! nothing is relayed and no peer loses score over a decoding gap of ours.
+//! This node cannot check a block's proposer signature, nor which validator
+//! index holds the key that signed a sync-committee message (`headvote`), so
+//! relaying either could forward what the network rejects.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -47,6 +48,9 @@ use crate::sync::ChainConfig;
 
 /// Slots a candidate block or a tally is kept after its slot.
 const KEEP_SLOTS: u64 = 4;
+/// Candidate blocks kept per slot: an honest slot has one (two on an
+/// equivocation); the rest of a flood is dropped before it is hashed.
+const BLOCKS_PER_SLOT: usize = 4;
 /// Connected peers the sync loop keeps dialing toward while the early head
 /// runs (`sync::top_up_gossip_peers`).
 pub const GOSSIP_TARGET_PEERS: usize = 40;
@@ -254,7 +258,7 @@ impl Counter {
     /// current slot, or one either side (clock skew, a late block).
     fn slot_is_current(&self, slot: u64) -> bool {
         let now = (self.now_slot)();
-        slot + 1 >= now && slot <= now + 1
+        slot >= now.saturating_sub(1) && slot <= now.saturating_add(1)
     }
 
     fn handle(&mut self, msg: &GossipMessage, committees: Option<&Committees>) -> GossipVerdict {
@@ -278,6 +282,16 @@ impl Counter {
     }
 
     fn on_block(&mut self, data: &[u8]) {
+        // The slot first, from the SSZ prefix, so a flood of blocks costs no
+        // hashing past the first few of a slot.
+        let Some(slot) = peek_block_slot(data) else {
+            return;
+        };
+        if !self.slot_is_current(slot)
+            || self.blocks.values().filter(|(b, _)| b.header.slot == slot).count() >= BLOCKS_PER_SLOT
+        {
+            return;
+        }
         let block = match decode_signed_block(data, self.preset) {
             Ok(b) => b,
             Err(e) => {
@@ -285,8 +299,7 @@ impl Counter {
                 return;
             }
         };
-        let slot = block.header.slot;
-        if !self.slot_is_current(slot) {
+        if block.header.slot != slot {
             return;
         }
         let root = block.root();
@@ -328,13 +341,14 @@ impl Counter {
             &self.config.genesis_validators_root,
         );
         let signing_root = compute_signing_root(&msg.beacon_block_root, &domain);
-        match votes.observe(&msg, subnet, &signing_root) {
-            Verdict::Counted { .. } => {
-                self.publish(msg.slot, msg.beacon_block_root);
-                GossipVerdict::Accept
-            }
-            Verdict::Duplicate | Verdict::Invalid | Verdict::Unplaced => GossipVerdict::Ignore,
+        // Never relayed, counted or not: the signature checks the key, but
+        // which validator index holds that key is only inferred (`headvote`),
+        // and a peer that relabels a message would make an Accept forward one
+        // the network rejects.
+        if let Verdict::Counted { .. } = votes.observe(&msg, subnet, &signing_root) {
+            self.publish(msg.slot, msg.beacon_block_root);
         }
+        GossipVerdict::Ignore
     }
 
     /// Publish `(slot, root)` as the early head if its block is here, a level
@@ -356,11 +370,11 @@ impl Counter {
         let Some(level) = HeadLevel::of(signatures) else {
             return;
         };
-        let current = self.anchor.early_head();
-        let better = match &current {
-            None => true,
-            Some(c) => slot > c.slot || (slot == c.slot && signatures > c.signatures),
-        };
+        // Compared with what the anchor holds for THIS slot, so a slot whose
+        // late messages lift it after a newer slot published still gets its
+        // level (the anchor keeps one head per slot).
+        let current = self.anchor.early_head_at(slot);
+        let better = current.as_ref().is_none_or(|c| signatures > c.signatures);
         if !better {
             return;
         }
@@ -383,7 +397,7 @@ impl Counter {
             block_ms: *block_ms,
             level_ms,
         };
-        let level_changed = current.as_ref().is_none_or(|c| c.slot != slot || c.block_root != root || c.level != level);
+        let level_changed = current.as_ref().is_none_or(|c| c.block_root != root || c.level != level);
         if level_changed {
             // The measurement line the design asks for: per slot, when the
             // block came and when each level was reached.
@@ -403,6 +417,14 @@ impl Counter {
             v.prune(floor);
         }
     }
+}
+
+/// A `SignedBeaconBlock`'s slot without decoding it: the 4-byte offset of
+/// its message, whose first field is the slot.
+fn peek_block_slot(data: &[u8]) -> Option<u64> {
+    let offset = u32::from_le_bytes(data.get(0..4)?.try_into().ok()?) as usize;
+    let end = offset.checked_add(8)?;
+    Some(u64::from_le_bytes(data.get(offset..end)?.try_into().ok()?))
 }
 
 fn hex(b: &[u8]) -> String {
@@ -504,8 +526,12 @@ mod tests {
             )
         };
 
+        // Placing 256 fresh validators in one slot is over the per-slot
+        // verification budget (by design); this test is about the levels.
+        counter.votes.insert(period, HeadVotes::new(period, (*committees.current).clone()).with_trial_budget(usize::MAX));
+
         // A signature before its block: counted, nothing published yet.
-        assert_eq!(counter.handle(&signed(0), Some(&committees)), GossipVerdict::Accept);
+        assert_eq!(counter.handle(&signed(0), Some(&committees)), GossipVerdict::Ignore);
         assert_eq!(anchor.early_head(), None);
         // The block: ignored on the wire (never relayed), published here at
         // the level its root already has.
@@ -524,7 +550,7 @@ mod tests {
         assert_eq!(counter.handle(&forged, Some(&committees)), GossipVerdict::Ignore);
 
         for p in 1..256 {
-            assert_eq!(counter.handle(&signed(p), Some(&committees)), GossipVerdict::Accept, "position {p}");
+            assert_eq!(counter.handle(&signed(p), Some(&committees)), GossipVerdict::Ignore, "position {p}");
         }
         let head = anchor.early_head().unwrap();
         assert_eq!((head.level, head.signatures), (HeadLevel::HalfCommittee, 256));

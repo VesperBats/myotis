@@ -446,26 +446,33 @@ impl ExecAnchor {
         self.inner.lock().expect("anchor mutex").early_heads.back().cloned()
     }
 
+    /// The early head held for `slot`, if any.
+    pub fn early_head_at(&self, slot: u64) -> Option<EarlyHead> {
+        self.inner.lock().expect("anchor mutex").early_heads.iter().find(|h| h.slot == slot).cloned()
+    }
+
     /// Serve `eth_getProof` at early heads that reached `level`; `None`: never.
     pub fn set_early_reads(&self, level: Option<HeadLevel>) {
         self.inner.lock().expect("anchor mutex").early_reads = level;
     }
 
-    /// The `(number, state_root)` of the newest early head that reached the
-    /// configured read level and is AHEAD of the optimistic head, if it is the
-    /// block `number` or `hash` names. At or below the optimistic head the
+    /// The `(number, state_root)` of the block `number` or `hash` names, if it
+    /// is one of the kept early heads (the newest first), reached the
+    /// configured read level and is AHEAD of the optimistic head. So a client
+    /// pinned to one early block keeps its proofs while later slots publish,
+    /// until the optimistic head passes it. At or below the optimistic head the
     /// ordinary pin rules answer (`el::getproof`), from blocks attested by
     /// the light client's own rule; this fills only the gap above it.
     pub fn early_proof_target(&self, number: Option<u64>, hash: Option<&[u8; 32]>) -> Option<(u64, [u8; 32])> {
         let inner = self.inner.lock().expect("anchor mutex");
         let min = inner.early_reads?;
         let head = inner.optimistic_state_root.map(|_| inner.optimistic_block_number);
-        let e = inner.early_heads.iter().rev().find(|e| e.level >= min)?;
-        if head.is_some_and(|h| e.block_number <= h) {
-            return None;
-        }
-        let names = number == Some(e.block_number) || hash == Some(&e.block_hash);
-        names.then_some((e.block_number, e.state_root))
+        let e = inner.early_heads.iter().rev().find(|e| {
+            e.level >= min
+                && !head.is_some_and(|h| e.block_number <= h)
+                && (number == Some(e.block_number) || hash == Some(&e.block_hash))
+        })?;
+        Some((e.block_number, e.state_root))
     }
 
     /// Record a standalone BLS-attested `(slot, state_root)` into the window
@@ -1328,9 +1335,16 @@ mod tests {
         // ...and serves at the one-signature level when that is the setting.
         anchor.set_early_reads(Some(HeadLevel::OneSignature));
         assert_eq!(anchor.early_proof_target(Some(52), None), Some((52, [0xa0 | 52u8; 32])));
+        // An older early head still ahead of the optimistic head keeps
+        // serving after a newer one reached the level too.
+        anchor.set_early_head(early(102, 52, HeadLevel::HalfCommittee));
+        anchor.set_early_reads(Some(HeadLevel::HalfCommittee));
+        assert_eq!(anchor.early_proof_target(Some(51), None), Some((51, root)));
+        assert_eq!(anchor.early_head_at(101).unwrap().block_number, 51);
         // Once the optimistic head reaches it, the ordinary rules answer.
         anchor.update_optimistic(102, 52, [52; 32], [51; 32], [0xa0 | 52u8; 32], 2);
         assert_eq!(anchor.early_proof_target(Some(52), None), None);
+        assert_eq!(anchor.early_proof_target(Some(51), None), None);
     }
 
     #[test]

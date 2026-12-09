@@ -90,22 +90,32 @@ a safety one.
 A message names its signer by validator index, and the light client knows the
 committee's keys, not the validators' indices (that map is in the beacon
 state). The first message of a validator in a period is therefore tried
-against the keys of its subnet's 128 positions not yet claimed by another
-validator, until one verifies; the matching key's positions are then the
-validator's for the rest of the period, and each later message costs one
-verification. Trials are capped per slot (1024, ~1 s of CPU at worst), so the
-first minutes of a period learn the map gradually: `oneSignature` arrives at
-once, `halfCommittee` once enough of the map is known. A message the cap
-cannot place is not counted, never guessed.
+against the distinct keys of its subnet's 128 positions until one verifies;
+the matching key is then remembered for that index, and each later message
+costs one verification. What counts is always the positions of the key that
+verified, whatever index the message names: the signature covers the block
+root, not the index, so anyone can resend a member's message under another
+index. The remembered key is therefore a cache, never a claim. A key can be
+remembered for several indices, an index for two keys, and a remembered key
+that fails falls back to the search, so a relabelled message can neither
+block the real member nor count a position twice. Verifications are capped
+per slot (2048, ~2 s of CPU at worst; the cap refills only when the slot moves
+forward, so alternating slots cannot refill it), and the first minutes of a
+period learn the map gradually: `oneSignature` arrives at once,
+`halfCommittee` once enough of the map is known. A message the cap cannot
+place is not counted, never guessed.
 
 ## Gossip conduct
 
-Subscribing to topics means taking part in their meshes. A sync-committee
-message that verified and counted is accepted, so it is relayed. Everything
-else — a duplicate, an invalid or unplaceable message, every block — is
-ignored, never rejected: this node cannot check a proposer signature, so it
-does not relay blocks, and a decoding gap on our side must not cost an honest
-peer its score. While the early head runs, the sync loop keeps dialing pool
+Subscribing to topics means taking part in their meshes, but this node
+relays nothing: every message is ignored, never accepted or rejected. It
+cannot check a block's proposer signature, and a sync-committee signature
+proves the KEY that signed, not the validator index the message names (that
+binding is inferred, see the index problem above), so a peer that relabels a
+member's message would make an accept forward one the network rejects; and a
+decoding gap on our side must not cost an honest peer its score. A light
+client in the mesh that forwards nothing is a leecher; that is the price of
+not vouching for what it cannot check. While the early head runs, the sync loop keeps dialing pool
 peers up to 40 connections; gossipsub keeps a connection open while its peer
 is in one of our meshes. The message id, the 10 MiB cap and the heartbeat are
 the consensus spec's.
