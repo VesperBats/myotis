@@ -333,8 +333,9 @@ impl SwarmNode {
 
     /// [`Self::chunk`] with the error the addr1 reader's
     /// [`ChunkSource`](myotis_addr1::client::ChunkSource) takes: a stopped node is
-    /// `Stopped`, every other failure (no usable peers yet, a timeout, a failed fetch)
-    /// `Transient`, for this read only.
+    /// `Stopped`, no usable peers yet `NotReady` (answered at once, worth asking again
+    /// shortly), every other failure (a timeout, a failed fetch) `Transient`, for this read
+    /// only.
     async fn chunk_typed(
         &self,
         address: [u8; 32],
@@ -343,6 +344,7 @@ impl SwarmNode {
         use myotis_addr1::client::SourceError;
         self.chunk(address, expect_missing).await.map_err(|e| match e {
             SwarmError::Stopped => SourceError::Stopped(e.to_string()),
+            SwarmError::NotReady(_) => SourceError::NotReady(e.to_string()),
             other => SourceError::Transient(other.to_string()),
         })
     }
@@ -396,14 +398,25 @@ enum Miss {
 
 /// What an answer other than the chunk means. ant reports a missing chunk as `NotFound` on
 /// some paths and inside a plain error message on others ("storage: not found"), and a node
-/// without peers as `NotReady` or as "no BZZ peers available".
+/// without peers as `NotReady` or with one of its own two messages ([`not_ready_text`]).
+/// Whether a (lowercased) error is ant's own "no usable peers", answered at once: the
+/// fetcher's `retrieval: no BZZ peers available` or the node's `no peers available; wait for
+/// handshakes to complete`, as the WHOLE message. Never a substring of a longer one: an
+/// exhausted fetch (`all peers failed for chunk … (last: remote: …)`) quotes the last peer's
+/// own text, which a peer can make "no peers available", after asking for many seconds.
+fn not_ready_text(m: &str) -> bool {
+    let m = m.trim();
+    let m = m.strip_prefix("retrieval: ").unwrap_or(m);
+    m == "no bzz peers available" || m == "no peers available" || m.starts_with("no peers available;")
+}
+
 fn classify(ack: ControlAck) -> Miss {
     match ack {
         ControlAck::NotFound { .. } => Miss::Unavailable,
         ControlAck::NotReady { message } => Miss::Error(SwarmError::NotReady(message)),
         ControlAck::Error { message } => {
             let m = message.to_ascii_lowercase();
-            if m.contains("no bzz peers") || m.contains("no peers available") {
+            if not_ready_text(&m) {
                 Miss::Error(SwarmError::NotReady(message))
             } else if m.contains("not found") {
                 Miss::Unavailable
@@ -433,6 +446,15 @@ mod tests {
         assert!(matches!(
             err("no peers available"),
             Miss::Error(SwarmError::NotReady(_))
+        ));
+        assert!(matches!(
+            err("no peers available; wait for handshakes to complete"),
+            Miss::Error(SwarmError::NotReady(_))
+        ));
+        // A peer's own text inside an exhausted fetch is not the node's "not ready".
+        assert!(matches!(
+            err("retrieval: all peers failed for chunk ab after 3 attempts (last: remote: no peers available)"),
+            Miss::Error(SwarmError::Failed(_))
         ));
         assert!(matches!(
             err("chunk abc: storage: not found"),

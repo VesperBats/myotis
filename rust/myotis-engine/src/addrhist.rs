@@ -1003,6 +1003,48 @@ mod reader {
     const STARTUP_WAIT: Duration = Duration::from_secs(20);
     /// The most one page may take, retries included.
     const READ_DEADLINE: Duration = Duration::from_secs(120);
+    /// What a slice retry must leave of [`READ_DEADLINE`]: one chunk read's own timeout
+    /// (`SwarmConfig::mainnet`). Only ant's own not-ready answer is retried, which comes at
+    /// once, so the retries cost the page about their waits.
+    const RETRY_MARGIN: Duration = Duration::from_secs(60);
+    /// The most one page waits for a node that is not ready, all its slices together: a cold
+    /// node's first ~10-30 s without usable peers (bee holds the handshake of a node that
+    /// advertises no address for 10 s), and no more for a node that does not come back.
+    const NOT_READY_WAIT: Duration = Duration::from_secs(30);
+
+    /// The wait before the page's retry `attempt` (1 for the first), or `None` to give up:
+    /// 1, 2, then 4 s each, while the waits together stay within [`NOT_READY_WAIT`] and the
+    /// page's `deadline` leaves [`RETRY_MARGIN`] after this one.
+    fn backoff_wait(attempt: u32, now: Instant, deadline: Instant) -> Option<Duration> {
+        let wait_of = |a: u32| Duration::from_secs(1u64 << a.saturating_sub(1).min(2));
+        let wait = wait_of(attempt);
+        let waited: Duration = (1..attempt).map(wait_of).sum();
+        (waited + wait <= NOT_READY_WAIT && now + wait + RETRY_MARGIN <= deadline).then_some(wait)
+    }
+
+    /// A slice read whose node was not ready (on a fresh node: "no usable peers yet", which ant
+    /// answers at once for every read in its first seconds) is read again after
+    /// [`backoff_wait`]. Without it, every slice read in that window became a gap (measured on
+    /// Swarm mainnet, 2026-12-09: the oldest slice of a live index missing on every cold read,
+    /// all of them after 30 s).
+    struct Backoff {
+        deadline: Instant,
+    }
+
+    impl myotis_addr1::client::Pause for Backoff {
+        fn pause(&self, attempt: u32) -> impl std::future::Future<Output = bool> + Send {
+            let wait = backoff_wait(attempt, Instant::now(), self.deadline);
+            async move {
+                match wait {
+                    Some(wait) => {
+                        tokio::time::sleep(wait).await;
+                        true
+                    }
+                    None => false,
+                }
+            }
+        }
+    }
 
     /// Stop the node, if one runs: it shuts down when the last read holding it lets go.
     pub fn stop() {
@@ -1080,12 +1122,12 @@ mod reader {
         }
     }
 
-    /// A read that failed for now (`ReadError::Transient`) before any page could be read
-    /// (the origin, the head): on a freshly started node "no usable peers yet"
-    /// (`myotis_swarm::NOT_READY_TEXT`) or a stream that could not be opened yet. Worth
+    /// A read that failed for now (`ReadError::NotReady`, `ReadError::Transient`) before any
+    /// page could be read (the origin, the head): on a freshly started node "no usable peers
+    /// yet" (`myotis_swarm::NOT_READY_TEXT`) or a stream that could not be opened yet. Worth
     /// asking again while the node is fresh, and only then; a stopped node never is.
     fn transient(e: &ReadError) -> bool {
-        matches!(e, ReadError::Transient(_))
+        matches!(e, ReadError::Transient(_) | ReadError::NotReady(_))
     }
 
     /// One page, on the engine's runtime (as every other host read).
@@ -1103,13 +1145,15 @@ mod reader {
         let before = opts.before();
         let (limit, filter) = (opts.limit, opts.filter());
         let read = rt.block_on(async {
+            // The same instant the timeout below starts from.
+            let pause = Backoff { deadline: Instant::now() + READ_DEADLINE };
             let index = Index::new(node.as_ref(), chain_id, importer);
             let attempts = async {
                 loop {
                     let attempt = async {
                         let origin = index.origin().await?;
                         let (n, head) = index.head(&origin, start).await?;
-                        let page = index.page(&head, address, before, limit, &filter).await?;
+                        let page = index.page_retrying(&head, address, before, limit, &filter, &pause).await?;
                         Ok::<_, ReadError>(Read { head_update: n, page })
                     };
                     match attempt.await {
@@ -1137,6 +1181,34 @@ mod reader {
         }
         remember(chain_id, importer, read.head_update);
         Ok(read)
+    }
+
+    #[cfg(test)]
+    mod backoff_tests {
+        use super::*;
+
+        #[test]
+        fn waits_1_2_then_4_s_within_the_page_budget() {
+            let now = Instant::now();
+            let roomy = now + READ_DEADLINE;
+            let waits: Vec<_> = (1..=10).map_while(|a| backoff_wait(a, now, roomy)).collect();
+            let s = Duration::from_secs;
+            // 1 + 2 + 4 * 6 = 27 s; one more 4 s would pass NOT_READY_WAIT.
+            assert_eq!(waits, vec![s(1), s(2), s(4), s(4), s(4), s(4), s(4), s(4)]);
+            assert!(waits.iter().sum::<Duration>() <= NOT_READY_WAIT);
+        }
+
+        #[test]
+        fn never_waits_into_the_margin_the_page_needs() {
+            let now = Instant::now();
+            let s = Duration::from_secs;
+            // Exactly the margin and the wait left: still fits.
+            assert_eq!(backoff_wait(1, now, now + RETRY_MARGIN + s(1)), Some(s(1)));
+            // Less: give up, without waiting.
+            assert_eq!(backoff_wait(1, now, now + RETRY_MARGIN + s(1) - Duration::from_millis(1)), None);
+            assert_eq!(backoff_wait(3, now, now + RETRY_MARGIN + s(3)), None); // its wait is 4 s
+            assert_eq!(backoff_wait(1, now, now), None);
+        }
     }
 }
 

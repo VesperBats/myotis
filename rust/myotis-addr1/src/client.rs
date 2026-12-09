@@ -36,12 +36,36 @@ pub trait ChunkSource: Sync {
     ) -> impl Future<Output = Result<Option<Vec<u8>>, SourceError>> + Send;
 }
 
+/// How [`Index::page_retrying`] waits before it reads a slice again whose source was not ready
+/// (`ReadError::NotReady`: a freshly started node without usable peers yet, which answers at
+/// once), and when it gives up. The budget is the page's, not a slice's: `attempt` counts the
+/// page's retries, so the implementation alone decides how long one page waits in all. The
+/// waiting is the caller's, so this crate stays free of I/O and of a runtime.
+pub trait Pause: Sync {
+    /// Wait before the page's retry `attempt` (1 for the first), or answer `false` at once to
+    /// give up: the slice is then a gap, and no later slice of the page is read again.
+    fn pause(&self, attempt: u32) -> impl Future<Output = bool> + Send;
+}
+
+/// Never retries: [`Index::page`]'s behaviour.
+pub struct NoRetry;
+
+impl Pause for NoRetry {
+    async fn pause(&self, _attempt: u32) -> bool {
+        false
+    }
+}
+
 /// A source's failure, other than a miss.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceError {
-    /// This one read failed (a timeout, a peer that reset the stream, no usable peers yet):
-    /// the chunk was not delivered, and asking again may work.
+    /// This one read failed (a timeout, a peer that reset the stream): the chunk was not
+    /// delivered, and asking again may work, but the failure may have taken a read's whole
+    /// timeout.
     Transient(String),
+    /// The source has no usable peers yet (a freshly started node), and said so at once:
+    /// asking again shortly is cheap and likely to work.
+    NotReady(String),
     /// The source itself is gone (its node stopped): no read can work.
     Stopped(String),
 }
@@ -56,6 +80,9 @@ pub enum ReadError {
     Invalid(Error),
     /// A read failed for now (`SourceError::Transient`): within a page, its slice is a gap.
     Transient(String),
+    /// The source was not ready yet (`SourceError::NotReady`): within a page, its slice is
+    /// read again (see [`Index::page_retrying`]) and only then a gap.
+    NotReady(String),
     /// The source itself is gone (`SourceError::Stopped`).
     Source(String),
 }
@@ -66,6 +93,7 @@ impl std::fmt::Display for ReadError {
             ReadError::Unavailable(what) => write!(f, "not delivered by Swarm: {what}"),
             ReadError::Invalid(e) => write!(f, "invalid index data: {e}"),
             ReadError::Transient(e) => write!(f, "Swarm read failed for now: {e}"),
+            ReadError::NotReady(e) => write!(f, "Swarm reader not ready yet: {e}"),
             ReadError::Source(e) => write!(f, "Swarm reader: {e}"),
         }
     }
@@ -75,6 +103,7 @@ impl From<SourceError> for ReadError {
     fn from(e: SourceError) -> Self {
         match e {
             SourceError::Transient(m) => ReadError::Transient(m),
+            SourceError::NotReady(m) => ReadError::NotReady(m),
             SourceError::Stopped(m) => ReadError::Source(m),
         }
     }
@@ -396,7 +425,8 @@ impl<'a, S: ChunkSource> Index<'a, S> {
     /// A page of `address`'s entries at `head`: up to `limit` that `filter` keeps, newest
     /// first, strictly older than `before` (`None`: from the head). The slices of the head's
     /// cover are read newest first until the page is full or the slices are older than the
-    /// filter's first block; one that is not delivered becomes a [`Gap`].
+    /// filter's first block; one that is not delivered becomes a [`Gap`]. No retries: see
+    /// [`Self::page_retrying`].
     pub async fn page(
         &self,
         head: &HeadRecord,
@@ -405,11 +435,33 @@ impl<'a, S: ChunkSource> Index<'a, S> {
         limit: usize,
         filter: &Filter,
     ) -> ReadResult<Page> {
+        self.page_retrying(head, address, before, limit, filter, &NoRetry).await
+    }
+
+    /// [`Self::page`], with a slice whose source was not ready (`ReadError::NotReady`, which a
+    /// fresh node answers at once) read again, each time after `pause` waited, until `pause`
+    /// gives up; the slice is then a [`Gap`], and so is every later slice the source is not
+    /// ready for (the page's waiting is over). Nothing else is
+    /// asked again within a page: a chunk peers answered as missing (`Ok(None)`,
+    /// `ReadError::Unavailable`) stays missing, and a read that failed otherwise
+    /// (`ReadError::Transient`, a timeout among them) may have taken a source's whole
+    /// timeout, so another try could cost the page its deadline.
+    pub async fn page_retrying<P: Pause>(
+        &self,
+        head: &HeadRecord,
+        address: &[u8; 20],
+        before: Option<(u64, u32)>,
+        limit: usize,
+        filter: &Filter,
+        pause: &P,
+    ) -> ReadResult<Page> {
         let plan = slices_to_read(head, None)?;
         let before = before.unwrap_or((u64::MAX, u32::MAX));
         let mut entries: Vec<Entry> = Vec::new();
         let mut gaps = Vec::new();
         let mut exhausted = true;
+        // The page's retries so far, and whether `pause` gave up: the budget is the page's.
+        let (mut attempt, mut gave_up) = (0u32, false);
         for s in &plan.slices {
             let range = units(*s);
             let (first, last) = (range.start * UNIT_BLOCKS, range.end * UNIT_BLOCKS - 1);
@@ -427,14 +479,28 @@ impl<'a, S: ChunkSource> Index<'a, S> {
             let want = limit - entries.len();
             // A chunk of this slice Swarm did not deliver (its descriptor, its bucket, a
             // pages or spill chunk) makes the slice a gap; invalid data stays an error.
-            let here = match self.slice_entries(head, *s, address, before, want + 1, &plan, filter).await {
-                Ok(Some(here)) => here,
-                // Not delivered, or not delivered for now: a gap, never the whole page.
-                Ok(None) | Err(ReadError::Unavailable(_)) | Err(ReadError::Transient(_)) => {
-                    gaps.push(gap);
-                    continue;
+            let here = loop {
+                match self.slice_entries(head, *s, address, before, want + 1, &plan, filter).await {
+                    Ok(Some(here)) => break Some(here),
+                    // Not ready yet: asked again while `pause` lets it.
+                    Err(ReadError::NotReady(_)) => {
+                        if !gave_up {
+                            attempt += 1;
+                            if pause.pause(attempt).await {
+                                continue;
+                            }
+                            gave_up = true;
+                        }
+                        break None;
+                    }
+                    // Not delivered, or not delivered for now: a gap, never the whole page.
+                    Ok(None) | Err(ReadError::Unavailable(_)) | Err(ReadError::Transient(_)) => break None,
+                    Err(e) => return Err(e),
                 }
-                Err(e) => return Err(e),
+            };
+            let Some(here) = here else {
+                gaps.push(gap);
+                continue;
             };
             let mut here = here;
             if here.len() > want {
