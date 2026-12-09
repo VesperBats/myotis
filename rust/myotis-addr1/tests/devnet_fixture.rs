@@ -349,12 +349,13 @@ fn a_filtered_page_holds_only_what_the_filter_keeps_and_is_still_full() {
     }
 }
 
-/// [`Chunks`], with the first `fails` reads of one chunk failing for now (a fresh node's "no
-/// usable peers yet").
+/// [`Chunks`], with the first `fails` reads of one chunk failing: as a fresh node's "no usable
+/// peers yet" (`not_ready`), or as a read that timed out.
 struct Flaky<'a> {
     chunks: &'a Chunks,
     target: [u8; 32],
     fails: std::sync::Mutex<u32>,
+    not_ready: bool,
 }
 
 impl myotis_addr1::client::ChunkSource for Flaky<'_> {
@@ -370,9 +371,15 @@ impl myotis_addr1::client::ChunkSource for Flaky<'_> {
             fail
         };
         let got = self.chunks.chunk(address, expect_missing);
+        let not_ready = self.not_ready;
         async move {
+            use myotis_addr1::client::SourceError;
             if fail {
-                return Err(myotis_addr1::client::SourceError::Transient("no BZZ peers available".into()));
+                return Err(if not_ready {
+                    SourceError::NotReady("no BZZ peers available".into())
+                } else {
+                    SourceError::Transient("Swarm read timed out".into())
+                });
             }
             got.await
         }
@@ -395,7 +402,7 @@ impl myotis_addr1::client::Pause for Waits {
 }
 
 #[test]
-fn a_slice_that_failed_for_now_is_read_again_before_it_is_a_gap() {
+fn a_slice_whose_node_was_not_ready_is_read_again_before_it_is_a_gap() {
     use myotis_addr1::client::{ChunkSource as _, Filter, Index, SLICE_RETRIES};
     let chunks = Chunks::new();
     let owner: [u8; 20] = unhex(OWNER).try_into().unwrap();
@@ -410,7 +417,7 @@ fn a_slice_that_failed_for_now_is_read_again_before_it_is_a_gap() {
     assert!(block_on(chunks.chunk(target, false)).unwrap().is_some());
     let (address, want) = expected().into_iter().next().unwrap();
     let all: Vec<Entry> = want.iter().rev().copied().collect();
-    let flaky = |fails| Flaky { chunks: &chunks, target, fails: std::sync::Mutex::new(fails) };
+    let flaky = |fails| Flaky { chunks: &chunks, target, fails: std::sync::Mutex::new(fails), not_ready: true };
     let waits = |allow| Waits { asked: Default::default(), allow };
 
     // Two failures, three retries allowed: read on the third attempt, no gap.
@@ -438,6 +445,14 @@ fn a_slice_that_failed_for_now_is_read_again_before_it_is_a_gap() {
     let source = flaky(1);
     let page = block_on(Index::new(&source, CHAIN, owner).page(&head, &address, None, 10_000, &Filter::default())).unwrap();
     assert_eq!(page.gaps.len(), 1);
+
+    // A read that failed otherwise (a timeout, which may have taken the read's whole time) is
+    // not asked again: a gap, no wait.
+    let source = Flaky { not_ready: false, ..flaky(1) };
+    let w = waits(usize::MAX);
+    let page = block_on(Index::new(&source, CHAIN, owner).page_retrying(&head, &address, None, 10_000, &Filter::default(), &w)).unwrap();
+    assert_eq!(page.gaps.len(), 1);
+    assert!(w.asked.lock().unwrap().is_empty());
 
     // A chunk peers answered as missing is not asked again: a gap, no wait.
     let mut withheld = Chunks::new();

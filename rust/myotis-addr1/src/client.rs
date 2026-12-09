@@ -36,10 +36,9 @@ pub trait ChunkSource: Sync {
     ) -> impl Future<Output = Result<Option<Vec<u8>>, SourceError>> + Send;
 }
 
-/// How [`Index::page_retrying`] waits before it reads a slice again whose read failed for now
-/// (`ReadError::Transient`: a freshly started node without usable peers yet, a peer that
-/// reset the stream). The waiting is the caller's, so this crate stays free of I/O and of a
-/// runtime.
+/// How [`Index::page_retrying`] waits before it reads a slice again whose source was not ready
+/// (`ReadError::NotReady`: a freshly started node without usable peers yet, which answers at
+/// once). The waiting is the caller's, so this crate stays free of I/O and of a runtime.
 pub trait Pause: Sync {
     /// Wait before retry `attempt` (1 for the first), or answer `false` at once to give up
     /// (no time left for another read): the slice is then a gap.
@@ -55,15 +54,19 @@ impl Pause for NoRetry {
     }
 }
 
-/// Retries of one slice whose read failed for now, at most, before it is a gap.
+/// Retries of one slice whose source was not ready, at most, before it is a gap.
 pub const SLICE_RETRIES: u32 = 3;
 
 /// A source's failure, other than a miss.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceError {
-    /// This one read failed (a timeout, a peer that reset the stream, no usable peers yet):
-    /// the chunk was not delivered, and asking again may work.
+    /// This one read failed (a timeout, a peer that reset the stream): the chunk was not
+    /// delivered, and asking again may work, but the failure may have taken a read's whole
+    /// timeout.
     Transient(String),
+    /// The source has no usable peers yet (a freshly started node), and said so at once:
+    /// asking again shortly is cheap and likely to work.
+    NotReady(String),
     /// The source itself is gone (its node stopped): no read can work.
     Stopped(String),
 }
@@ -78,6 +81,9 @@ pub enum ReadError {
     Invalid(Error),
     /// A read failed for now (`SourceError::Transient`): within a page, its slice is a gap.
     Transient(String),
+    /// The source was not ready yet (`SourceError::NotReady`): within a page, its slice is
+    /// read again (see [`Index::page_retrying`]) and only then a gap.
+    NotReady(String),
     /// The source itself is gone (`SourceError::Stopped`).
     Source(String),
 }
@@ -88,6 +94,7 @@ impl std::fmt::Display for ReadError {
             ReadError::Unavailable(what) => write!(f, "not delivered by Swarm: {what}"),
             ReadError::Invalid(e) => write!(f, "invalid index data: {e}"),
             ReadError::Transient(e) => write!(f, "Swarm read failed for now: {e}"),
+            ReadError::NotReady(e) => write!(f, "Swarm reader not ready yet: {e}"),
             ReadError::Source(e) => write!(f, "Swarm reader: {e}"),
         }
     }
@@ -97,6 +104,7 @@ impl From<SourceError> for ReadError {
     fn from(e: SourceError) -> Self {
         match e {
             SourceError::Transient(m) => ReadError::Transient(m),
+            SourceError::NotReady(m) => ReadError::NotReady(m),
             SourceError::Stopped(m) => ReadError::Source(m),
         }
     }
@@ -431,11 +439,13 @@ impl<'a, S: ChunkSource> Index<'a, S> {
         self.page_retrying(head, address, before, limit, filter, &NoRetry).await
     }
 
-    /// [`Self::page`], with a slice whose read failed for now (`ReadError::Transient`) read
-    /// again, up to [`SLICE_RETRIES`] times, each after `pause` waited (and while it lets it),
-    /// before it becomes a [`Gap`]. A chunk peers answered as missing (not delivered:
-    /// `Ok(None)`, `ReadError::Unavailable`) is not asked again: that answer does not change
-    /// within a page, and its reads can each take a source's whole timeout.
+    /// [`Self::page`], with a slice whose source was not ready (`ReadError::NotReady`, which a
+    /// fresh node answers at once) read again, up to [`SLICE_RETRIES`] times, each after
+    /// `pause` waited (and while it lets it), before it becomes a [`Gap`]. Nothing else is
+    /// asked again within a page: a chunk peers answered as missing (`Ok(None)`,
+    /// `ReadError::Unavailable`) stays missing, and a read that failed otherwise
+    /// (`ReadError::Transient`, a timeout among them) may have taken a source's whole
+    /// timeout, so another try could cost the page its deadline.
     pub async fn page_retrying<P: Pause>(
         &self,
         head: &HeadRecord,
@@ -471,8 +481,8 @@ impl<'a, S: ChunkSource> Index<'a, S> {
             let here = loop {
                 match self.slice_entries(head, *s, address, before, want + 1, &plan, filter).await {
                     Ok(Some(here)) => break Some(here),
-                    // Not delivered for now: asked again while the retries and `pause` allow.
-                    Err(ReadError::Transient(_)) if attempt < SLICE_RETRIES && {
+                    // Not ready yet: asked again while the retries and `pause` allow.
+                    Err(ReadError::NotReady(_)) if attempt < SLICE_RETRIES && {
                         attempt += 1;
                         pause.pause(attempt).await
                     } =>
@@ -480,7 +490,10 @@ impl<'a, S: ChunkSource> Index<'a, S> {
                         continue
                     }
                     // Not delivered, or not delivered for now: a gap, never the whole page.
-                    Ok(None) | Err(ReadError::Unavailable(_)) | Err(ReadError::Transient(_)) => break None,
+                    Ok(None)
+                    | Err(ReadError::Unavailable(_))
+                    | Err(ReadError::Transient(_))
+                    | Err(ReadError::NotReady(_)) => break None,
                     Err(e) => return Err(e),
                 }
             };

@@ -333,8 +333,9 @@ impl SwarmNode {
 
     /// [`Self::chunk`] with the error the addr1 reader's
     /// [`ChunkSource`](myotis_addr1::client::ChunkSource) takes: a stopped node is
-    /// `Stopped`, every other failure (no usable peers yet, a timeout, a failed fetch)
-    /// `Transient`, for this read only.
+    /// `Stopped`, no usable peers yet `NotReady` (answered at once, worth asking again
+    /// shortly), every other failure (a timeout, a failed fetch) `Transient`, for this read
+    /// only.
     async fn chunk_typed(
         &self,
         address: [u8; 32],
@@ -343,6 +344,7 @@ impl SwarmNode {
         use myotis_addr1::client::SourceError;
         self.chunk(address, expect_missing).await.map_err(|e| match e {
             SwarmError::Stopped => SourceError::Stopped(e.to_string()),
+            SwarmError::NotReady(_) => SourceError::NotReady(e.to_string()),
             other => SourceError::Transient(other.to_string()),
         })
     }

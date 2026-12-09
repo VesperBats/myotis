@@ -1004,10 +1004,11 @@ mod reader {
     /// The most one page may take, retries included.
     const READ_DEADLINE: Duration = Duration::from_secs(120);
     /// What a slice retry must leave of [`READ_DEADLINE`]: one chunk read's own timeout
-    /// (`SwarmConfig::mainnet`), so a retry never turns the whole page into a timeout.
+    /// (`SwarmConfig::mainnet`). Only a not-ready answer is retried, which comes at once, so
+    /// the retries themselves cost the page at most their waits (1 + 2 + 4 s per slice).
     const RETRY_MARGIN: Duration = Duration::from_secs(60);
 
-    /// A slice read that failed for now (on a fresh node: "no usable peers yet", which ant
+    /// A slice read whose node was not ready (on a fresh node: "no usable peers yet", which ant
     /// answers at once for every read in its first seconds) is read again after 1, 2 and 4 s,
     /// while the page's deadline leaves [`RETRY_MARGIN`] after the wait. Without it, every
     /// slice read in that window became a gap (measured on Swarm mainnet, 2026-12-09: the
@@ -1105,12 +1106,12 @@ mod reader {
         }
     }
 
-    /// A read that failed for now (`ReadError::Transient`) before any page could be read
-    /// (the origin, the head): on a freshly started node "no usable peers yet"
-    /// (`myotis_swarm::NOT_READY_TEXT`) or a stream that could not be opened yet. Worth
+    /// A read that failed for now (`ReadError::NotReady`, `ReadError::Transient`) before any
+    /// page could be read (the origin, the head): on a freshly started node "no usable peers
+    /// yet" (`myotis_swarm::NOT_READY_TEXT`) or a stream that could not be opened yet. Worth
     /// asking again while the node is fresh, and only then; a stopped node never is.
     fn transient(e: &ReadError) -> bool {
-        matches!(e, ReadError::Transient(_))
+        matches!(e, ReadError::Transient(_) | ReadError::NotReady(_))
     }
 
     /// One page, on the engine's runtime (as every other host read).
@@ -1127,8 +1128,9 @@ mod reader {
         let start = hint(chain_id, importer).max(floor);
         let before = opts.before();
         let (limit, filter) = (opts.limit, opts.filter());
-        let pause = Backoff { deadline: Instant::now() + READ_DEADLINE };
         let read = rt.block_on(async {
+            // The same instant the timeout below starts from.
+            let pause = Backoff { deadline: Instant::now() + READ_DEADLINE };
             let index = Index::new(node.as_ref(), chain_id, importer);
             let attempts = async {
                 loop {
