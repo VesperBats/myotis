@@ -57,9 +57,6 @@ const BLOCKS_PER_SLOT: usize = 16;
 /// bounds the hashing a peer can cause, since a block that fails is never
 /// stored.
 const BLOCK_ATTEMPTS_PER_PEER: u8 = 2;
-/// 342 of 512, the ≥ 2/3 participation the optimistic head's own rule needs:
-/// logged when a block reaches it, to measure how early that is.
-const TWO_THIRDS_MEASURED: usize = 342;
 /// Slots a peer's sync-committee messages are skipped after it forwarded one
 /// that verifies under no key of its subnet (an honest forwarder checks the
 /// signature first).
@@ -428,11 +425,6 @@ impl Counter {
             tracing::info!(slot, number = head.block_number, root = %hex(&root), level = level.as_str(),
                 signatures, block_ms = head.block_ms, level_ms, "early head");
         }
-        // Not a level (see `HeadLevel`): measured only, for the 2/3 bar every
-        // other read rests on (`TWO_THIRDS_MEASURED`).
-        if signatures >= TWO_THIRDS_MEASURED && current.as_ref().is_none_or(|c| c.block_root != root || c.signatures < TWO_THIRDS_MEASURED) {
-            tracing::info!(slot, number = head.block_number, signatures, ms = now_ms, "early head: two thirds of the committee");
-        }
         self.anchor.set_early_head(head);
     }
 
@@ -495,7 +487,7 @@ mod tests {
     /// messages over its root, signed by a synthetic committee under the
     /// mainnet domain, are verified and counted; the early head reaches one
     /// signature, then half the committee, and `eth_getProof` targets its
-    /// state root only once the configured level is reached.
+    /// state root only once two thirds of the committee signed.
     #[test]
     fn a_real_block_becomes_the_early_head_as_signatures_arrive() {
         use blst::min_pk::SecretKey;
@@ -511,7 +503,7 @@ mod tests {
 
         let config = ChainConfig::mainnet();
         let anchor = Arc::new(ExecAnchor::new());
-        anchor.set_early_reads(Some(HeadLevel::HalfCommittee));
+        anchor.set_early_reads(Some(HeadLevel::TwoThirds));
         let mut counter = Counter::new(config.clone(), Arc::clone(&anchor));
         counter.now_slot = Box::new(move || slot);
 
@@ -587,6 +579,13 @@ mod tests {
         }
         let head = anchor.early_head().unwrap();
         assert_eq!((head.level, head.signatures), (HeadLevel::HalfCommittee, 256));
+        // Half the committee is status only: proofs need two thirds.
+        assert_eq!(anchor.early_proof_target(Some(head.block_number), None), None);
+        for p in 256..342 {
+            assert_eq!(counter.handle(&signed(p), Some(&committees)), GossipVerdict::Ignore, "position {p}");
+        }
+        let head = anchor.early_head().unwrap();
+        assert_eq!((head.level, head.signatures), (HeadLevel::TwoThirds, 342));
         assert_eq!(
             anchor.early_proof_target(Some(head.block_number), None),
             Some((head.block_number, head.state_root))

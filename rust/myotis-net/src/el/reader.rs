@@ -7397,11 +7397,11 @@ impl ElReader {
             },
             _ => None,
         };
-        // An early head above the optimistic head, at its configured level
+        // An early head above the optimistic head, at two thirds of the committee
         // (`ExecAnchor::early_proof_target`), answers for its own number and
         // hash beside the recent heads: attested for exactly that block by
-        // the sync committee's gossiped signatures, at the level the host
-        // chose to serve.
+        // the sync committee's gossiped signatures, at the optimistic head's
+        // own ≥ 2/3 bar (owner's decision, 2026-12-09).
         let target = resolve_target(
             block,
             head,

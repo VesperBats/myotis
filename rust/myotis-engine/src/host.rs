@@ -2102,8 +2102,8 @@ pub fn get_storage_at_json(
 /// `finalized`, or the number of a block whose state root this node holds
 /// attested — the verified head, one of the recent heads before it, the
 /// finalized block; with the early head on (`MYOTIS_EARLY_HEAD`), also an
-/// early head above the verified head, for its own number or hash only, at
-/// the configured level. Any other near-head number is NOT answered from head state
+/// early head above the verified head that two thirds of the sync committee
+/// signed, for its own number or hash only. Any other near-head number is NOT answered from head state
 /// as the other reads answer it, since the caller checks the proof against
 /// that block's own `stateRoot`. Since ABI 47 (#641) `block` may also be a
 /// 32-byte block HASH: the proof is pinned to the attested root of exactly the
@@ -4402,9 +4402,11 @@ fn status_object(
     obj.insert("networkMetering".into(), el.metering.as_str().into());
     // The early head (docs/how-it-works/early-head.md): null, or the newest
     // block the sync committee's gossiped signatures name, with its level
-    // (`oneSignature` / `halfCommittee`) and its signature count of 512.
-    // NEVER final and never the optimistic head above; older wrappers ignore
-    // the unknown key.
+    // (`oneSignature` / `halfCommittee` / `twoThirds`) and its signature count
+    // of 512. `verified` is true from two thirds on: the optimistic head's own
+    // bar, so the block counts as verified (owner's decision, 2026-12-09) and
+    // `eth_getProof` serves at it. NEVER final; older wrappers ignore the
+    // unknown key.
     obj.insert(
         "earlyHead".into(),
         match &el.early_head {
@@ -4412,6 +4414,7 @@ fn status_object(
                 "slot": h.slot,
                 "blockRoot": hex32(&h.block_root),
                 "level": h.level.as_str(),
+                "verified": h.level >= myotis_consensus::headvote::HeadLevel::TwoThirds,
                 "signatures": h.signatures,
                 "blockNumber": h.block_number,
                 "blockHash": hex32(&h.block_hash),
@@ -5281,6 +5284,7 @@ mod tests {
                 "slot": 15_831_232u64,
                 "blockRoot": hex32(&[0x5e; 32]),
                 "level": "halfCommittee",
+                "verified": false,
                 "signatures": 301,
                 "blockNumber": 26_590_936u64,
                 "blockHash": hex32(&[0xcb; 32]),

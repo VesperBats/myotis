@@ -57,6 +57,10 @@ pub const SYNC_COMMITTEE_SUBNET_COUNT: usize = 4;
 pub const SUBCOMMITTEE_SIZE: usize = SYNC_COMMITTEE_SIZE / SYNC_COMMITTEE_SUBNET_COUNT;
 /// The half-committee level: 256 of 512 positions.
 pub const HALF_COMMITTEE: usize = SYNC_COMMITTEE_SIZE / 2;
+/// The two-thirds level: 342 of 512 positions, the least `n` with
+/// `3n >= 2 * 512` — the participation the light client's own update rule
+/// needs for the optimistic head.
+pub const TWO_THIRDS: usize = (2 * SYNC_COMMITTEE_SIZE).div_ceil(3);
 /// Default BLS verifications per slot (~1 ms each) in EACH of the two pools:
 /// messages checked against a remembered key (the 512 of a slot, with room
 /// for a validator on several subnets), and the search placing the rest.
@@ -109,12 +113,19 @@ pub enum HeadLevel {
     OneSignature,
     /// At least [`HALF_COMMITTEE`] (256) committee positions signed it.
     HalfCommittee,
+    /// At least [`TWO_THIRDS`] (342) committee positions signed it: the bar
+    /// of the optimistic head, met by the individual messages instead of the
+    /// next block's aggregate. A block at this level counts as verified
+    /// (owner's decision, 2026-12-09), not final.
+    TwoThirds,
 }
 
 impl HeadLevel {
     /// The level `positions` signing committee positions reach, if any.
     pub fn of(positions: usize) -> Option<HeadLevel> {
-        if positions >= HALF_COMMITTEE {
+        if positions >= TWO_THIRDS {
+            Some(HeadLevel::TwoThirds)
+        } else if positions >= HALF_COMMITTEE {
             Some(HeadLevel::HalfCommittee)
         } else if positions >= 1 {
             Some(HeadLevel::OneSignature)
@@ -128,6 +139,7 @@ impl HeadLevel {
         match self {
             HeadLevel::OneSignature => "oneSignature",
             HeadLevel::HalfCommittee => "halfCommittee",
+            HeadLevel::TwoThirds => "twoThirds",
         }
     }
 
@@ -137,6 +149,7 @@ impl HeadLevel {
         match s {
             "oneSignature" | "one" | "1" => Some(HeadLevel::OneSignature),
             "halfCommittee" | "half" | "50%" => Some(HeadLevel::HalfCommittee),
+            "twoThirds" | "two-thirds" | "2/3" => Some(HeadLevel::TwoThirds),
             _ => None,
         }
     }
@@ -399,8 +412,11 @@ mod tests {
         assert_eq!(HeadLevel::of(1), Some(HeadLevel::OneSignature));
         assert_eq!(HeadLevel::of(255), Some(HeadLevel::OneSignature));
         assert_eq!(HeadLevel::of(256), Some(HeadLevel::HalfCommittee));
+        assert_eq!(HeadLevel::of(341), Some(HeadLevel::HalfCommittee));
+        assert_eq!(HeadLevel::of(342), Some(HeadLevel::TwoThirds));
+        assert!(HeadLevel::TwoThirds > HeadLevel::HalfCommittee);
         assert!(HeadLevel::HalfCommittee > HeadLevel::OneSignature);
-        for l in [HeadLevel::OneSignature, HeadLevel::HalfCommittee] {
+        for l in [HeadLevel::OneSignature, HeadLevel::HalfCommittee, HeadLevel::TwoThirds] {
             assert_eq!(HeadLevel::parse(l.as_str()), Some(l));
         }
         assert_eq!(HeadLevel::parse("half"), Some(HeadLevel::HalfCommittee));

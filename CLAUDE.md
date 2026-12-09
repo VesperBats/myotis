@@ -276,6 +276,12 @@ Full text, including the complete minSdk 29 JDK-API budget: `.claude/agent/platf
 
 - Peer trusted is never an option everything has to be cryptographically verified
 - The only trust anchors are sync committee signatures, the embedded pre-Merge historical hashes accumulator, the Bellatrix-era historical roots accumulator and the bundled checkpoint table
+- How the sync-committee anchor is met (owner's decision, 2026-12-09): a
+  block is verified once at least two thirds of the committee (342 of 512)
+  signed its root, whether in the next block's aggregate or as individually
+  verified gossiped messages (the early head, Rust engine). Fewer signatures
+  (one, or half) are status only and never serve a read. Scope and limits:
+  `.claude/agent/data-sources.md`.
 - The bundled checkpoint table (owner's decision D1, 2026-11-20), Rust engine:
   per network the hash of every 1024th block, pinned by keccak256, built by a
   `parentHash` walk down to the genesis hash; a block at or below its top is

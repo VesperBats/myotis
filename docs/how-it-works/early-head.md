@@ -1,8 +1,8 @@
 # The early head: the newest block, verified seconds into its slot
 
-Status: in the Rust engine, off by default. On with `myotis-rpcd --early-head
-one|half`, or `MYOTIS_EARLY_HEAD=one|half` in the environment of any host on the
-Rust engine (desktop, daemon). Not on mobile: it costs bandwidth and CPU a phone
+Status: in the Rust engine, off by default. On with `myotis-rpcd --early-head`,
+or `MYOTIS_EARLY_HEAD=on` in the environment of any host on the Rust engine
+(desktop, daemon). Not on mobile: it costs bandwidth and CPU a phone
 should not spend. Pre-Gloas networks only (mainnet, Gnosis, Chiado today);
 Sepolia, past its Gloas fork, does not run it.
 
@@ -30,18 +30,29 @@ The early head listens to those messages and to the `beacon_block` topic:
 3. **The level.** Once one valid signature names a candidate's root, the block
    and its execution payload header (state, receipts and transactions roots,
    number, hash, timestamp) are the early head at level `oneSignature`; once
-   256 of 512 positions do, at `halfCommittee`.
+   256 of 512 positions do, at `halfCommittee`; once 342 do, at `twoThirds`.
 
-| Level | What vouches for the block | Typical arrival |
-|---|---|---|
-| `oneSignature` | one sync-committee member, BLS-checked | ~2.5–4.5 s into the slot |
-| `halfCommittee` | 256 or more of the 512 committee positions | ~4.5–5 s |
-| optimistic head (unchanged) | the next block's aggregate, ≥ 2/3 (this client's rule) | ~13–16 s |
-| finalized (unchanged) | finality update | ~13 min |
+| Level | What vouches for the block | Measured (median / p90 into the slot) | Verified |
+|---|---|---|---|
+| `oneSignature` | one sync-committee member, BLS-checked | 1.8 s | no — status only |
+| `halfCommittee` | 256 or more of the 512 committee positions | 4.0 s / 5.9 s | no — status only |
+| `twoThirds` | 342 or more of the 512 positions: the ≥ 2/3 bar of the light client's own update rule | 4.6 s / 6.2 s | **yes** (owner's decision, 2026-12-09) |
+| optimistic head (unchanged) | the next block's aggregate, ≥ 2/3 | ~13–16 s | yes |
+| finalized (unchanged) | finality update | ~13 min | final |
 
-The times are protocol timing and published propagation figures; the
-`early head` log line (below) measures them. A first live run (mainnet,
-`myotis-rpcd --early-head half`, about 12 minutes from a cold start,
+**Two thirds is verified.** The aggregate in the next block that moves the
+optimistic head is made of exactly these messages: the same committee, the
+same signing root, the same ≥ 2/3 bar. Counting 342 individually verified
+signatures is the same evidence, only before it is aggregated, so a block at
+`twoThirds` counts as verified, as the optimistic head does (owner's decision,
+2026-12-09, recorded under *Trust* in `CLAUDE.md` and in
+`.claude/agent/data-sources.md`). The two lower levels are status signals and
+never serve a read.
+
+The `early head` log line (below) measures the times. The measured column is
+a 74-minute mainnet run on 2026-12-09 (366 slots; `halfCommittee` reached in
+329 of them, `twoThirds` in 306). A first, shorter live run (mainnet, about
+12 minutes from a cold start,
 2026-12-09) measured: the block arriving a median 1.7 s into its slot;
 `halfCommittee` reached from the 16th slot after start, once enough
 validators were placed, and from then on in every one of the 42 slots, a median 3.7 s
@@ -52,16 +63,17 @@ verifications (*Costs*).
 ## What it is not
 
 **Never final.** A sync-committee member that signs a root says it saw that
-block as the head; a reorg can still drop it. The level is reported with every
-early head, and a block becomes final only through the ordinary finality
-updates.
+block as the head; a reorg can still drop it — at `twoThirds` exactly as it can
+drop the optimistic head. The level is reported with every early head, and a
+block becomes final only through the ordinary finality updates.
 
-**Never the optimistic head.** The early head is kept apart
-(`ExecAnchor::set_early_head`): it does not move the optimistic head,
-`eth_blockNumber`, the finality, or the `stateRootMatch` window. `halfCommittee`
-is deliberately below the light client's own ≥ 2/3 rule for updates, so feeding
-it into the optimistic head would silently weaken every read; it is a separate,
-labelled head instead.
+**Not the optimistic head.** The early head is kept apart
+(`ExecAnchor::set_early_head`): it does not move the optimistic head, `latest`,
+`eth_blockNumber`, the finality, or the `stateRootMatch` window. The two lower
+levels are below the light client's ≥ 2/3 rule, so feeding them in would
+silently weaken every read. A `twoThirds` block meets the rule; it serves
+`eth_getProof` for its own number and hash, and moving `latest` to it is a
+possible follow-up, not part of this change.
 
 **One signature is one key.** One member out of 512 is cheap to corrupt
 compared with half the committee: `oneSignature` is a liveness signal more than
@@ -70,13 +82,14 @@ a safety one.
 ## Where it shows
 
 - **Status.** The engine's status JSON (`myotis_status` on myotis-rpcd) carries
-  `earlyHead`: `null`, or `{slot, blockRoot, level, signatures, blockNumber,
-  blockHash, stateRoot, receiptsRoot, transactionsRoot, timestamp, blockMs,
-  levelMs}`, the newest early head whatever its level. `blockMs` / `levelMs`
-  are milliseconds into the slot when the block arrived and the level was
+  `earlyHead`: `null`, or `{slot, blockRoot, level, verified, signatures,
+  blockNumber, blockHash, stateRoot, receiptsRoot, transactionsRoot,
+  timestamp, blockMs, levelMs}`, the newest early head whatever its level.
+  `verified` is true from `twoThirds` on. `blockMs` / `levelMs` are
+  milliseconds into the slot when the block arrived and the level was
   reached.
 - **`eth_getProof`.** A block above the optimistic head that is one of the
-  kept early heads at the configured level (`one` or `half`) answers for its
+  kept early heads at `twoThirds` answers for its
   own number and its own hash, at its state root, until the optimistic head
   reaches it. While two kept early heads carry the same number on different
   blocks (a fork across slots), neither answers. `latest` stays the optimistic

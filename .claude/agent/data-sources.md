@@ -9,6 +9,24 @@
 - The only trust anchors are sync committee signatures, the embedded
   pre-Merge historical hashes accumulator, the Bellatrix-era historical
   roots accumulator and the bundled checkpoint table (below)
+- **How the sync-committee anchor is met (owner's decision, 2026-12-09):** a
+  block is verified once at least two thirds of the current sync committee
+  (342 of 512 positions) signed its root. That is the light client's update
+  rule for the aggregate in the next block, and it holds equally for the
+  same committee's individually gossiped `SyncCommitteeMessage`s, each
+  BLS-verified against its committee key under the same signing root and
+  counted once per position (the early head, Rust engine,
+  docs/how-it-works/early-head.md). At two thirds the early head serves
+  `eth_getProof` for its own number and hash. Limits:
+  - **Below two thirds is never a read.** The `oneSignature` and
+    `halfCommittee` levels are status signals only, shown as unverified.
+  - **Verified, not final.** As with the optimistic head, a reorg can drop
+    the block; finality comes only from finality updates.
+  - **Not `latest`.** The early head does not move the optimistic head,
+    `latest`, `eth_blockNumber` or the `stateRootMatch` window; a block at two
+    thirds answers only when a request names it.
+  - **Two kept early heads on one number** (a fork across slots) serve
+    neither.
 - **One bounded exception to the two rules above (owner's decision,
   2026-09-25):** a seeded log history of a root-committing protocol is served
   on its publisher's word. The client's on-chain root check keeps forged

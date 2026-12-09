@@ -458,7 +458,8 @@ impl ExecAnchor {
 
     /// The `(number, state_root)` of the block `number` or `hash` names, if it
     /// is one of the kept early heads (the newest first), reached the
-    /// configured read level and is AHEAD of the optimistic head. So a client
+    /// configured read level (two thirds of the committee, as the engine
+    /// sets it) and is AHEAD of the optimistic head. So a client
     /// pinned to one early block keeps its proofs while later slots publish,
     /// until the optimistic head passes it. At or below the optimistic head the
     /// ordinary pin rules answer (`el::getproof`), from blocks attested by

@@ -288,12 +288,13 @@ pub struct ChainConfig {
     /// clones like [`Self::ws_policy`]: the libp2p host and discv5 count into
     /// it, and the engine host hands it to the EL reader.
     pub traffic: Arc<crate::traffic::TrafficMeter>,
-    /// The early head (`crate::early_head`): `None` (the default) leaves it
-    /// off — no gossip subscriptions, no extra peers. `Some(level)` runs it
-    /// and lets `eth_getProof` serve at an early head that reached `level`.
-    /// For hosts with a desktop's bandwidth; `MYOTIS_EARLY_HEAD=one|half`
-    /// sets it from the environment.
-    pub early_head: Option<myotis_consensus::headvote::HeadLevel>,
+    /// The early head (`crate::early_head`): `false` (the default) leaves it
+    /// off — no gossip subscriptions, no extra peers. `true` runs it, and lets
+    /// `eth_getProof` serve at an early head that two thirds of the committee
+    /// signed (`HeadLevel::TwoThirds`, the optimistic head's own bar; owner's
+    /// decision 2026-12-09). For hosts with a desktop's bandwidth;
+    /// `MYOTIS_EARLY_HEAD=on` sets it from the environment.
+    pub early_head: bool,
     /// The sync loop's hand-off of the light client's committees to the early
     /// head. Shared by the clones of one config.
     pub early_head_feed: Arc<crate::early_head::EarlyHeadFeed>,
@@ -369,19 +370,17 @@ impl ChainConfig {
         // own anchor, so the worst case is withholding, which surfaces as
         // `beaconNotSynced` rather than a wrong answer. Intended for testing a
         // candidate server; do not set it in a shipped configuration.
-        // `MYOTIS_EARLY_HEAD=one|half` — run the early head (see the
-        // `early_head` field); `off` or unset leaves it off.
+        // `MYOTIS_EARLY_HEAD=on` — run the early head (see the `early_head`
+        // field); `off` or unset leaves it off.
         if let Ok(v) = std::env::var("MYOTIS_EARLY_HEAD") {
             match v.as_str() {
-                "" | "off" | "0" => self.early_head = None,
-                other => match myotis_consensus::headvote::HeadLevel::parse(other) {
-                    Some(level) => {
-                        tracing::info!(level = level.as_str(), "MYOTIS_EARLY_HEAD set — early head on");
-                        self.early_head = Some(level);
-                    }
-                    None => tracing::warn!(value = other,
-                        "MYOTIS_EARLY_HEAD: not one of off|one|half — early head left off"),
-                },
+                "" | "off" | "0" | "false" => self.early_head = false,
+                "on" | "1" | "true" => {
+                    tracing::info!("MYOTIS_EARLY_HEAD set — early head on");
+                    self.early_head = true;
+                }
+                other => tracing::warn!(value = other,
+                    "MYOTIS_EARLY_HEAD: not one of on|off — early head left off"),
             }
         }
         if matches!(std::env::var("MYOTIS_CL_DISABLE_DISCV5").as_deref(), Ok("1") | Ok("true")) {
@@ -451,7 +450,7 @@ impl ChainConfig {
             ],
             traffic: crate::traffic::TrafficMeter::new(),
             cl_fork_watch: None,
-            early_head: None,
+            early_head: false,
             early_head_feed: Arc::default(),
         }
         .with_env_overrides()
@@ -528,7 +527,7 @@ impl ChainConfig {
             ],
             traffic: crate::traffic::TrafficMeter::new(),
             cl_fork_watch: None,
-            early_head: None,
+            early_head: false,
             early_head_feed: Arc::default(),
         }
         .with_env_overrides()
@@ -608,7 +607,7 @@ impl ChainConfig {
             ],
             traffic: crate::traffic::TrafficMeter::new(),
             cl_fork_watch: None,
-            early_head: None,
+            early_head: false,
             early_head_feed: Arc::default(),
         }
         .with_env_overrides()
@@ -683,7 +682,7 @@ impl ChainConfig {
             ],
             traffic: crate::traffic::TrafficMeter::new(),
             cl_fork_watch: None,
-            early_head: None,
+            early_head: false,
             early_head_feed: Arc::default(),
         }
         .with_env_overrides()
@@ -1547,9 +1546,9 @@ impl SyncHandle {
         // The early head reads Electra/Fulu blocks only: past Gloas it would
         // hold no topic, so it is refused at the start rather than run empty
         // (no gossip channel, eth2 gossip settings or peer top-up for nothing).
-        if config.early_head.is_some() && crate::early_head::topics_at(&config, config.wall_clock_epoch()).is_empty() {
+        if config.early_head && crate::early_head::topics_at(&config, config.wall_clock_epoch()).is_empty() {
             tracing::warn!(chain = config.name, "early head requested, but this chain is past Gloas, whose blocks it cannot read yet — left off");
-            config.early_head = None;
+            config.early_head = false;
         }
 
         // Local Status the responder serves pre-bootstrap: the trusted
@@ -1567,12 +1566,11 @@ impl SyncHandle {
         // The host feeds every peer Status to the CL fork watch (the same
         // instance discovery feeds ENRs to).
         // The early head's gossip channel, when it runs (`crate::early_head`).
-        let (gossip_tx, gossip_rx) = match config.early_head {
-            Some(_) => {
-                let (tx, rx) = mpsc::channel(crate::early_head::GOSSIP_QUEUE);
-                (Some(tx), Some(rx))
-            }
-            None => (None, None),
+        let (gossip_tx, gossip_rx) = if config.early_head {
+            let (tx, rx) = mpsc::channel(crate::early_head::GOSSIP_QUEUE);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
         };
         let client = reqresp::start_host_with(
             Arc::clone(&local_status),
@@ -1615,7 +1613,9 @@ impl SyncHandle {
         };
 
         let exec_anchor = Arc::new(ExecAnchor::new());
-        exec_anchor.set_early_reads(config.early_head);
+        // Proofs only at two thirds of the committee: the optimistic head's
+        // own bar (owner's decision 2026-12-09); the lower levels are status.
+        exec_anchor.set_early_reads(config.early_head.then_some(myotis_consensus::headvote::HeadLevel::TwoThirds));
         let mut tasks = Vec::new();
         if let Some(rx) = gossip_rx {
             tasks.push(crate::early_head::spawn(config.clone(), client.clone(), rx, Arc::clone(&exec_anchor)));
@@ -2885,7 +2885,7 @@ async fn run_sync(
         persist_snapshot(&config, &processor, &mut last_persisted_period);
         refresh_local_status(&config, &processor, &local_status);
         publish_status(&config, &client, &processor, &pool, &status_tx, &anchor, hunt.hunting).await;
-        if config.early_head.is_some() {
+        if config.early_head {
             top_up_gossip_peers(&client, &mut pool).await;
         }
 
@@ -4747,7 +4747,7 @@ async fn publish_status(
     hunting: bool,
 ) {
     let store = &processor.store;
-    if config.early_head.is_some() {
+    if config.early_head {
         config.early_head_feed.offer(store);
     }
     let state = feed_exec_anchor(

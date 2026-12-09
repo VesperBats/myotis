@@ -147,13 +147,14 @@ struct Args {
     /// Run the early head (docs/how-it-works/early-head.md): join the
     /// beacon_block and sync_committee gossip topics and verify the newest
     /// block by the sync committee's own signatures seconds into its slot.
-    /// LEVEL is what eth_getProof needs before it serves at that block's
-    /// state root: `one` (one signature) or `half` (256 of 512). Never final;
-    /// myotis_status reports it as `earlyHead`. Costs bandwidth (blocks and
-    /// ~512 signatures a slot) and CPU (one BLS check each). Off by default;
-    /// the same as MYOTIS_EARLY_HEAD in the environment.
-    #[arg(long, value_name = "LEVEL", value_parser = ["one", "half"])]
-    early_head: Option<String>,
+    /// Once two thirds of the committee (342 of 512) signed it, the block is
+    /// verified like the optimistic head, and eth_getProof serves at its state
+    /// root for its own number or hash. Never final; myotis_status reports it
+    /// as `earlyHead`. Costs bandwidth (blocks and ~512 signatures a slot) and
+    /// CPU (one BLS check each). Off by default; the same as
+    /// MYOTIS_EARLY_HEAD=on in the environment.
+    #[arg(long)]
+    early_head: bool,
 }
 
 impl Args {
@@ -170,8 +171,8 @@ fn main() {
     // The engine reads the early head from its environment when it builds a
     // network's config (`ChainConfig::with_env_overrides`); set here, before
     // any thread exists.
-    if let Some(level) = &args.early_head {
-        std::env::set_var("MYOTIS_EARLY_HEAD", level);
+    if args.early_head {
+        std::env::set_var("MYOTIS_EARLY_HEAD", "on");
     }
     if let Err(e) = run(args) {
         // The log drain only runs once the engine has started, so whatever
@@ -656,9 +657,9 @@ mod tests {
 
     #[test]
     fn the_early_head_is_off_unless_asked_for() {
-        assert_eq!(parse(&[]).early_head, None);
-        assert_eq!(parse(&["--early-head", "half"]).early_head.as_deref(), Some("half"));
-        assert!(Args::try_parse_from(["myotis-rpcd", "--early-head", "most"]).is_err());
+        assert!(!parse(&[]).early_head);
+        assert!(parse(&["--early-head"]).early_head);
+        assert!(Args::try_parse_from(["myotis-rpcd", "--early-head", "half"]).is_err());
     }
 
     #[test]
