@@ -348,3 +348,138 @@ fn a_filtered_page_holds_only_what_the_filter_keeps_and_is_still_full() {
         }
     }
 }
+
+/// [`Chunks`], with the first reads of some chunks failing (as many as `fails` holds for
+/// each): as a fresh node's "no usable peers yet" (`not_ready`), or as a read that timed out.
+struct Flaky<'a> {
+    chunks: &'a Chunks,
+    fails: std::sync::Mutex<HashMap<[u8; 32], u32>>,
+    not_ready: bool,
+}
+
+impl myotis_addr1::client::ChunkSource for Flaky<'_> {
+    fn chunk(
+        &self,
+        address: [u8; 32],
+        expect_missing: bool,
+    ) -> impl std::future::Future<Output = Result<Option<Vec<u8>>, myotis_addr1::client::SourceError>> + Send {
+        let fail = match self.fails.lock().unwrap().get_mut(&address) {
+            Some(left) if *left > 0 => {
+                *left -= 1;
+                true
+            }
+            _ => false,
+        };
+        let got = self.chunks.chunk(address, expect_missing);
+        let not_ready = self.not_ready;
+        async move {
+            use myotis_addr1::client::SourceError;
+            if fail {
+                return Err(if not_ready {
+                    SourceError::NotReady("no BZZ peers available".into())
+                } else {
+                    SourceError::Transient("Swarm read timed out".into())
+                });
+            }
+            got.await
+        }
+    }
+}
+
+/// Counts the waits; lets `allow` of them happen.
+struct Waits {
+    asked: std::sync::Mutex<Vec<u32>>,
+    allow: usize,
+}
+
+impl myotis_addr1::client::Pause for Waits {
+    fn pause(&self, attempt: u32) -> impl std::future::Future<Output = bool> + Send {
+        let mut asked = self.asked.lock().unwrap();
+        asked.push(attempt);
+        let ok = asked.len() <= self.allow;
+        async move { ok }
+    }
+}
+
+#[test]
+fn a_slice_whose_node_was_not_ready_is_read_again_before_it_is_a_gap() {
+    use myotis_addr1::client::{ChunkSource as _, Filter, Index};
+    let chunks = Chunks::new();
+    let owner: [u8; 20] = unhex(OWNER).try_into().unwrap();
+    let head = {
+        let index = Index::new(&chunks, CHAIN, owner);
+        let origin = block_on(index.origin()).unwrap();
+        block_on(index.head(&origin, 0)).unwrap().1
+    };
+    // The oldest slice's descriptor: read last, as on Swarm mainnet when the node was fresh.
+    let slices = slices_to_read(&head, None).unwrap().slices;
+    assert!(slices.len() >= 2, "the fixture covers more than one slice");
+    let descriptor = |s: &(u8, u32)| soc_address(&slice_id(CHAIN, s.0, s.1), &owner);
+    let (newest, target) = (descriptor(&slices[0]), descriptor(slices.last().unwrap()));
+    assert!(block_on(chunks.chunk(target, false)).unwrap().is_some());
+    let (address, want) = expected().into_iter().next().unwrap();
+    let all: Vec<Entry> = want.iter().rev().copied().collect();
+    let failing = |fails: &[([u8; 32], u32)]| Flaky {
+        chunks: &chunks,
+        fails: std::sync::Mutex::new(fails.iter().copied().collect()),
+        not_ready: true,
+    };
+    let flaky = |fails| failing(&[(target, fails)]);
+    let waits = |allow| Waits { asked: Default::default(), allow };
+
+    // Two failures: read on the third attempt, no gap.
+    let source = flaky(2);
+    let w = waits(usize::MAX);
+    let page = block_on(Index::new(&source, CHAIN, owner).page_retrying(&head, &address, None, 10_000, &Filter::default(), &w)).unwrap();
+    assert_eq!((page.entries.clone(), page.gaps.len()), (all.clone(), 0));
+    assert_eq!(*w.asked.lock().unwrap(), vec![1, 2]);
+
+    // More failures than `pause` waits for: a gap once it gives up.
+    let source = flaky(10);
+    let w = waits(3);
+    let page = block_on(Index::new(&source, CHAIN, owner).page_retrying(&head, &address, None, 10_000, &Filter::default(), &w)).unwrap();
+    assert_eq!(page.gaps.len(), 1);
+    assert_eq!(*w.asked.lock().unwrap(), vec![1, 2, 3, 4]);
+
+    // The budget is the page's: a second slice's retry is the page's second, not a new first.
+    let source = failing(&[(newest, 1), (target, 1)]);
+    let w = waits(usize::MAX);
+    let page = block_on(Index::new(&source, CHAIN, owner).page_retrying(&head, &address, None, 10_000, &Filter::default(), &w)).unwrap();
+    assert_eq!((page.entries.clone(), page.gaps.len()), (all.clone(), 0));
+    assert_eq!(*w.asked.lock().unwrap(), vec![1, 2]);
+
+    // Once `pause` gave up, a later slice the node is not ready for is a gap with no wait.
+    let source = failing(&[(newest, 5), (target, 5)]);
+    let w = waits(1);
+    let page = block_on(Index::new(&source, CHAIN, owner).page_retrying(&head, &address, None, 10_000, &Filter::default(), &w)).unwrap();
+    assert_eq!(page.gaps.len(), 2);
+    assert_eq!(*w.asked.lock().unwrap(), vec![1, 2]);
+
+    // No time left for a wait: a gap at once.
+    let source = flaky(1);
+    let w = waits(0);
+    let page = block_on(Index::new(&source, CHAIN, owner).page_retrying(&head, &address, None, 10_000, &Filter::default(), &w)).unwrap();
+    assert_eq!(page.gaps.len(), 1);
+    assert_eq!(*w.asked.lock().unwrap(), vec![1]);
+
+    // `page` itself never retries.
+    let source = flaky(1);
+    let page = block_on(Index::new(&source, CHAIN, owner).page(&head, &address, None, 10_000, &Filter::default())).unwrap();
+    assert_eq!(page.gaps.len(), 1);
+
+    // A read that failed otherwise (a timeout, which may have taken the read's whole time) is
+    // not asked again: a gap, no wait.
+    let source = Flaky { not_ready: false, ..flaky(1) };
+    let w = waits(usize::MAX);
+    let page = block_on(Index::new(&source, CHAIN, owner).page_retrying(&head, &address, None, 10_000, &Filter::default(), &w)).unwrap();
+    assert_eq!(page.gaps.len(), 1);
+    assert!(w.asked.lock().unwrap().is_empty());
+
+    // A chunk peers answered as missing is not asked again: a gap, no wait.
+    let mut withheld = Chunks::new();
+    withheld.0.remove(&target);
+    let w = waits(usize::MAX);
+    let page = block_on(Index::new(&withheld, CHAIN, owner).page_retrying(&head, &address, None, 10_000, &Filter::default(), &w)).unwrap();
+    assert_eq!(page.gaps.len(), 1);
+    assert!(w.asked.lock().unwrap().is_empty());
+}
