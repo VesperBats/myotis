@@ -945,7 +945,7 @@ mod tests {
         Entry { block, slot, roles }
     }
 
-    // Known answers of eth2swarm's layout.rs (`known_bytes`, commit a1b3923).
+    // Known answers of eth2swarm's layout.rs (`known_bytes`, commit a1b3923; unchanged at 379cf0c).
     const BUCKET_HEX: &str = "453253010501000000030000000200000000021111111111111111040001018201ac021822222222222222228d01abababababababababababababababababababababababababababababababab";
     const SPILL_HEX: &str = "000300001388000240000901640040";
     const SLICE_HEX: &str = "4532530104000000400100000003000000000000018000000000000001ffcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd00000003000000020000000000000048efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefdf";

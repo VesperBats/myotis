@@ -156,9 +156,12 @@
   2026-11-19, the tracer bullet of docs/ideas/address-history-plan.md).** The
   Rust engine MAY read the published addr1 address index from Swarm, and
   nothing else from it. The format is eth2swarm's `docs/address-index.md` at
-  commit `a1b3923` (https://github.com/biafra23/eth2swarm, branch
-  `feature/address-index`); a later revision of the format needs this rule
-  read again, it is not covered by it automatically.
+  commit `379cf0c` (https://github.com/VesperBats/eth2swarm, branch
+  `feature/explorer-week`), the revision the live Swarm-mainnet index is
+  written by (re-pinned from `a1b3923`, owner's decision, 2026-12-09: the
+  record encodings and their known answers are unchanged between the two); a
+  later revision of the format needs this rule read again, it is not covered
+  by it automatically.
   - **The reader is an embedded Swarm light node**: `ant`
     (https://github.com/freedom-hq/ant), linked into the engine, which reaches
     Swarm over libp2p. In production never a separate Swarm process or a local
@@ -216,9 +219,13 @@
     rests on its publisher's; the answer says which block range rests on
     which importer key and names every range nobody covered as a gap, never a
     shorter list.
-  - **Whose index**: for this first version the importer key is configured at
-    runtime by the user (an experimental setting, labelled as trusting that
-    importer), not pinned in a release; a pinned key, a key rotation and what
+  - **Whose index**: the importer key is configured at runtime by the user (an
+    experimental setting, labelled as trusting that importer). One key ships
+    as a default: the live Swarm-mainnet index's,
+    `0xf234bf24d08b794704a2ef11d60ffe967a904d16`, for chain 1, used by the
+    balance watch's gap search until the user names another key or turns it
+    off (owner's decision, 2026-12-09); no other network has one. A key
+    rotation and what
     follows a contradicted entry beyond showing it (stop trusting the key,
     warn, report) are open (D3/D4 of the plan).
 
@@ -238,8 +245,9 @@
       address history which of the unscanned blocks name the address, and read
       those blocks (at most 16 per change, newest first). Every cause it shows
       comes from the block's own verified body or receipts, exactly as a
-      scanned block's; an internal-call (`TRACE`) appearance is shown as
-      unverified. The change's text is the field that says what rests on the
+      scanned block's; internal-call (`TRACE`) appearances are not asked for
+      and never shown, as no block data can confirm one (owner's decision,
+      2026-12-09). The change's text is the field that says what rests on the
       importer: the range it searched, every range the index did not cover
       (not searched), and that the index naming every block rests on its
       importer. Engine reads stay as above.

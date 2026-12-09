@@ -657,7 +657,9 @@ interface Settings {
      * the balance watch searches on [network] for the blocks its scan does not reach; "" for
      * none (the default: no index search). An experimental TRUST setting: a cause the search
      * finds is verified against the block's own data, but that the index names every block
-     * rests on its importer. No default key ships. Stored lowercase, `0x` + 40 hex digits.
+     * rests on its importer. Until the user sets one, [BalanceWatch.defaultAddressIndexImporter]
+     * (the live index's key on mainnet); a key the user cleared stays "". Stored lowercase,
+     * `0x` + 40 hex digits.
      */
     fun addressIndexImporter(network: String): String = ""
     fun setAddressIndexImporter(network: String, key: String) {}

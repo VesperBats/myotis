@@ -181,22 +181,24 @@ directly. The texts say so.
 ## Searching the gap through the address index
 
 A scan that stopped short of the old observation (**partial**, or **unavailable**) leaves
-blocks unsearched, often most of them after an hourly background gap. When the user named an
-importer key for the network (Watch tab → *Address index*), the check then asks the addr1
+blocks unsearched, often most of them after an hourly background gap. When there is an
+importer key for the network (Watch tab → *Address index*; on mainnet the live index's key by
+default, below), the check then asks the addr1
 address index on Swarm (docs/guides/address-history.md) which of those blocks name the
 address, and checks each named block itself (`BalanceWatch.indexSearch`):
 
 - **The range** is the blocks after the old observation that the scan did not reach.
-- **The roles** asked for: `from`, `to`, `block` and `trace` for the native currency;
+- **The roles** asked for: `from`, `to` and `block` for the native currency;
   `topic` for a token, which covers a `Transfer`'s from or to and a wrapped token's
   `Deposit`/`Withdrawal`, also when someone else sent the transaction — a permit pull by a
   relayer names the address only in log topics.
 - **The check** of a named block is the scan's own: its verified block body, or its verified
   receipts for a token. So a cause found this way is as verified as a scanned one. At most
   16 named blocks per change are read, newest first (`MAX_INDEX_BLOCKS`).
-- **Internal calls.** An appearance only as `trace` (the address in no transaction's from or
-  to, and not the fee recipient) cannot be checked against block data. It is shown as
-  *unverified*, with its transaction hash from the verified block, at most 5 per change.
+- **Internal calls are not searched.** An appearance only as `trace` (the address in no
+  transaction's from or to, and not the fee recipient) cannot be checked against block data,
+  and only verified causes are shown (owner's decision, 2026-12-09), so `trace` is not asked
+  for. A change made by an internal call alone stays without a named cause.
 - **What rests on the importer:** only that the index named every block. The texts say so.
 - **What the index does not cover** (blocks before its start, or a slice Swarm did not
   deliver: the page's `headGap`, `tailGap` and `gaps`) is named in the text as not searched.
@@ -208,8 +210,13 @@ routing on, or an engine without the Swarm reader all make the engine refuse (`-
 refusal means "no search", never "nothing found".
 
 **Privacy.** The bucket lookups tell the Swarm nodes the reader asks roughly which addresses
-the watch follows (the address index's *Some privacy*). The setting's text says so, and no
-key ships: the user picks the publisher they trust. Android stores it per network
+the watch follows (the address index's *Some privacy*). The setting's text says so.
+
+**The default key.** On mainnet the search uses the live Swarm-mainnet index by default,
+importer `0xf234bf24d08b794704a2ef11d60ffe967a904d16` (the index the explorer on Swarm reads;
+`BalanceWatch.defaultAddressIndexImporter`, owner's decision, 2026-12-09), until the user names
+another key or turns it off; a cleared key stays off. No other network has a default. Android
+stores the setting per network
 (`watch.addressIndex.importer.<net>`) and pushes all of them to the engine as one
 `{"importers": {chainId: key}}` setting (`NodeService.applyAddressIndex`), at each network's
 start and when the Watch tab saves one. The desktop app has no field for it yet.

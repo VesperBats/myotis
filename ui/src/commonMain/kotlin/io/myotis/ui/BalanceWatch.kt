@@ -140,11 +140,6 @@ enum class WatchSearch {
 /** A block range, both ends included. */
 data class WatchBlockRange(val fromBlock: Long, val toBlock: Long)
 
-/** An appearance the address index names that no verified block data can confirm: the
- *  address in an internal call ([BalanceWatch.ROLE_TRACE] only) of transaction [txHash] (null
- *  when its block could not be read) in block [blockNumber]. Shown as unverified. */
-data class WatchIndexHit(val blockNumber: Long, val txHash: String?)
-
 /** How a change's address-index search went. */
 enum class WatchIndexOutcome {
     /** The index answered; [WatchIndexSearch.uncovered] names what it does not cover. */
@@ -170,15 +165,12 @@ data class WatchIndexSearch(
     val uncovered: List<WatchBlockRange> = emptyList(),
     /** Blocks the index named for the address in the range (a lower bound when [more]). */
     val candidates: Int = 0,
-    /** Of them, the newest ones examined: checked against their verified block or receipts,
-     *  or kept as [unverified] internal calls. */
+    /** Of them, the newest ones checked against their verified block or receipts. */
     val checked: Int = 0,
     /** Of the examined ones, those whose verified block or receipts could not be read. */
     val failed: Int = 0,
     /** The index named more blocks than one check reads ([BalanceWatch.MAX_INDEX_BLOCKS]). */
     val more: Boolean = false,
-    /** Internal-call appearances no block data confirms, newest first. */
-    val unverified: List<WatchIndexHit> = emptyList(),
 )
 
 /** A verified balance change of a watched address. */
@@ -292,23 +284,34 @@ object BalanceWatch {
      *  bound it: a cold start of the embedded Swarm node alone takes ~10 s. */
     internal val INDEX_TIMEOUT: Duration = 60.seconds
 
-    /** Unverified internal-call appearances one search names at most; their blocks are among
-     *  the [MAX_INDEX_BLOCKS] read. */
-    internal const val MAX_INDEX_HITS: Int = 5
-
     /** Index entries one search asks for (the engine's page limit is 500). */
     internal const val INDEX_PAGE_LIMIT: Int = 200
+
+    /**
+     * The importer key of the live Swarm-mainnet addr1 index of Ethereum mainnet (chain 1),
+     * the one the explorer on Swarm reads: the balance watch's default on mainnet (owner's
+     * decision, 2026-12-09), until the user names another key or turns the search off. Its
+     * publisher is trusted for completeness only; every cause it leads to is verified against
+     * the block's own data.
+     */
+    const val MAINNET_ADDRESS_INDEX_IMPORTER: String = "0xf234bf24d08b794704a2ef11d60ffe967a904d16"
+
+    /** The importer key the watch searches on [network] when the user has set none: the live
+     *  mainnet index's on mainnet, none elsewhere (""). Lowercase, as the setting stores it. */
+    @JvmStatic
+    fun defaultAddressIndexImporter(network: String): String =
+        if (network == "mainnet") MAINNET_ADDRESS_INDEX_IMPORTER else ""
 
     /** The addr1 roles a search asks for, as the engine names them. */
     const val ROLE_FROM: String = "from"
     const val ROLE_TO: String = "to"
     const val ROLE_TOPIC: String = "topic"
-    const val ROLE_TRACE: String = "trace"
     const val ROLE_BLOCK: String = "block"
 
-    /** A native change's search: transactions from or to the address, the block's fee
-     *  recipient, and internal calls (TRACE: shown unverified). */
-    internal val NATIVE_INDEX_ROLES = listOf(ROLE_FROM, ROLE_TO, ROLE_BLOCK, ROLE_TRACE)
+    /** A native change's search: transactions from or to the address, and the block's fee
+     *  recipient. Not internal calls (`trace`): no verified block data can confirm one, and
+     *  only verified causes are shown (owner's decision, 2026-12-09). */
+    internal val NATIVE_INDEX_ROLES = listOf(ROLE_FROM, ROLE_TO, ROLE_BLOCK)
 
     /** A token change's search: the address in a log topic — a `Transfer`'s from or to,
      *  a wrapped token's `Deposit`/`Withdrawal`. */
@@ -533,10 +536,6 @@ object BalanceWatch {
             checked = x.long("checked")?.toInt() ?: 0,
             failed = x.long("failed")?.toInt() ?: 0,
             more = (x["more"] as? JsonPrimitive)?.content == "true",
-            unverified = (x["unverified"] as? JsonArray)?.mapNotNull { el ->
-                val h = el as? JsonObject ?: return@mapNotNull null
-                WatchIndexHit(h.long("block") ?: return@mapNotNull null, h.str("tx"))
-            } ?: emptyList(),
         )
     }
 
@@ -551,9 +550,6 @@ object BalanceWatch {
         put("checked", i.checked)
         put("failed", i.failed)
         put("more", i.more)
-        put("unverified", buildJsonArray {
-            i.unverified.forEach { h -> add(buildJsonObject { put("block", h.blockNumber); h.txHash?.let { put("tx", it) } }) }
-        })
     }
 
     /**
@@ -676,7 +672,6 @@ object BalanceWatch {
                     reader, e.address, old.blockNumber, r.blockNumber, maxScanBlocks, search, scannedFrom,
                     NATIVE_INDEX_ROLES, nativeOutOfTime, { nativeBudget - started.elapsedNow() }, pages,
                     inBlock = { b -> sliceOf(b)?.let { causesIn(it, e.address, b) } },
-                    txHashAt = { b, i -> sliceOf(b)?.hashes?.getOrNull(i) },
                 )
                 found += WatchChange(
                     address = e.address, label = e.label,
@@ -754,7 +749,6 @@ object BalanceWatch {
                         else reader.receipts(b)?.let { tokenLogs(it, tokenKeys, watched) }.also { receipts[b] = it }
                         logs?.let { transfersIn(it, e.address, t, b) }
                     },
-                    txHashAt = { _, _ -> null }, // a topic appearance is checked in the receipts
                 )
                 found += WatchChange(
                     address = e.address, label = e.label,
@@ -860,10 +854,7 @@ object BalanceWatch {
      * up to [newBlock] when it scanned none. The index names the blocks the address appears in
      * with one of [roles]; the newest [MAX_INDEX_BLOCKS] of them are read through [inBlock],
      * the scan's own per-block check (a verified block or its verified receipts), so a cause
-     * found here is as verified as a scanned one. An appearance only in an internal call
-     * ([ROLE_TRACE], the address in no transaction's from or to and not the fee recipient)
-     * cannot be checked that way: it is kept as an unverified [WatchIndexHit], its transaction
-     * hash from the verified block ([txHashAt], by transaction index).
+     * found here is as verified as a scanned one.
      */
     private suspend fun indexSearch(
         reader: WatchReader,
@@ -878,7 +869,6 @@ object BalanceWatch {
         remaining: () -> Duration,
         pages: MutableMap<String, String?>,
         inBlock: suspend (Long) -> List<WatchCause>?,
-        txHashAt: suspend (Long, Int) -> String?,
     ): Pair<WatchIndexSearch, List<WatchCause>>? {
         if (maxScanBlocks <= 0 || search == WatchSearch.COMPLETE || search == WatchSearch.NONE) return null
         val from = oldBlock + 1
@@ -915,46 +905,25 @@ object BalanceWatch {
         }
         // Newest first; a block's roles merged across its entries.
         val byBlock = page.entries.groupBy { it.block }.entries.sortedByDescending { it.key }.associate { it.key to it.value }
-        val checkable = setOf(ROLE_FROM, ROLE_TO, ROLE_BLOCK, ROLE_TOPIC)
         val causes = ArrayList<WatchCause>()
-        val traceOnly = ArrayList<IndexEntry>()
         var failed = 0
         var read = 0
-        for ((b, es) in byBlock) {
+        for (b in byBlock.keys) {
             if (read >= MAX_INDEX_BLOCKS || outOfTime()) break
             read++
-            if (es.any { e -> e.roles.any { it in checkable } }) {
-                val got = try {
-                    inBlock(b)
-                } catch (c: CancellationException) {
-                    throw c
-                } catch (_: Throwable) {
-                    null
-                }
-                if (got == null) failed++ else causes += got
-            }
-            // Internal calls: the entries whose transaction the block check did not name.
-            traceOnly += es.filter { e -> ROLE_TRACE in e.roles && e.roles.none { it in checkable } && e.slot > 0 }
-        }
-        val named = causes.mapNotNullTo(HashSet()) { it.txHash?.lowercase() }
-        val hits = ArrayList<WatchIndexHit>()
-        for (e in traceOnly.take(MAX_INDEX_HITS)) {
-            if (outOfTime()) break
-            val hash = try {
-                txHashAt(e.block, (e.slot - 1).toInt())
+            val got = try {
+                inBlock(b)
             } catch (c: CancellationException) {
                 throw c
             } catch (_: Throwable) {
                 null
             }
-            if (hash != null && hash.lowercase() in named) continue
-            hits += WatchIndexHit(e.block, hash)
+            if (got == null) failed++ else causes += got
         }
         return WatchIndexSearch(
             WatchIndexOutcome.SEARCHED, from, to, page.uncovered,
             candidates = byBlock.size, checked = read, failed = failed,
             more = page.more || byBlock.size > read,
-            unverified = hits.distinct(),
         ) to causes
     }
 
@@ -1027,7 +996,7 @@ object BalanceWatch {
 
     /** What a block holds for a set of addresses: its fee recipient and the transactions
      *  from or to any of them, in block order. */
-    internal data class BlockSlice(val miner: String?, val txs: List<BlockTx>, val hashes: List<String?> = emptyList())
+    internal data class BlockSlice(val miner: String?, val txs: List<BlockTx>)
 
     /**
      * Block [blockJson] — `eth_getBlockByNumber` JSON with full transactions, verified
@@ -1041,15 +1010,13 @@ object BalanceWatch {
         val o = runCatching { json.parseToJsonElement(blockJson) as? JsonObject }.getOrNull() ?: return null
         val txs = o["transactions"] as? JsonArray ?: return null
         val out = ArrayList<BlockTx>()
-        val hashes = ArrayList<String?>(txs.size)
         for (el in txs) {
             val tx = el as? JsonObject ?: return null // hashes only: cannot tell who sent what
             val from = tx.str("from")?.lowercase()
             val to = tx.str("to")?.lowercase()
-            hashes += tx.str("hash")
             if (from in addresses || to in addresses) out += BlockTx(tx.str("hash"), from, to, tx.str("value"))
         }
-        return BlockSlice(o.str("miner")?.lowercase(), out, hashes)
+        return BlockSlice(o.str("miner")?.lowercase(), out)
     }
 
     /**
@@ -1232,8 +1199,8 @@ object BalanceWatch {
     /**
      * What the address-index search of [c]'s gap did, or "" when none ran: the blocks it
      * searched and those it could not (not covered by the index, or not delivered by Swarm),
-     * how many blocks it named and checked, the internal calls only the index names (shown as
-     * unverified), and that its completeness rests on the index's publisher.
+     * how many blocks it named and checked, and that its completeness rests on the index's
+     * publisher.
      */
     @JvmStatic
     fun indexSummary(c: WatchChange): String {
@@ -1265,13 +1232,6 @@ object BalanceWatch {
                     if (i.failed > 0) append(", ${i.failed} of them not verified")
                     append(".")
                 }
-            }
-            if (i.unverified.isNotEmpty()) {
-                append(" Internal call, unverified (the index's word only): ")
-                append(i.unverified.joinToString("; ") { h ->
-                    (h.txHash?.let { "tx ${shortHash(it)}, " } ?: "") + "block ${grouped(h.blockNumber)}"
-                })
-                append(".")
             }
             if (uncoveredBlocks < i.toBlock - i.fromBlock + 1) {
                 append(" That it names every such block rests on the index's publisher.")

@@ -343,10 +343,14 @@ public final class NodeService extends Service {
     };
 
     /** The importer key of the addr1 address index the balance watch searches on a network
-     *  ({@code io.myotis.ui.Settings#addressIndexImporter}); "" for none, the default — no
-     *  key ships. Edited on the Watch tab; pushed by {@link #applyAddressIndex}. */
+     *  ({@code io.myotis.ui.Settings#addressIndexImporter}); "" for none. Until the user sets
+     *  one, {@code BalanceWatch.defaultAddressIndexImporter}: the live index's key on mainnet,
+     *  none elsewhere. A key the user cleared is stored as "" and stays off. Edited on the
+     *  Watch tab; pushed by {@link #applyAddressIndex}. */
     public static String addressIndexImporter(android.content.Context c, String network) {
-        return prefs(c).getString(K_ADDRESS_INDEX_PREFIX + canonicalNetwork(network), "");
+        String net = canonicalNetwork(network);
+        return prefs(c).getString(K_ADDRESS_INDEX_PREFIX + net,
+                io.myotis.ui.BalanceWatch.defaultAddressIndexImporter(net));
     }
 
     public static void setAddressIndexImporter(android.content.Context c, String network, String key) {

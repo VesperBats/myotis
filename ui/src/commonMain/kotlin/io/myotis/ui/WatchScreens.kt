@@ -252,7 +252,9 @@ internal fun WatchTab(
 
 /**
  * The importer key of the addr1 address index the watch searches on [network] when a change's
- * gap is wider than its block scan. No key ships: the user names the publisher they trust.
+ * gap is wider than its block scan. On mainnet the live index's key is the default
+ * ([BalanceWatch.defaultAddressIndexImporter]); the user may name another publisher they trust,
+ * or turn the search off.
  */
 @Composable
 private fun AddressIndexSection(controller: NodeController, settings: Settings, network: String) {
@@ -262,6 +264,7 @@ private fun AddressIndexSection(controller: NodeController, settings: Settings, 
     var message by remember(network) { mutableStateOf<String?>(null) }
     var isError by remember(network) { mutableStateOf(false) }
     var saving by remember(network) { mutableStateOf(false) }
+    val default = BalanceWatch.defaultAddressIndexImporter(network)
     fun save(value: String) {
         val v = value.trim()
         if (v.isNotEmpty() && BalanceWatch.normalizeAddress(v) == null) {
@@ -304,9 +307,10 @@ private fun AddressIndexSection(controller: NodeController, settings: Settings, 
     Text(
         "When a balance changed over more blocks than the check scans, Myotis can ask the addr1 " +
             "address index on Swarm which of those blocks name the address, and check each of them " +
-            "against the block's own verified data. Enter the importer key — the address that signs " +
-            "the index — of a publisher you trust: whether the index names every block rests on it. " +
-            "Leave it empty to search the newest blocks only.",
+            "against the block's own verified data. The importer key is the address that signs the " +
+            "index: whether the index names every block rests on its publisher. " +
+            (if (default.isNotEmpty()) "The default is the live mainnet index the explorer on Swarm reads. " else "") +
+            "Enter another publisher's key, or turn it off to search the newest blocks only.",
         style = MaterialTheme.typography.bodySmall,
     )
     Text(
@@ -333,6 +337,10 @@ private fun AddressIndexSection(controller: NodeController, settings: Settings, 
         if (stored.isNotEmpty()) {
             Spacer(Modifier.width(8.dp))
             TextButton(onClick = { save("") }, enabled = !saving) { Text("Turn off") }
+        }
+        if (default.isNotEmpty() && stored != default) {
+            Spacer(Modifier.width(8.dp))
+            TextButton(onClick = { save(default) }, enabled = !saving) { Text("Use the default") }
         }
     }
     message?.let {

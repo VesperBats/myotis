@@ -190,35 +190,44 @@ class BalanceWatchIndexTest {
     private val bob = "0x" + "b2".repeat(20)
 
     @Test
-    fun aNativeChangeIsCheckedInTheNamedBlocksAndAnInternalCallIsShownUnverified() = runBlocking {
+    fun aNativeChangeIsCheckedInTheNamedBlocksAndNoInternalCallIsAskedFor() = runBlocking {
         val r = IndexReader(null).apply {
             balances[alice] = account(alice, "7", block = 1_000, nonce = 1)
             for (b in 937L..1_000L) blocks[b] = blockJson(b)
-            // Block 500: alice sent 2 wei to bob. Block 700: an internal call only (tx #1).
+            // Block 500: alice sent 2 wei to bob.
             blocks[500] = blockJson(500, tx("0x" + "50".repeat(32), alice, bob, "0x2"))
-            blocks[700] = blockJson(700, tx("0x" + "70".repeat(32), bob, bob, "0x0"), tx("0x" + "71".repeat(32), bob, "0x" + "cc".repeat(20), "0x0"))
             pageFor = { from, to ->
                 """{"coveredFrom":0,"coveredTo":2000,"headGap":null,"tailGap":null,"gaps":[],
                    "fromBlock":$from,"toBlock":$to,"entries":[
-                     {"block":700,"slot":2,"roles":["trace"]},
                      {"block":500,"slot":1,"roles":["from","trace"]}],"next":null}"""
             }
         }
         val state = WatchState(addresses = mapOf(alice to WatchAddressState(WatchSeen("9", 0, 100, -1, 0))))
         val c = BalanceWatch.check(listOf(WatchEntry(alice, "")), state, r, nowMs = 9).changes.single()
         val asked = Json.parseToJsonElement(r.historyAsks.single().second) as JsonObject
+        // Internal calls (`trace`) are not asked for: no verified block data could confirm one,
+        // and only verified causes are shown.
         assertEquals(
-            listOf("from", "to", "block", "trace"),
+            listOf("from", "to", "block"),
             (asked["roles"] as JsonArray).map { (it as JsonPrimitive).content },
         )
         assertEquals(listOf(WatchCause(WatchCauseKind.SENT, 500, "0x" + "50".repeat(32), bob, "2")), c.causes)
         val i = c.index!!
-        assertEquals(2, i.candidates)
-        assertEquals(2, i.checked) // block 700 examined for its internal call only
-        assertEquals(listOf(WatchIndexHit(700, "0x" + "71".repeat(32))), i.unverified)
+        assertEquals(1, i.candidates)
+        assertEquals(1, i.checked)
         val text = BalanceWatch.causeSummary(c, "ETH")
-        assertTrue(text, text.contains("Address index (Swarm): searched blocks 101–936; it names 2 blocks."))
-        assertTrue(text, text.contains("Internal call, unverified (the index's word only): tx 0x7171…7171, block 700."))
+        assertTrue(text, text.contains("Address index (Swarm): searched blocks 101–936; it names 1 block."))
+        assertFalse(text, text.contains("Internal call"))
+    }
+
+    @Test
+    fun mainnetDefaultsToTheLiveIndexAndNoOtherNetworkHasADefault() {
+        val key = BalanceWatch.defaultAddressIndexImporter("mainnet")
+        assertEquals("0xf234bf24d08b794704a2ef11d60ffe967a904d16", key)
+        // Stored as the setting stores a key: lowercase, and one the Watch tab's save accepts.
+        assertEquals(key, BalanceWatch.normalizeAddress(key))
+        assertTrue(Eip55.isValid(key))
+        for (net in listOf("sepolia", "gnosis", "chiado")) assertEquals("", BalanceWatch.defaultAddressIndexImporter(net))
     }
 
     @Test
