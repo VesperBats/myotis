@@ -28,7 +28,9 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
+use crate::early_head::EarlyHead;
 use crate::el::eth::messages::VerifiedHeader;
+use myotis_consensus::headvote::HeadLevel;
 
 /// Window cap (twin of `BeaconSyncState.MAX_KNOWN_ROOTS`), matching
 /// `MAX_HEADER_CHAIN_GAP` so the fast-path window and the header-chain bound
@@ -156,7 +158,17 @@ struct Inner {
     pending_finalized: Option<(u64, [u8; 32])>,
     /// The optimistic twin of `pending_finalized`.
     pending_optimistic: Option<(u64, [u8; 32])>,
+    /// The early heads (`crate::early_head`), the best block of each of the
+    /// last [`EARLY_HEADS`] slots, oldest first. Never final, never the
+    /// optimistic head: a separate, labelled head.
+    early_heads: VecDeque<EarlyHead>,
+    /// The level an early head must reach before `eth_getProof` serves at its
+    /// state root ([`ExecAnchor::early_proof_target`]); `None`: never.
+    early_reads: Option<HeadLevel>,
 }
+
+/// How many slots of early heads [`ExecAnchor`] keeps.
+pub const EARLY_HEADS: usize = 8;
 
 /// Shared, mutable execution anchor. Cloneable handle over one `Mutex` — the
 /// CL loop writes, the EL query path reads (both off their own threads).
@@ -210,7 +222,11 @@ impl ExecAnchor {
     /// bootstrap from the fresh root feeds new ones.
     pub fn note_reanchor(&self) {
         if let Ok(mut inner) = self.inner.lock() {
+            // The read level is the host's setting, not something the old
+            // anchor fed: it stays. The early heads go with the rest.
+            let early_reads = inner.early_reads;
             *inner = Inner::default();
+            inner.early_reads = early_reads;
         }
         let count = self.reanchors.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         self.epoch.store(next_epoch(), std::sync::atomic::Ordering::SeqCst);
@@ -403,6 +419,53 @@ impl ExecAnchor {
             }
         }
         adopted
+    }
+
+    /// Publish an early head (`crate::early_head`): it replaces the one held
+    /// for its slot, and the oldest slot beyond [`EARLY_HEADS`] is dropped.
+    /// Kept apart from everything above: an early head never moves the
+    /// optimistic head, the finality or the `stateRootMatch` window.
+    pub fn set_early_head(&self, head: EarlyHead) {
+        let mut inner = self.inner.lock().expect("anchor mutex");
+        let heads = &mut inner.early_heads;
+        match heads.iter().position(|h| h.slot == head.slot) {
+            Some(i) => heads[i] = head,
+            None => {
+                let at = heads.iter().position(|h| h.slot > head.slot).unwrap_or(heads.len());
+                heads.insert(at, head);
+                while heads.len() > EARLY_HEADS {
+                    heads.pop_front();
+                }
+            }
+        }
+    }
+
+    /// The newest early head, whatever its level. `None` while the early head
+    /// is off or has published nothing since the start (or the last re-anchor).
+    pub fn early_head(&self) -> Option<EarlyHead> {
+        self.inner.lock().expect("anchor mutex").early_heads.back().cloned()
+    }
+
+    /// Serve `eth_getProof` at early heads that reached `level`; `None`: never.
+    pub fn set_early_reads(&self, level: Option<HeadLevel>) {
+        self.inner.lock().expect("anchor mutex").early_reads = level;
+    }
+
+    /// The `(number, state_root)` of the newest early head that reached the
+    /// configured read level and is AHEAD of the optimistic head, if it is the
+    /// block `number` or `hash` names. At or below the optimistic head the
+    /// ordinary pin rules answer (`el::getproof`), from blocks attested by
+    /// the light client's own rule; this fills only the gap above it.
+    pub fn early_proof_target(&self, number: Option<u64>, hash: Option<&[u8; 32]>) -> Option<(u64, [u8; 32])> {
+        let inner = self.inner.lock().expect("anchor mutex");
+        let min = inner.early_reads?;
+        let head = inner.optimistic_state_root.map(|_| inner.optimistic_block_number);
+        let e = inner.early_heads.iter().rev().find(|e| e.level >= min)?;
+        if head.is_some_and(|h| e.block_number <= h) {
+            return None;
+        }
+        let names = number == Some(e.block_number) || hash == Some(&e.block_hash);
+        names.then_some((e.block_number, e.state_root))
     }
 
     /// Record a standalone BLS-attested `(slot, state_root)` into the window
@@ -1214,5 +1277,83 @@ mod tests {
             anchor.record_state_root(i, r, true);
         }
         assert_eq!(anchor.known_root_count(), MAX_KNOWN_ROOTS);
+    }
+
+    fn early(slot: u64, number: u64, level: HeadLevel) -> EarlyHead {
+        EarlyHead {
+            slot,
+            block_root: [slot as u8; 32],
+            parent_root: [0; 32],
+            level,
+            signatures: if level == HeadLevel::HalfCommittee { 300 } else { 1 },
+            block_number: number,
+            block_hash: [number as u8; 32],
+            parent_hash: [0; 32],
+            state_root: [0xa0 | number as u8; 32],
+            receipts_root: [0; 32],
+            transactions_root: [0; 32],
+            timestamp: 0,
+            block_ms: 0,
+            level_ms: 0,
+        }
+    }
+
+    #[test]
+    fn early_heads_never_touch_the_optimistic_head() {
+        let anchor = ExecAnchor::new();
+        anchor.update_optimistic(100, 50, [0x50; 32], [0x4f; 32], [0xee; 32], 1);
+        anchor.set_early_head(early(101, 51, HeadLevel::HalfCommittee));
+        assert_eq!(anchor.optimistic_execution(), Some((50, [0xee; 32], 1)));
+        assert_eq!(anchor.early_head().unwrap().slot, 101);
+    }
+
+    #[test]
+    fn early_proof_targets_need_the_level_and_to_be_ahead_of_the_head() {
+        let anchor = ExecAnchor::new();
+        anchor.update_optimistic(100, 50, [0x50; 32], [0x4f; 32], [0xee; 32], 1);
+        anchor.set_early_head(early(101, 51, HeadLevel::HalfCommittee));
+        // Off by default.
+        assert_eq!(anchor.early_proof_target(Some(51), None), None);
+        anchor.set_early_reads(Some(HeadLevel::HalfCommittee));
+        let root = [0xa0 | 51u8; 32];
+        assert_eq!(anchor.early_proof_target(Some(51), None), Some((51, root)));
+        assert_eq!(anchor.early_proof_target(None, Some(&[51; 32])), Some((51, root)));
+        assert_eq!(anchor.early_proof_target(Some(52), None), None);
+        // A newer head at one signature does not displace the newest
+        // half-committee head for reads at that level...
+        anchor.set_early_head(early(102, 52, HeadLevel::OneSignature));
+        assert_eq!(anchor.early_head().unwrap().slot, 102);
+        assert_eq!(anchor.early_proof_target(Some(51), None), Some((51, root)));
+        assert_eq!(anchor.early_proof_target(Some(52), None), None);
+        // ...and serves at the one-signature level when that is the setting.
+        anchor.set_early_reads(Some(HeadLevel::OneSignature));
+        assert_eq!(anchor.early_proof_target(Some(52), None), Some((52, [0xa0 | 52u8; 32])));
+        // Once the optimistic head reaches it, the ordinary rules answer.
+        anchor.update_optimistic(102, 52, [52; 32], [51; 32], [0xa0 | 52u8; 32], 2);
+        assert_eq!(anchor.early_proof_target(Some(52), None), None);
+    }
+
+    #[test]
+    fn early_heads_keep_one_per_slot_and_a_bounded_window() {
+        let anchor = ExecAnchor::new();
+        anchor.set_early_head(early(10, 1, HeadLevel::OneSignature));
+        anchor.set_early_head(early(10, 1, HeadLevel::HalfCommittee));
+        assert_eq!(anchor.early_head().unwrap().level, HeadLevel::HalfCommittee);
+        for slot in 11..11 + EARLY_HEADS as u64 + 3 {
+            anchor.set_early_head(early(slot, slot, HeadLevel::OneSignature));
+        }
+        let inner = anchor.inner.lock().unwrap();
+        assert_eq!(inner.early_heads.len(), EARLY_HEADS);
+        assert!(inner.early_heads.iter().zip(inner.early_heads.iter().skip(1)).all(|(a, b)| a.slot < b.slot));
+    }
+
+    #[test]
+    fn a_reanchor_drops_early_heads_but_keeps_the_read_level() {
+        let anchor = ExecAnchor::new();
+        anchor.set_early_reads(Some(HeadLevel::HalfCommittee));
+        anchor.set_early_head(early(10, 1, HeadLevel::HalfCommittee));
+        anchor.note_reanchor();
+        assert_eq!(anchor.early_head(), None);
+        assert_eq!(anchor.inner.lock().unwrap().early_reads, Some(HeadLevel::HalfCommittee));
     }
 }

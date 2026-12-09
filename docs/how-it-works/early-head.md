@@ -1,0 +1,131 @@
+# The early head: the newest block, verified seconds into its slot
+
+Status: in the Rust engine, off by default. On with `myotis-rpcd --early-head
+one|half`, or `MYOTIS_EARLY_HEAD=one|half` in the environment of any host on the
+Rust engine (desktop, daemon). Not on mobile: it costs bandwidth and CPU a phone
+should not spend. Pre-Gloas networks only (mainnet, Gnosis, Chiado today);
+Sepolia, past its Gloas fork, does not run it.
+
+## What it is
+
+The light client's optimistic head moves when a light-client update arrives,
+and an update for the block of slot `s` exists only once the block of slot
+`s + 1` carries the sync committee's aggregate signature over it: about 12 s
+after slot `s` began, plus the time to fetch the update. The signatures that
+aggregate is made of are older than that. Each of the 512 sync-committee
+members signs the root of the block it sees as the head, about 4 s into the
+slot at the latest, and gossips that single signature on one of four subnets
+(`sync_committee_0` … `sync_committee_3`, 128 committee positions each).
+
+The early head listens to those messages and to the `beacon_block` topic:
+
+1. **The block.** Each gossiped block (Electra / Fulu body) is decoded and its
+   root recomputed from every byte (`myotis_consensus::block`). The proposer's
+   signature is not checked — a light client does not hold the proposer's key
+   — so a block is only a candidate until signatures name its root.
+2. **The signatures.** Each sync-committee message is verified against the
+   committee key it belongs to, from the committee the light client already
+   verified (`myotis_consensus::headvote`), and counted per block root by
+   committee position (a validator holding several positions counts for each).
+3. **The level.** Once one valid signature names a candidate's root, the block
+   and its execution payload header (state, receipts and transactions roots,
+   number, hash, timestamp) are the early head at level `oneSignature`; once
+   256 of 512 positions do, at `halfCommittee`.
+
+| Level | What vouches for the block | Typical arrival |
+|---|---|---|
+| `oneSignature` | one sync-committee member, BLS-checked | ~2.5–4.5 s into the slot |
+| `halfCommittee` | 256 or more of the 512 committee positions | ~4.5–5 s |
+| optimistic head (unchanged) | the next block's aggregate, ≥ 2/3 (this client's rule) | ~13–16 s |
+| finalized (unchanged) | finality update | ~13 min |
+
+The times are protocol timing and published propagation figures; the
+`early head` log line (below) measures them. A first live run (mainnet,
+`myotis-rpcd --early-head half`, about 12 minutes from a cold start,
+2026-12-09) measured: the block arriving a median 1.7 s into its slot;
+`halfCommittee` reached from the 16th slot after start, once enough
+validators were placed, and from then on in every one of the 42 slots, a median 3.7 s
+and at the 90th percentile 5.0 s into the slot. The first slots stay at
+`oneSignature` because placing a validator in its subnet costs trial
+verifications (*Costs*).
+
+## What it is not
+
+**Never final.** A sync-committee member that signs a root says it saw that
+block as the head; a reorg can still drop it. The level is reported with every
+early head, and a block becomes final only through the ordinary finality
+updates.
+
+**Never the optimistic head.** The early head is kept apart
+(`ExecAnchor::set_early_head`): it does not move the optimistic head,
+`eth_blockNumber`, the finality, or the `stateRootMatch` window. `halfCommittee`
+is deliberately below the light client's own ≥ 2/3 rule for updates, so feeding
+it into the optimistic head would silently weaken every read; it is a separate,
+labelled head instead.
+
+**One signature is one key.** One member out of 512 is cheap to corrupt
+compared with half the committee: `oneSignature` is a liveness signal more than
+a safety one.
+
+## Where it shows
+
+- **Status.** The engine's status JSON (`myotis_status` on myotis-rpcd) carries
+  `earlyHead`: `null`, or `{slot, blockRoot, level, signatures, blockNumber,
+  blockHash, stateRoot, receiptsRoot, transactionsRoot, timestamp, blockMs,
+  levelMs}`, the newest early head whatever its level. `blockMs` / `levelMs`
+  are milliseconds into the slot when the block arrived and the level was
+  reached.
+- **`eth_getProof`.** A block above the optimistic head that is the newest
+  early head at the configured level (`one` or `half`) answers for its own
+  number and its own hash, at its state root. `latest` stays the optimistic
+  head. A proof is still pinned to exactly the block it names — a client checks
+  it against that block's `stateRoot` — so nothing here serves a proof at a
+  root that is not the named block's (el/getproof.rs, *The pin rules*).
+- **The log.** Every time the early head moves to a new block or level, one
+  INFO line `early head` with the slot, block number, root, level, signature
+  count, `block_ms` and `level_ms`: a day of those is the measured delay budget.
+
+## How the index problem is solved
+
+A message names its signer by validator index, and the light client knows the
+committee's keys, not the validators' indices (that map is in the beacon
+state). The first message of a validator in a period is therefore tried
+against the keys of its subnet's 128 positions not yet claimed by another
+validator, until one verifies; the matching key's positions are then the
+validator's for the rest of the period, and each later message costs one
+verification. Trials are capped per slot (1024, ~1 s of CPU at worst), so the
+first minutes of a period learn the map gradually: `oneSignature` arrives at
+once, `halfCommittee` once enough of the map is known. A message the cap
+cannot place is not counted, never guessed.
+
+## Gossip conduct
+
+Subscribing to topics means taking part in their meshes. A sync-committee
+message that verified and counted is accepted, so it is relayed. Everything
+else — a duplicate, an invalid or unplaceable message, every block — is
+ignored, never rejected: this node cannot check a proposer signature, so it
+does not relay blocks, and a decoding gap on our side must not cost an honest
+peer its score. While the early head runs, the sync loop keeps dialing pool
+peers up to 40 connections; gossipsub keeps a connection open while its peer
+is in one of our meshes. The message id, the 10 MiB cap and the heartbeat are
+the consensus spec's.
+
+## Costs
+
+About one block (~100–300 KB compressed on mainnet) and ~512 messages of 144
+bytes per slot, times the mesh's duplication, and one BLS verification per
+counted message (~1 ms), plus the placement trials at the start of each
+period.
+
+## Limits and follow-ups
+
+- Gloas (EIP-7732) blocks carry a payload bid, not the payload: the state root
+  comes with the separate execution payload envelope. The early head does not
+  run from a network's Gloas fork on until that is added.
+- Placement by trial could become one pairing per message with a per-root
+  table of `e(H(m), pk)` for the 512 keys.
+- Peers are dialed from the light-client pool as they come; preferring peers
+  whose ENR `syncnets` field says they hold the sync-committee subnets would
+  fill the meshes faster.
+- The JVM hosts and the iOS host ignore `earlyHead` for now; showing it on the
+  Status screen is a host change of its own.

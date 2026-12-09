@@ -288,6 +288,15 @@ pub struct ChainConfig {
     /// clones like [`Self::ws_policy`]: the libp2p host and discv5 count into
     /// it, and the engine host hands it to the EL reader.
     pub traffic: Arc<crate::traffic::TrafficMeter>,
+    /// The early head (`crate::early_head`): `None` (the default) leaves it
+    /// off — no gossip subscriptions, no extra peers. `Some(level)` runs it
+    /// and lets `eth_getProof` serve at an early head that reached `level`.
+    /// For hosts with a desktop's bandwidth; `MYOTIS_EARLY_HEAD=one|half`
+    /// sets it from the environment.
+    pub early_head: Option<myotis_consensus::headvote::HeadLevel>,
+    /// The sync loop's hand-off of the light client's committees to the early
+    /// head. Shared by the clones of one config.
+    pub early_head_feed: Arc<crate::early_head::EarlyHeadFeed>,
 }
 
 impl ChainConfig {
@@ -360,6 +369,21 @@ impl ChainConfig {
         // own anchor, so the worst case is withholding, which surfaces as
         // `beaconNotSynced` rather than a wrong answer. Intended for testing a
         // candidate server; do not set it in a shipped configuration.
+        // `MYOTIS_EARLY_HEAD=one|half` — run the early head (see the
+        // `early_head` field); `off` or unset leaves it off.
+        if let Ok(v) = std::env::var("MYOTIS_EARLY_HEAD") {
+            match v.as_str() {
+                "" | "off" | "0" => self.early_head = None,
+                other => match myotis_consensus::headvote::HeadLevel::parse(other) {
+                    Some(level) => {
+                        tracing::info!(level = level.as_str(), "MYOTIS_EARLY_HEAD set — early head on");
+                        self.early_head = Some(level);
+                    }
+                    None => tracing::warn!(value = other,
+                        "MYOTIS_EARLY_HEAD: not one of off|one|half — early head left off"),
+                },
+            }
+        }
         if matches!(std::env::var("MYOTIS_CL_DISABLE_DISCV5").as_deref(), Ok("1") | Ok("true")) {
             tracing::info!("MYOTIS_CL_DISABLE_DISCV5 set — discv5 bootstrap ENRs cleared");
             self.bootstrap_enrs.clear();
@@ -427,6 +451,8 @@ impl ChainConfig {
             ],
             traffic: crate::traffic::TrafficMeter::new(),
             cl_fork_watch: None,
+            early_head: None,
+            early_head_feed: Arc::default(),
         }
         .with_env_overrides()
     }
@@ -502,6 +528,8 @@ impl ChainConfig {
             ],
             traffic: crate::traffic::TrafficMeter::new(),
             cl_fork_watch: None,
+            early_head: None,
+            early_head_feed: Arc::default(),
         }
         .with_env_overrides()
     }
@@ -580,6 +608,8 @@ impl ChainConfig {
             ],
             traffic: crate::traffic::TrafficMeter::new(),
             cl_fork_watch: None,
+            early_head: None,
+            early_head_feed: Arc::default(),
         }
         .with_env_overrides()
     }
@@ -653,6 +683,8 @@ impl ChainConfig {
             ],
             traffic: crate::traffic::TrafficMeter::new(),
             cl_fork_watch: None,
+            early_head: None,
+            early_head_feed: Arc::default(),
         }
         .with_env_overrides()
     }
@@ -1526,11 +1558,20 @@ impl SyncHandle {
 
         // The host feeds every peer Status to the CL fork watch (the same
         // instance discovery feeds ENRs to).
+        // The early head's gossip channel, when it runs (`crate::early_head`).
+        let (gossip_tx, gossip_rx) = match config.early_head {
+            Some(_) => {
+                let (tx, rx) = mpsc::channel(crate::early_head::GOSSIP_QUEUE);
+                (Some(tx), Some(rx))
+            }
+            None => (None, None),
+        };
         let client = reqresp::start_host_with(
             Arc::clone(&local_status),
             reqresp::HostConfig {
                 cl_fork_watch: config.cl_fork_watch.clone(),
                 traffic: Some(Arc::clone(&config.traffic)),
+                gossip: gossip_tx,
                 ..reqresp::HostConfig::with_ports(config.libp2p_tcp_port, config.libp2p_quic_port)
             },
         )
@@ -1566,6 +1607,11 @@ impl SyncHandle {
         };
 
         let exec_anchor = Arc::new(ExecAnchor::new());
+        exec_anchor.set_early_reads(config.early_head);
+        let mut tasks = Vec::new();
+        if let Some(rx) = gossip_rx {
+            tasks.push(crate::early_head::spawn(config.clone(), client.clone(), rx, Arc::clone(&exec_anchor)));
+        }
         let sync_task = tokio::spawn(run_sync(
             config,
             client.clone(),
@@ -1575,7 +1621,8 @@ impl SyncHandle {
             Arc::clone(&exec_anchor),
         ));
 
-        Ok(SyncHandle { status_rx, client, tasks: vec![sync_task], exec_anchor, local_status })
+        tasks.push(sync_task);
+        Ok(SyncHandle { status_rx, client, tasks, exec_anchor, local_status })
     }
 
     /// The EL execution anchor fed by this beacon sync loop — the CL→EL trust
@@ -1587,6 +1634,12 @@ impl SyncHandle {
 
     pub fn status(&self) -> SyncStatus {
         self.status_rx.borrow().clone()
+    }
+
+    /// The newest early head (`crate::early_head`), whatever its level;
+    /// `None` while it is off or has published nothing yet.
+    pub fn early_head(&self) -> Option<crate::early_head::EarlyHead> {
+        self.exec_anchor.early_head()
     }
 
     /// The req/resp client this loop dials with — for a host-side round that
@@ -1758,6 +1811,8 @@ struct PeerPool {
     fail_counts: HashMap<PeerId, u32>,
     /// Rotating offset so retries sweep different peers each cycle.
     sweep: usize,
+    /// The early head's own rotation through the pool (`top_up_gossip_peers`).
+    gossip_sweep: usize,
 }
 
 /// How long to leave a peer alone after it served (or empty-replied) an
@@ -1804,6 +1859,7 @@ impl PeerPool {
             discv5_table_size: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             sync_start_period: -1,
             sweep: 0,
+            gossip_sweep: 0,
         }
     }
 
@@ -2821,6 +2877,9 @@ async fn run_sync(
         persist_snapshot(&config, &processor, &mut last_persisted_period);
         refresh_local_status(&config, &processor, &local_status);
         publish_status(&config, &client, &processor, &pool, &status_tx, &anchor, hunt.hunting).await;
+        if config.early_head.is_some() {
+            top_up_gossip_peers(&client, &mut pool).await;
+        }
 
         // The next poll at this process's point in the next slot (just past a
         // third of the way in), not a fixed slot after this round: the update a
@@ -4643,6 +4702,28 @@ fn optimistic_block_slot(store: &LightClientStore) -> u64 {
     store.optimistic_header().map_or(0, |h| h.beacon.slot)
 }
 
+/// Dial a few more pool peers while the host holds fewer connections than
+/// the early head wants (`early_head::GOSSIP_TARGET_PEERS`): its gossip comes
+/// from the meshes of the peers it is connected to, and the light-client
+/// requests alone keep only a handful. Rotates through the pool, so a peer
+/// that refuses is not dialed again at once.
+async fn top_up_gossip_peers(client: &ReqRespClient, pool: &mut PeerPool) {
+    const PER_ROUND: usize = 8;
+    let connected = client.connected_peer_count().await;
+    if connected >= crate::early_head::GOSSIP_TARGET_PEERS || pool.peers.is_empty() {
+        return;
+    }
+    let n = pool.peers.len();
+    let want = PER_ROUND.min(crate::early_head::GOSSIP_TARGET_PEERS - connected).min(n);
+    let start = pool.gossip_sweep % n;
+    let batch: Vec<(PeerId, Multiaddr)> = (0..want)
+        .map(|k| &pool.peers[(start + k) % n])
+        .map(|p| (p.id, p.dial_addrs().into_iter().next().unwrap_or_else(|| p.addr.clone())))
+        .collect();
+    pool.gossip_sweep = pool.gossip_sweep.wrapping_add(want);
+    client.dial_for_gossip(batch).await;
+}
+
 async fn publish_status(
     config: &ChainConfig,
     client: &ReqRespClient,
@@ -4653,6 +4734,9 @@ async fn publish_status(
     hunting: bool,
 ) {
     let store = &processor.store;
+    if config.early_head.is_some() {
+        config.early_head_feed.offer(store);
+    }
     let state = feed_exec_anchor(
         store,
         anchor,

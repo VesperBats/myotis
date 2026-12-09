@@ -305,6 +305,70 @@ fn rr_with_streams(
     )
 }
 
+/// `MAX_PAYLOAD_SIZE` (formerly `GOSSIP_MAX_SIZE`): 10 MiB.
+pub const GOSSIP_MAX_SIZE: usize = 10 * 1024 * 1024;
+
+/// `MESSAGE_DOMAIN_VALID_SNAPPY` / `MESSAGE_DOMAIN_INVALID_SNAPPY`.
+const MESSAGE_DOMAIN_VALID_SNAPPY: [u8; 4] = [0x01, 0x00, 0x00, 0x00];
+const MESSAGE_DOMAIN_INVALID_SNAPPY: [u8; 4] = [0x00, 0x00, 0x00, 0x00];
+
+/// The eth2 gossip message id (Altair on): the first 20 bytes of
+/// `SHA256(domain + uint_to_bytes(len(topic)) + topic + data)`, `data` being
+/// the snappy-decompressed payload under the valid domain, or the raw bytes
+/// under the invalid one when it does not decompress. Peers dedupe and IWANT
+/// by it, so a different id would make every message look new to them.
+pub fn eth2_message_id(message: &gossipsub::Message) -> gossipsub::MessageId {
+    use sha2::{Digest, Sha256};
+    let topic = message.topic.as_str().as_bytes();
+    let mut h = Sha256::new();
+    match decompress_gossip(&message.data) {
+        Some(data) => {
+            h.update(MESSAGE_DOMAIN_VALID_SNAPPY);
+            h.update((topic.len() as u64).to_le_bytes());
+            h.update(topic);
+            h.update(&data);
+        }
+        None => {
+            h.update(MESSAGE_DOMAIN_INVALID_SNAPPY);
+            h.update((topic.len() as u64).to_le_bytes());
+            h.update(topic);
+            h.update(&message.data);
+        }
+    }
+    gossipsub::MessageId::from(h.finalize()[..20].to_vec())
+}
+
+/// A gossip payload decompressed: eth2 gossip is snappy BLOCK format (not the
+/// framed format of req/resp), capped at [`GOSSIP_MAX_SIZE`] before any
+/// allocation.
+pub fn decompress_gossip(data: &[u8]) -> Option<Vec<u8>> {
+    let len = snap::raw::decompress_len(data).ok()?;
+    if len > GOSSIP_MAX_SIZE {
+        return None;
+    }
+    snap::raw::Decoder::new().decompress_vec(data).ok()
+}
+
+/// A message received on a subscribed gossip topic, waiting for its verdict
+/// ([`ReqRespClient::report_gossip`]).
+#[derive(Debug, Clone)]
+pub struct GossipMessage {
+    pub topic: String,
+    pub id: gossipsub::MessageId,
+    pub source: PeerId,
+    /// Still snappy-compressed, as received.
+    pub data: Vec<u8>,
+}
+
+/// What a gossip message deserves: relay it, drop it, or drop it and score
+/// its sender down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GossipVerdict {
+    Accept,
+    Ignore,
+    Reject,
+}
+
 #[derive(NetworkBehaviour)]
 pub struct Behaviour {
     // Defense-in-depth: this client dials but also accepts inbound, and each
@@ -366,12 +430,26 @@ impl Behaviour {
                     .with_agent_version(concat!("myotis/", env!("CARGO_PKG_VERSION"), "-rs").into()),
             ),
             // Anonymous on both sides matches the eth2 wire (StrictNoSign:
-            // messages carry no signature, key or seqno); nothing is ever
-            // published or subscribed, so this only shapes the handshake.
+            // messages carry no signature, key or seqno). A wallet subscribes
+            // to nothing, so for it this only shapes the handshake; a host
+            // running the early head (`crate::early_head`) subscribes to the
+            // block and sync-committee topics, so the message id, the size cap
+            // and manual validation are the eth2 ones from the start.
             gossipsub: gossipsub::Behaviour::new(
                 gossipsub::MessageAuthenticity::Anonymous,
                 gossipsub::ConfigBuilder::default()
                     .validation_mode(gossipsub::ValidationMode::Anonymous)
+                    .message_id_fn(eth2_message_id)
+                    .max_transmit_size(GOSSIP_MAX_SIZE)
+                    // Nothing is forwarded until the early head has judged it
+                    // (`ReqRespClient::report_gossip`): a block this node
+                    // cannot check is never relayed on its say-so.
+                    .validate_messages()
+                    .heartbeat_interval(Duration::from_millis(700))
+                    .history_length(6)
+                    .history_gossip(3)
+                    .fanout_ttl(Duration::from_secs(60))
+                    .duplicate_cache_time(Duration::from_secs(385))
                     .build()
                     .expect("static gossipsub config"),
             )
@@ -485,6 +563,21 @@ enum Command {
     /// three.
     CatchupMeta {
         reply: oneshot::Sender<CatchupPeerMeta>,
+    },
+    /// Hold exactly these gossip topics: subscribe the new, leave the rest.
+    SetGossipTopics {
+        topics: Vec<String>,
+    },
+    /// The verdict on a message handed out on the host's gossip channel.
+    ReportGossip {
+        id: gossipsub::MessageId,
+        source: PeerId,
+        verdict: GossipVerdict,
+    },
+    /// Peers currently subscribed to `topic`, as gossipsub knows them.
+    GossipPeers {
+        topic: String,
+        reply: oneshot::Sender<usize>,
     },
     Shutdown,
 }
@@ -802,6 +895,41 @@ impl ReqRespClient {
 
     pub async fn shutdown(&self) {
         let _ = self.tx.send(Command::Shutdown).await;
+    }
+
+    /// Hold exactly `topics` on gossipsub (full topic strings,
+    /// `/eth2/<digest>/<name>/ssz_snappy`): subscribe to the new ones, leave
+    /// the others. Messages arrive on the host's gossip channel
+    /// ([`HostConfig::gossip`]); without one, subscribing is pointless.
+    pub async fn set_gossip_topics(&self, topics: Vec<String>) {
+        let _ = self.tx.send(Command::SetGossipTopics { topics }).await;
+    }
+
+    /// The verdict on a message from the gossip channel. Every message handed
+    /// out must get one: gossipsub holds it, unrelayed, until it does.
+    pub fn report_gossip(&self, id: gossipsub::MessageId, source: PeerId, verdict: GossipVerdict) {
+        // try_send: a verdict lost to a full queue only delays the message's
+        // expiry from the cache (it is then neither relayed nor penalised).
+        let _ = self.tx.try_send(Command::ReportGossip { id, source, verdict });
+    }
+
+    /// Peers subscribed to `topic` as far as this node's gossipsub knows.
+    pub async fn gossip_peers(&self, topic: String) -> usize {
+        let (reply, rx) = oneshot::channel();
+        if self.tx.send(Command::GossipPeers { topic, reply }).await.is_err() {
+            return 0;
+        }
+        rx.await.unwrap_or(0)
+    }
+
+    /// Dial peers to hold connections to (the early head's mesh: gossipsub
+    /// keeps a connection alive while the peer is in a mesh of ours). Peers
+    /// already connected are skipped.
+    pub async fn dial_for_gossip(&self, peers: Vec<(PeerId, Multiaddr)>) {
+        if peers.is_empty() {
+            return;
+        }
+        let _ = self.tx.send(Command::Observe { peers }).await;
     }
 }
 
@@ -1150,6 +1278,10 @@ pub struct HostConfig {
     /// Counts every connection's bytes into this meter's CL layer
     /// ([`crate::traffic`]). None (the default) counts nothing.
     pub traffic: Option<Arc<crate::traffic::TrafficMeter>>,
+    /// Where messages on subscribed gossip topics go
+    /// ([`ReqRespClient::set_gossip_topics`]). `None` (the default): a message
+    /// that arrives anyway is ignored at once.
+    pub gossip: Option<mpsc::Sender<GossipMessage>>,
 }
 
 impl Default for HostConfig {
@@ -1174,6 +1306,7 @@ impl HostConfig {
             lc_responder: None,
             cl_fork_watch: None,
             traffic: None,
+            gossip: None,
         }
     }
 }
@@ -1368,6 +1501,7 @@ pub fn start_host_with(
         config.cl_fork_watch,
         agents.clone(),
         tcp_first.clone(),
+        config.gossip,
     ));
     Ok((ReqRespClient { tx, agents, tcp_first, last_resolved: Arc::default() }, peer_id, task))
 }
@@ -1455,6 +1589,10 @@ struct SwarmCtx {
     peer_source_ips: HashMap<PeerId, (IpAddr, bool)>,
     /// The CL fork watch every decoded peer Status is reported to.
     cl_fork_watch: Option<Arc<crate::cl_fork_watch::ClForkWatch>>,
+    /// Where gossip messages go ([`HostConfig::gossip`]).
+    gossip: Option<mpsc::Sender<GossipMessage>>,
+    /// The topics subscribed to ([`set_gossip_topics`]).
+    gossip_topics: HashSet<String>,
 }
 
 impl SwarmCtx {
@@ -1484,6 +1622,8 @@ impl SwarmCtx {
             in_flight_bytes: 0,
             observed_ips: HashMap::new(),
             peer_source_ips: HashMap::new(),
+            gossip: None,
+            gossip_topics: HashSet::new(),
         }
     }
 }
@@ -1496,8 +1636,10 @@ async fn run_swarm(
     cl_fork_watch: Option<Arc<crate::cl_fork_watch::ClForkWatch>>,
     agents: AgentMap,
     tcp_first: TcpFirst,
+    gossip: Option<mpsc::Sender<GossipMessage>>,
 ) {
     let mut ctx = SwarmCtx::new(local_status, lc, cl_fork_watch, agents, tcp_first);
+    ctx.gossip = gossip;
     loop {
         tokio::select! {
             cmd = rx.recv() => match cmd {
@@ -1557,6 +1699,20 @@ async fn run_swarm(
                         earliest_slots: ctx.peer_earliest.clone(),
                         agents: ctx.peer_agents.read().unwrap_or_else(|e| e.into_inner()).clone(),
                     });
+                }
+                Some(Command::SetGossipTopics { topics }) => set_gossip_topics(&mut swarm, &mut ctx, topics),
+                Some(Command::ReportGossip { id, source, verdict }) => {
+                    let acceptance = match verdict {
+                        GossipVerdict::Accept => gossipsub::MessageAcceptance::Accept,
+                        GossipVerdict::Ignore => gossipsub::MessageAcceptance::Ignore,
+                        GossipVerdict::Reject => gossipsub::MessageAcceptance::Reject,
+                    };
+                    swarm.behaviour_mut().gossipsub.report_message_validation_result(&id, &source, acceptance);
+                }
+                Some(Command::GossipPeers { topic, reply }) => {
+                    let hash = gossipsub::IdentTopic::new(topic).hash();
+                    let n = swarm.behaviour().gossipsub.all_peers().filter(|(_, ts)| ts.contains(&&hash)).count();
+                    let _ = reply.send(n);
                 }
             },
             event = swarm.select_next_some() => handle_swarm_event(&mut swarm, &mut ctx, event),
@@ -1786,6 +1942,32 @@ fn remote_drop_without_goodbye(
     }
 }
 
+/// Hold exactly `topics`: subscribe to those not yet held, unsubscribe from
+/// the held ones not in it (a fork-digest rotation replaces every topic).
+fn set_gossip_topics(swarm: &mut Swarm<Behaviour>, ctx: &mut SwarmCtx, topics: Vec<String>) {
+    let wanted: HashSet<String> = topics.into_iter().collect();
+    let held: Vec<String> = ctx.gossip_topics.iter().cloned().collect();
+    for t in held {
+        if !wanted.contains(&t) {
+            swarm.behaviour_mut().gossipsub.unsubscribe(&gossipsub::IdentTopic::new(t.clone()));
+            ctx.gossip_topics.remove(&t);
+            tracing::info!(topic = %t, "gossip topic left");
+        }
+    }
+    for t in wanted {
+        if ctx.gossip_topics.contains(&t) {
+            continue;
+        }
+        match swarm.behaviour_mut().gossipsub.subscribe(&gossipsub::IdentTopic::new(t.clone())) {
+            Ok(_) => {
+                tracing::info!(topic = %t, "gossip topic joined");
+                ctx.gossip_topics.insert(t);
+            }
+            Err(e) => tracing::warn!(topic = %t, error = %e, "gossip subscribe failed"),
+        }
+    }
+}
+
 fn handle_behaviour_event(swarm: &mut Swarm<Behaviour>, ctx: &mut SwarmCtx, event: BehaviourEvent) {
     use BehaviourEvent as E;
     match event {
@@ -1839,6 +2021,29 @@ fn handle_behaviour_event(swarm: &mut Swarm<Behaviour>, ctx: &mut SwarmCtx, even
         E::Identify(_) => {}
         // No subscriptions, so the only events are peers' subscription
         // announcements and unsupported-protocol notices; none needs handling.
+        E::Gossipsub(gossipsub::Event::Message { propagation_source, message_id, message }) => {
+            let verdict_now = match &ctx.gossip {
+                Some(tx) => {
+                    let msg = GossipMessage {
+                        topic: message.topic.as_str().to_string(),
+                        id: message_id.clone(),
+                        source: propagation_source,
+                        data: message.data,
+                    };
+                    // A full queue (the early head behind) drops the message
+                    // unjudged: Ignore, which costs its sender nothing.
+                    tx.try_send(msg).err().map(|_| gossipsub::MessageAcceptance::Ignore)
+                }
+                None => Some(gossipsub::MessageAcceptance::Ignore),
+            };
+            if let Some(acceptance) = verdict_now {
+                swarm.behaviour_mut().gossipsub.report_message_validation_result(
+                    &message_id,
+                    &propagation_source,
+                    acceptance,
+                );
+            }
+        }
         E::Gossipsub(_) => {}
         E::StatusV2(ev) => on_rr_event(swarm, ctx, protocols::STATUS_V2, ev),
         E::StatusV1(ev) => on_rr_event(swarm, ctx, protocols::STATUS_V1, ev),
