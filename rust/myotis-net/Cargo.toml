@@ -143,7 +143,7 @@ getrandom = "=0.4.3"
 # on; `cargo tree -p myotis-engine --features swarm --target all -i
 # hickory-proto@0.25.2` prints nothing, so a lockfile-based alert for it is
 # code that is not used.
-hickory-resolver = { version = "=0.26.3", default-features = false, features = ["system-config", "tokio"] }
+hickory-resolver = { version = "=0.26.4", default-features = false, features = ["system-config", "tokio"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 arti-client = { version = "0.48", default-features = false, features = ["tokio", "native-tls"], optional = true }
