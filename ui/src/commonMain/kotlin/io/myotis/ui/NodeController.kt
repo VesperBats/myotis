@@ -121,6 +121,15 @@ interface NodeController {
     fun applyTorMode() {}
 
     /**
+     * Push the address-index settings ([Settings.addressIndexImporter], per network) to the
+     * engine after the Watch tab changed one: the engine reads the addr1 index on Swarm only
+     * for a chain with an importer key. Returns null when the engine took them, else why it
+     * did not (a refused key, an engine without the Swarm reader). Default: null, nothing to
+     * push (a host without the feature, whose [Settings.supportsAddressIndex] is false).
+     */
+    fun applyAddressIndex(): String? = null
+
+    /**
      * Push the persisted web-page access policy ([Settings.webAccessMode] +
      * [Settings.webAccessOrigins]) down to every running network's JSON-RPC listener
      * (#502). Live: the next request is judged by it, no restart. Hosts also apply it
@@ -635,6 +644,23 @@ interface Settings {
      *  [BalanceWatcher]; the Watch tab reads it. Stored verbatim. */
     fun watchStateJson(network: String): String = "{}"
     fun setWatchStateJson(network: String, json: String) {}
+
+    /**
+     * Whether this host persists [addressIndexImporter] AND pushes it to its engine
+     * ([NodeController.applyAddressIndex]) — the Watch tab's address-index field shows only
+     * then: a key the host drops would be accepted-and-ignored. Default false.
+     */
+    fun supportsAddressIndex(): Boolean = false
+
+    /**
+     * The importer key — the address that signs the addr1 address index on Swarm — whose index
+     * the balance watch searches on [network] for the blocks its scan does not reach; "" for
+     * none (the default: no index search). An experimental TRUST setting: a cause the search
+     * finds is verified against the block's own data, but that the index names every block
+     * rests on its importer. No default key ships. Stored lowercase, `0x` + 40 hex digits.
+     */
+    fun addressIndexImporter(network: String): String = ""
+    fun setAddressIndexImporter(network: String, key: String) {}
 
     /**
      * Minutes of no RPC/UI activity before a running stack is paused into idle sleep

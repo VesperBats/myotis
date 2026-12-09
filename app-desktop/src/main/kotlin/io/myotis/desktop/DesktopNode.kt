@@ -799,6 +799,14 @@ class DesktopNodeController(
             override suspend fun call(to: String, data: String): EthCallResult = ethCall(canonical, to, data)
             override suspend fun receipts(number: Long): String? =
                 withContext(Dispatchers.IO) { handle.reads()?.getBlockReceipts("0x" + number.toString(16)) }
+            // The addr1 address index on Swarm (#899), where the engine has the reader and an
+            // importer key is set for the chain — which the desktop app has no setting for yet, so
+            // the engine refuses and the watch searches no index here for now.
+            override suspend fun history(address: String, optionsJson: String): String? {
+                val reads = handle.reads() ?: return null
+                if (!reads.supportsAddressHistory()) return null
+                return withContext(Dispatchers.IO) { reads.addressHistoryJson(address, optionsJson) }
+            }
         }
         // A desktop's network is taken as unmetered: the full windows, tokens on every check.
         val changes = balanceWatcher.check(canonical, reader, BalanceWatch.DEFAULT_SCAN_BLOCKS, budget)

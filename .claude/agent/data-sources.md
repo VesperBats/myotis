@@ -232,6 +232,17 @@
     the index in which blocks it fetches or skips: a log-index backfill or a
     transaction lookup that used it would make its completeness rest on the
     importer, in a method with no field to say so.
+    - **One host-side exception: the balance watch's gap search (owner's
+      decision, 2026-12-09, design A).** When a watched balance changed over
+      more blocks than the watch's block scan reads, the watch MAY ask the
+      address history which of the unscanned blocks name the address, and read
+      those blocks (at most 16 per change, newest first). Every cause it shows
+      comes from the block's own verified body or receipts, exactly as a
+      scanned block's; an internal-call (`TRACE`) appearance is shown as
+      unverified. The change's text is the field that says what rests on the
+      importer: the range it searched, every range the index did not cover
+      (not searched), and that the index naming every block rests on its
+      importer. Engine reads stay as above.
   - **Not a decision on the TrueBlocks plan below** (D5 of the plan stays
     open), and no sanction for an IPFS reader.
 - **TrueBlocks Unchained Index mainnet publishing appears stalled.** The designated

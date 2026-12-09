@@ -203,6 +203,7 @@ class AndroidNodeController(
     override fun applyBlsBackend() { NodeService.applyBlsBackend(appContext) }
     override fun applyEngineChoice() { NodeService.applyEngineChoice(appContext) }
     override fun applyTorMode() { NodeService.applyTorMode(appContext) }
+    override fun applyAddressIndex(): String? = NodeService.applyAddressIndex(appContext)
 
     // Only a -PtorEngine APK links Arti into libmyotis_engine.so (docs/how-it-works/privacy-and-tor.md).
     // Every other APK answers from BuildConfig and never loads the engine library on this
@@ -539,6 +540,9 @@ class AndroidSettings(private val ctx: Context) : Settings {
     override fun setWatchListJson(network: String, json: String) = NodeService.setWatchListJson(ctx, network, json)
     override fun watchStateJson(network: String): String = NodeService.watchStateJson(ctx, network)
     override fun setWatchStateJson(network: String, json: String) = NodeService.setWatchStateJson(ctx, network, json)
+    override fun supportsAddressIndex(): Boolean = true // NodeService persists and pushes it
+    override fun addressIndexImporter(network: String): String = NodeService.addressIndexImporter(ctx, network)
+    override fun setAddressIndexImporter(network: String, key: String) = NodeService.setAddressIndexImporter(ctx, network, key)
 }
 
 /**
