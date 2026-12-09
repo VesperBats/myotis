@@ -1,0 +1,460 @@
+//! Sync-committee messages, counted per block root: the early head's evidence.
+//!
+//! Every slot, each of the 512 members of the current sync committee signs the
+//! root of the block it sees as the head and gossips that one signature on its
+//! subnet (`sync_committee_{0..3}`, 128 committee positions each). The light
+//! client already holds the 512 public keys (the committee it verifies updates
+//! with), so it can check each message by itself, seconds before any aggregate
+//! of them reaches a block — and count, per block root, the committee
+//! positions that vouched for it. [`HeadLevel`] names the two thresholds the
+//! early head reports: one valid signature, and half the committee.
+//!
+//! # Which key: the index problem
+//!
+//! A message names its signer by VALIDATOR index, and the light client knows
+//! only the committee's keys, not the validators' indices (that mapping lives
+//! in the beacon state). So the first message of a validator in a period is
+//! tried against the keys of its subnet's 128 positions not yet claimed by
+//! another validator, until one verifies; that key's positions (a validator can
+//! hold several) are then remembered for the rest of the period, and every
+//! later message of that validator costs one verification. Trials are bounded
+//! per slot ([`HeadVotes::with_trial_budget`]), so the first slots of a period
+//! learn the map gradually instead of spending seconds of CPU at once; a
+//! message the budget cannot place is not counted, never guessed.
+//!
+//! Nothing here is final. A committee position that signs a block root says
+//! that member saw it as the head; a reorg can still drop it. The early head
+//! is promoted to final only by the ordinary finality updates.
+
+#[allow(unused_imports)]
+use alloc::{boxed::Box, collections::{BTreeMap, BTreeSet}, format, string::{String, ToString}, vec, vec::Vec};
+
+use crate::ssz::{self, Root};
+use crate::types::{SszError, SyncCommittee, PUBKEY_SIZE, SYNC_COMMITTEE_SIZE};
+
+/// `SYNC_COMMITTEE_SUBNET_COUNT`.
+pub const SYNC_COMMITTEE_SUBNET_COUNT: usize = 4;
+/// Committee positions per subnet (512 / 4).
+pub const SUBCOMMITTEE_SIZE: usize = SYNC_COMMITTEE_SIZE / SYNC_COMMITTEE_SUBNET_COUNT;
+/// The half-committee level: 256 of 512 positions.
+pub const HALF_COMMITTEE: usize = SYNC_COMMITTEE_SIZE / 2;
+/// Default trial verifications per slot spent on placing validators not yet
+/// mapped to their key (~1 ms each).
+pub const DEFAULT_TRIALS_PER_SLOT: usize = 1024;
+
+/// `SyncCommitteeMessage` — 144 bytes fixed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncCommitteeMessage {
+    pub slot: u64,
+    pub beacon_block_root: Root,
+    pub validator_index: u64,
+    pub signature: [u8; 96],
+}
+
+impl SyncCommitteeMessage {
+    pub const ENCODED_SIZE: usize = 144;
+
+    pub fn decode(data: &[u8]) -> Result<Self, SszError> {
+        if data.len() != Self::ENCODED_SIZE {
+            return Err(SszError(format!("SyncCommitteeMessage is 144 bytes, got {}", data.len())));
+        }
+        Ok(Self {
+            slot: ssz::read_u64(data, 0).expect("length checked"),
+            beacon_block_root: ssz::read_root(data, 8).expect("length checked"),
+            validator_index: ssz::read_u64(data, 40).expect("length checked"),
+            signature: data[48..144].try_into().expect("length checked"),
+        })
+    }
+
+    pub fn encode(&self) -> [u8; Self::ENCODED_SIZE] {
+        let mut out = [0u8; Self::ENCODED_SIZE];
+        out[0..8].copy_from_slice(&self.slot.to_le_bytes());
+        out[8..40].copy_from_slice(&self.beacon_block_root);
+        out[40..48].copy_from_slice(&self.validator_index.to_le_bytes());
+        out[48..].copy_from_slice(&self.signature);
+        out
+    }
+}
+
+/// How strongly the current sync committee vouches for a block root.
+/// Ordered: a higher level includes the lower.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HeadLevel {
+    /// At least one committee member's signature verified.
+    OneSignature,
+    /// At least [`HALF_COMMITTEE`] (256) committee positions signed it.
+    HalfCommittee,
+}
+
+impl HeadLevel {
+    /// The level `positions` signing committee positions reach, if any.
+    pub fn of(positions: usize) -> Option<HeadLevel> {
+        if positions >= HALF_COMMITTEE {
+            Some(HeadLevel::HalfCommittee)
+        } else if positions >= 1 {
+            Some(HeadLevel::OneSignature)
+        } else {
+            None
+        }
+    }
+
+    /// The wire name hosts show (`oneSignature`, `halfCommittee`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            HeadLevel::OneSignature => "oneSignature",
+            HeadLevel::HalfCommittee => "halfCommittee",
+        }
+    }
+
+    /// The inverse of [`Self::as_str`], also accepting the short forms
+    /// `one` / `half` a command line takes.
+    pub fn parse(s: &str) -> Option<HeadLevel> {
+        match s {
+            "oneSignature" | "one" | "1" => Some(HeadLevel::OneSignature),
+            "halfCommittee" | "half" | "50%" => Some(HeadLevel::HalfCommittee),
+            _ => None,
+        }
+    }
+}
+
+/// What [`HeadVotes::observe`] made of one message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// Verified; `positions` committee positions newly counted for its root.
+    Counted { positions: usize },
+    /// Every position of this validator was already counted for this root:
+    /// nothing verified, nothing changed.
+    Duplicate,
+    /// The validator's key is known and the signature does not verify, or no
+    /// key of its subnet verifies it (the whole subnet was tried).
+    Invalid,
+    /// Not placed: this slot's trial budget ran out before a key matched. Not
+    /// counted; a later message of the same validator tries again.
+    Unplaced,
+}
+
+/// A 512-bit set of committee positions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Positions([u64; SYNC_COMMITTEE_SIZE / 64]);
+
+impl Positions {
+    fn insert(&mut self, i: usize) -> bool {
+        let (w, b) = (i / 64, 1u64 << (i % 64));
+        let new = self.0[w] & b == 0;
+        self.0[w] |= b;
+        new
+    }
+    fn contains(&self, i: usize) -> bool {
+        self.0[i / 64] & (1u64 << (i % 64)) != 0
+    }
+    fn len(&self) -> usize {
+        self.0.iter().map(|w| w.count_ones() as usize).sum()
+    }
+}
+
+/// The signatures of one period's committee, counted per `(slot, block root)`.
+pub struct HeadVotes {
+    period: u64,
+    committee: SyncCommittee,
+    /// Validator index → its committee positions, learned from a verified
+    /// message (see the module doc). Bounded by the 512 positions.
+    placed: BTreeMap<u64, Vec<u16>>,
+    /// Positions some placed validator holds.
+    claimed: Positions,
+    /// `(slot, validator, subnet)` already tried against every free key of the
+    /// subnet without a match: not tried again in that slot.
+    exhausted: BTreeSet<(u64, u64, u8)>,
+    tallies: BTreeMap<(u64, Root), Positions>,
+    trials_per_slot: usize,
+    /// The slot the budget below belongs to, and what is left of it.
+    budget_slot: u64,
+    budget_left: usize,
+}
+
+impl HeadVotes {
+    /// Counting for `committee`, the sync committee of `period`.
+    pub fn new(period: u64, committee: SyncCommittee) -> Self {
+        Self {
+            period,
+            committee,
+            placed: BTreeMap::new(),
+            claimed: Positions::default(),
+            exhausted: BTreeSet::new(),
+            tallies: BTreeMap::new(),
+            trials_per_slot: DEFAULT_TRIALS_PER_SLOT,
+            budget_slot: u64::MAX,
+            budget_left: 0,
+        }
+    }
+
+    /// Spend at most `trials` verifications per slot placing new validators.
+    pub fn with_trial_budget(mut self, trials: usize) -> Self {
+        self.trials_per_slot = trials;
+        self
+    }
+
+    pub fn period(&self) -> u64 {
+        self.period
+    }
+
+    /// Validators placed so far (the map's progress).
+    pub fn placed_validators(&self) -> usize {
+        self.placed.len()
+    }
+
+    /// The pubkey at committee position `i`.
+    fn pubkey(&self, i: usize) -> &[u8] {
+        self.committee.pubkey(i)
+    }
+
+    fn verify(&self, position: usize, signing_root: &Root, signature: &[u8; 96]) -> bool {
+        myotis_bls::fast_aggregate_verify(self.pubkey(position), 1, signing_root, signature)
+    }
+
+    /// Count `msg`, received on `subnet`, whose signing root under the
+    /// sync-committee domain of its slot's fork is `signing_root` (the caller
+    /// knows the fork schedule; see `verify::compute_signing_root`). The caller
+    /// also checks that the message's slot belongs to this committee's period
+    /// (`period(slot + 1)`: the committee that includes it in the next block).
+    pub fn observe(&mut self, msg: &SyncCommitteeMessage, subnet: u8, signing_root: &Root) -> Verdict {
+        let subnet_usize = subnet as usize;
+        if subnet_usize >= SYNC_COMMITTEE_SUBNET_COUNT {
+            return Verdict::Invalid;
+        }
+        let key = (msg.slot, msg.beacon_block_root);
+        if let Some(positions) = self.placed.get(&msg.validator_index) {
+            // A validator's message on a subnet where it holds no position is
+            // not one the protocol sends.
+            let in_subnet = positions.iter().any(|&p| p as usize / SUBCOMMITTEE_SIZE == subnet_usize);
+            if !in_subnet {
+                return Verdict::Invalid;
+            }
+            let tally = self.tallies.get(&key).copied().unwrap_or_default();
+            if positions.iter().all(|&p| tally.contains(p as usize)) {
+                return Verdict::Duplicate;
+            }
+            if !self.verify(positions[0] as usize, signing_root, &msg.signature) {
+                return Verdict::Invalid;
+            }
+            let positions = positions.clone();
+            return Verdict::Counted { positions: self.count(key, &positions) };
+        }
+
+        // Not placed yet: try the free keys of its subnet, within the budget.
+        let trial = (msg.slot, msg.validator_index, subnet);
+        if self.exhausted.contains(&trial) {
+            return Verdict::Invalid;
+        }
+        if self.budget_slot != msg.slot {
+            self.budget_slot = msg.slot;
+            self.budget_left = self.trials_per_slot;
+        }
+        // The subnet's free positions, one per distinct key (a key at several
+        // positions is one validator's, tried once).
+        let range = subnet_usize * SUBCOMMITTEE_SIZE..(subnet_usize + 1) * SUBCOMMITTEE_SIZE;
+        let mut candidates: Vec<usize> = Vec::new();
+        for p in range {
+            if !self.claimed.contains(p) && !candidates.iter().any(|&q| self.pubkey(q) == self.pubkey(p)) {
+                candidates.push(p);
+            }
+        }
+        for p in candidates {
+            if self.budget_left == 0 {
+                return Verdict::Unplaced;
+            }
+            self.budget_left -= 1;
+            if self.verify(p, signing_root, &msg.signature) {
+                let positions = self.positions_of(p);
+                for &q in &positions {
+                    self.claimed.insert(q as usize);
+                }
+                self.placed.insert(msg.validator_index, positions.clone());
+                return Verdict::Counted { positions: self.count(key, &positions) };
+            }
+        }
+        self.exhausted.insert(trial);
+        Verdict::Invalid
+    }
+
+    /// Every committee position holding position `p`'s key.
+    fn positions_of(&self, p: usize) -> Vec<u16> {
+        let pk: [u8; PUBKEY_SIZE] = self.pubkey(p).try_into().expect("48-byte key");
+        (0..SYNC_COMMITTEE_SIZE)
+            .filter(|&q| self.pubkey(q) == pk)
+            .map(|q| q as u16)
+            .collect()
+    }
+
+    fn count(&mut self, key: (u64, Root), positions: &[u16]) -> usize {
+        let tally = self.tallies.entry(key).or_default();
+        positions.iter().filter(|&&p| tally.insert(p as usize)).count()
+    }
+
+    /// Committee positions that signed `root` at `slot`.
+    pub fn signatures(&self, slot: u64, root: &Root) -> usize {
+        self.tallies.get(&(slot, *root)).map_or(0, Positions::len)
+    }
+
+    /// The level `root` at `slot` has reached, if any.
+    pub fn level(&self, slot: u64, root: &Root) -> Option<HeadLevel> {
+        HeadLevel::of(self.signatures(slot, root))
+    }
+
+    /// Forget tallies and exhausted trials of slots below `min_slot`.
+    pub fn prune(&mut self, min_slot: u64) {
+        self.tallies.retain(|(slot, _), _| *slot >= min_slot);
+        self.exhausted.retain(|(slot, _, _)| *slot >= min_slot);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blst::min_pk::SecretKey;
+
+    const DST: &[u8] = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
+
+    fn sk(i: usize) -> SecretKey {
+        let mut ikm = [0u8; 32];
+        ikm[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+        SecretKey::key_gen(&ikm, &[]).unwrap()
+    }
+
+    /// A committee of `n` distinct keys repeated to 512 positions, so key `k`
+    /// sits at positions `k, k + n, …` — `n = 512` is the ordinary all-distinct
+    /// case, a smaller `n` gives validators several positions.
+    fn committee(n: usize) -> (SyncCommittee, Vec<SecretKey>) {
+        let keys: Vec<SecretKey> = (0..n).map(sk).collect();
+        let mut pubkeys = Vec::with_capacity(SYNC_COMMITTEE_SIZE * PUBKEY_SIZE);
+        for i in 0..SYNC_COMMITTEE_SIZE {
+            pubkeys.extend_from_slice(&keys[i % n].sk_to_pk().compress());
+        }
+        (SyncCommittee { pubkeys, aggregate_pubkey: [0u8; PUBKEY_SIZE] }, keys)
+    }
+
+    fn msg(slot: u64, root: Root, validator: u64, key: &SecretKey, signing_root: &Root) -> SyncCommitteeMessage {
+        SyncCommitteeMessage {
+            slot,
+            beacon_block_root: root,
+            validator_index: validator,
+            signature: key.sign(signing_root, DST, &[]).compress(),
+        }
+    }
+
+    #[test]
+    fn the_wire_shape_round_trips() {
+        let m = SyncCommitteeMessage { slot: 9, beacon_block_root: [3; 32], validator_index: 77, signature: [5; 96] };
+        assert_eq!(SyncCommitteeMessage::decode(&m.encode()).unwrap(), m);
+        assert!(SyncCommitteeMessage::decode(&[0u8; 143]).is_err());
+        assert!(SyncCommitteeMessage::decode(&[0u8; 145]).is_err());
+    }
+
+    #[test]
+    fn levels_order_and_thresholds() {
+        assert_eq!(HeadLevel::of(0), None);
+        assert_eq!(HeadLevel::of(1), Some(HeadLevel::OneSignature));
+        assert_eq!(HeadLevel::of(255), Some(HeadLevel::OneSignature));
+        assert_eq!(HeadLevel::of(256), Some(HeadLevel::HalfCommittee));
+        assert!(HeadLevel::HalfCommittee > HeadLevel::OneSignature);
+        for l in [HeadLevel::OneSignature, HeadLevel::HalfCommittee] {
+            assert_eq!(HeadLevel::parse(l.as_str()), Some(l));
+        }
+        assert_eq!(HeadLevel::parse("half"), Some(HeadLevel::HalfCommittee));
+        assert_eq!(HeadLevel::parse("most"), None);
+    }
+
+    #[test]
+    fn a_member_is_placed_once_then_counted_by_one_verification() {
+        let (c, keys) = committee(512);
+        let mut votes = HeadVotes::new(0, c);
+        let signing_root = [7u8; 32];
+        let root = [1u8; 32];
+        // Position 130 is in subnet 1 (128..256).
+        let m = msg(10, root, 4242, &keys[130], &signing_root);
+        assert_eq!(votes.observe(&m, 1, &signing_root), Verdict::Counted { positions: 1 });
+        assert_eq!(votes.placed_validators(), 1);
+        assert_eq!(votes.level(10, &root), Some(HeadLevel::OneSignature));
+        // The same message again: a duplicate, nothing verified.
+        assert_eq!(votes.observe(&m, 1, &signing_root), Verdict::Duplicate);
+        // Its next slot's message is checked against the placed key only.
+        let next_root = [2u8; 32];
+        let m2 = msg(11, next_root, 4242, &keys[130], &signing_root);
+        assert_eq!(votes.observe(&m2, 1, &signing_root), Verdict::Counted { positions: 1 });
+        // On a subnet where it holds no position: refused.
+        assert_eq!(votes.observe(&msg(12, next_root, 4242, &keys[130], &signing_root), 0, &signing_root), Verdict::Invalid);
+    }
+
+    #[test]
+    fn a_forged_signature_is_never_counted() {
+        let (c, keys) = committee(512);
+        let mut votes = HeadVotes::new(0, c);
+        let signing_root = [7u8; 32];
+        // Signed over another root than the one checked.
+        let m = msg(10, [1; 32], 5, &keys[3], &[8u8; 32]);
+        assert_eq!(votes.observe(&m, 0, &signing_root), Verdict::Invalid);
+        assert_eq!(votes.signatures(10, &[1; 32]), 0);
+        // Not retried in the same slot.
+        assert_eq!(votes.observe(&m, 0, &signing_root), Verdict::Invalid);
+        // A key from outside the committee.
+        let outsider = sk(9999);
+        let m = msg(10, [1; 32], 6, &outsider, &signing_root);
+        assert_eq!(votes.observe(&m, 0, &signing_root), Verdict::Invalid);
+        // A placed validator's bad signature.
+        let good = msg(10, [1; 32], 7, &keys[4], &signing_root);
+        assert_eq!(votes.observe(&good, 0, &signing_root), Verdict::Counted { positions: 1 });
+        let bad = msg(11, [1; 32], 7, &keys[5], &signing_root);
+        assert_eq!(votes.observe(&bad, 0, &signing_root), Verdict::Invalid);
+        assert_eq!(votes.signatures(11, &[1; 32]), 0);
+    }
+
+    #[test]
+    fn a_validator_with_several_positions_counts_them_all() {
+        // 128 distinct keys: key k at positions k, k+128, k+256, k+384 — one in
+        // every subnet.
+        let (c, keys) = committee(128);
+        let mut votes = HeadVotes::new(0, c);
+        let signing_root = [7u8; 32];
+        let root = [1u8; 32];
+        let m = msg(10, root, 1, &keys[9], &signing_root);
+        assert_eq!(votes.observe(&m, 2, &signing_root), Verdict::Counted { positions: 4 });
+        // The same message on another subnet adds nothing.
+        assert_eq!(votes.observe(&m, 3, &signing_root), Verdict::Duplicate);
+        assert_eq!(votes.signatures(10, &root), 4);
+    }
+
+    #[test]
+    fn half_the_committee_reaches_the_half_level() {
+        let (c, keys) = committee(512);
+        let mut votes = HeadVotes::new(0, c).with_trial_budget(usize::MAX);
+        let signing_root = [7u8; 32];
+        let root = [1u8; 32];
+        for p in 0..HALF_COMMITTEE {
+            let m = msg(10, root, 1000 + p as u64, &keys[p], &signing_root);
+            let v = votes.observe(&m, (p / SUBCOMMITTEE_SIZE) as u8, &signing_root);
+            assert_eq!(v, Verdict::Counted { positions: 1 }, "position {p}");
+            let expected = if p + 1 >= HALF_COMMITTEE { HeadLevel::HalfCommittee } else { HeadLevel::OneSignature };
+            assert_eq!(votes.level(10, &root), Some(expected));
+        }
+        // Another root of the same slot is counted apart.
+        assert_eq!(votes.level(10, &[2; 32]), None);
+        votes.prune(11);
+        assert_eq!(votes.signatures(10, &root), 0);
+        assert_eq!(votes.placed_validators(), HALF_COMMITTEE, "placements outlive the slot");
+    }
+
+    #[test]
+    fn the_trial_budget_bounds_placement_per_slot() {
+        let (c, keys) = committee(512);
+        let mut votes = HeadVotes::new(0, c).with_trial_budget(10);
+        let signing_root = [7u8; 32];
+        // Position 100 needs 101 trials in subnet 0: over a budget of 10.
+        let m = msg(10, [1; 32], 1, &keys[100], &signing_root);
+        assert_eq!(votes.observe(&m, 0, &signing_root), Verdict::Unplaced);
+        // Position 3 would need 4, but this slot's budget is spent.
+        let m3 = msg(10, [1; 32], 2, &keys[3], &signing_root);
+        assert_eq!(votes.observe(&m3, 0, &signing_root), Verdict::Unplaced);
+        // A new slot, a new budget.
+        let m3 = msg(11, [1; 32], 2, &keys[3], &signing_root);
+        assert_eq!(votes.observe(&m3, 0, &signing_root), Verdict::Counted { positions: 1 });
+    }
+}
