@@ -144,6 +144,7 @@ public final class NodeService extends Service {
     private static final String K_WEB_ACCESS_MODE = "webAccess.mode";
     private static final String K_WEB_ACCESS_ORIGINS = "webAccess.origins";
     private static final String K_WATCH_LIST_PREFIX = "watch.list.";
+    private static final String K_ADDRESS_INDEX_PREFIX = "watch.addressIndex.importer.";
     private static final String K_WATCH_STATE_PREFIX = "watch.state.";
     public static final int DEFAULT_IDLE_PAUSE_MIN = 5;
     public static final int DEFAULT_RPC_PORT = 8545;
@@ -333,6 +334,70 @@ public final class NodeService extends Service {
 
     public static void setWatchStateJson(android.content.Context c, String network, String json) {
         prefs(c).edit().putString(K_WATCH_STATE_PREFIX + canonicalNetwork(network), json).apply();
+    }
+
+    /** The networks the address-index setting is kept for, with their chain ids (the engine's
+     *  address-history settings key each importer by chain id). */
+    private static final String[][] ADDRESS_INDEX_CHAINS = {
+            {"mainnet", "1"}, {"sepolia", "11155111"}, {"gnosis", "100"}, {"chiado", "10200"},
+    };
+
+    /** The importer key of the addr1 address index the balance watch searches on a network
+     *  ({@code io.myotis.ui.Settings#addressIndexImporter}); "" for none. Until the user sets
+     *  one, {@code BalanceWatch.defaultAddressIndexImporter}: the live index's key on mainnet,
+     *  none elsewhere. A key the user cleared is stored as "" and stays off. Edited on the
+     *  Watch tab; pushed by {@link #applyAddressIndex}. */
+    public static String addressIndexImporter(android.content.Context c, String network) {
+        String net = canonicalNetwork(network);
+        return prefs(c).getString(K_ADDRESS_INDEX_PREFIX + net,
+                io.myotis.ui.BalanceWatch.defaultAddressIndexImporter(net));
+    }
+
+    public static void setAddressIndexImporter(android.content.Context c, String network, String key) {
+        prefs(c).edit().putString(K_ADDRESS_INDEX_PREFIX + canonicalNetwork(network), key == null ? "" : key).apply();
+    }
+
+    /** Serializes {@link #applyAddressIndex}'s read-the-prefs-then-push (boot workers and the
+     *  Watch tab), like the Tor flag's. */
+    private static final Object ADDRESS_INDEX_APPLY_LOCK = new Object();
+
+    /** Push the address-index settings to the engine: {@code {"importers": {chainId: key},
+     *  "swarm": {"network": "mainnet"}}} for the networks with a key, {@code "importer": null}
+     *  without any (every read refused). Engine-wide and live: the next read follows it.
+     *  Returns null when the engine took it, else its refusal (an engine without the Swarm
+     *  reader refuses every setting — the watch then searches no index, as with no key). */
+    public static String applyAddressIndex(android.content.Context c) {
+        synchronized (ADDRESS_INDEX_APPLY_LOCK) {
+            StringBuilder importers = new StringBuilder();
+            boolean userSet = false; // any key the user chose, not a shipped default
+            for (String[] chain : ADDRESS_INDEX_CHAINS) {
+                String key = addressIndexImporter(c, chain[0]);
+                if (key.isEmpty()) continue;
+                userSet |= prefs(c).contains(K_ADDRESS_INDEX_PREFIX + chain[0]);
+                if (importers.length() > 0) importers.append(',');
+                importers.append('"').append(chain[1]).append("\":\"").append(key).append('"');
+            }
+            String config = importers.length() == 0
+                    ? "{\"importer\":null,\"swarm\":{\"network\":\"mainnet\"}}"
+                    : "{\"importers\":{" + importers + "},\"swarm\":{\"network\":\"mainnet\"}}";
+            String answer;
+            try {
+                answer = ENGINE.setAddressHistoryConfigJson(config);
+            } catch (RuntimeException e) {
+                answer = "{\"error\":\"" + e + "\"}";
+            }
+            if (answer == null || !answer.contains("\"error\"")) return null;
+            if (importers.length() == 0) return null; // nothing asked: a refusal changes nothing
+            if (!userSet) {
+                // Only the shipped default, on an engine without the Swarm reader (the Java
+                // engine, a build without it): nothing the user asked for, so no warning on
+                // every boot; the watch searches no index, as with no key.
+                LogBuffer.i(TAG, "address index: the default importer is not used by this engine");
+                return null;
+            }
+            LogBuffer.w(TAG, "address index settings refused: " + answer);
+            return "The engine did not take the importer key: " + answer;
+        }
     }
 
     /** Backfill pacing (true = max download speed); same key scheme as the desktop. */
@@ -2718,6 +2783,9 @@ public final class NodeService extends Service {
             String torMode = "java".equals(engineChoice)
                     ? "n/a (java engine has no Tor path)"
                     : applyTorMode(this);
+            // And the address-index importer keys (engine-wide and live; see applyAddressIndex):
+            // the balance watch's search of a gap wider than its block scan.
+            applyAddressIndex(this);
             LogBuffer.i(TAG, "[" + n + "] booting (snap target " + snapTarget(this)
                     + ", rpc port " + rpcPort
                     + ", state-freshness " + (strictStateFreshness(this) ? "strict" : "relaxed")
