@@ -41,6 +41,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import kotlinx.datetime.TimeZone
 
@@ -254,10 +256,12 @@ internal fun WatchTab(
  */
 @Composable
 private fun AddressIndexSection(controller: NodeController, settings: Settings, network: String) {
+    val scope = rememberCoroutineScope()
     var stored by remember(network) { mutableStateOf(settings.addressIndexImporter(network)) }
     var key by remember(network) { mutableStateOf(stored) }
     var message by remember(network) { mutableStateOf<String?>(null) }
     var isError by remember(network) { mutableStateOf(false) }
+    var saving by remember(network) { mutableStateOf(false) }
     fun save(value: String) {
         val v = value.trim()
         if (v.isNotEmpty() && BalanceWatch.normalizeAddress(v) == null) {
@@ -271,13 +275,30 @@ private fun AddressIndexSection(controller: NodeController, settings: Settings, 
             return
         }
         val normalized = if (v.isEmpty()) "" else BalanceWatch.normalizeAddress(v)!!
-        settings.setAddressIndexImporter(network, normalized)
-        stored = normalized
-        key = normalized
-        val refused = controller.applyAddressIndex()
-        isError = refused != null
-        message = refused ?: if (normalized.isEmpty()) "Off: changes are searched in the newest blocks only."
-        else "Saved: the next change wider than the block scan is searched in this importer's index."
+        val previous = stored
+        saving = true
+        scope.launch {
+            // The push may load the engine or wait for a network's boot: off the UI thread.
+            settings.setAddressIndexImporter(network, normalized)
+            val refused = withContext(Dispatchers.Default) { controller.applyAddressIndex() }
+            if (refused != null) {
+                // Not taken: keep what the engine still runs on, so the field never shows a
+                // key that is not searched.
+                settings.setAddressIndexImporter(network, previous)
+                withContext(Dispatchers.Default) { controller.applyAddressIndex() }
+            } else {
+                stored = normalized
+                key = normalized
+            }
+            isError = refused != null
+            message = refused ?: when {
+                normalized.isEmpty() -> "Off: changes are searched in the newest blocks only."
+                settings.torEnabled() ->
+                    "Saved. Tor routing is on, so the index is not read until you turn Tor routing off."
+                else -> "Saved: the next change wider than the block scan is searched in this importer's index."
+            }
+            saving = false
+        }
     }
     Text("Address index (experimental)", style = MaterialTheme.typography.titleMedium)
     Text(
@@ -306,12 +327,12 @@ private fun AddressIndexSection(controller: NodeController, settings: Settings, 
     Row(verticalAlignment = Alignment.CenterVertically) {
         Button(
             onClick = { save(key) },
-            enabled = key != stored,
+            enabled = key != stored && !saving,
             modifier = Modifier.testTag(WATCH_INDEX_SAVE_TAG),
         ) { Text("Save") }
         if (stored.isNotEmpty()) {
             Spacer(Modifier.width(8.dp))
-            TextButton(onClick = { save("") }) { Text("Turn off") }
+            TextButton(onClick = { save("") }, enabled = !saving) { Text("Turn off") }
         }
     }
     message?.let {

@@ -260,6 +260,33 @@ class BalanceWatchIndexTest {
         assertTrue(p.more)
     }
 
+    @Test
+    fun overlappingUncoveredRangesAreMerged() {
+        assertEquals(
+            listOf(WatchBlockRange(120, 199), WatchBlockRange(100, 105)),
+            BalanceWatch.mergeRanges(
+                listOf(WatchBlockRange(150, 199), WatchBlockRange(120, 160), WatchBlockRange(100, 105), WatchBlockRange(161, 170)),
+            ),
+        )
+    }
+
+    @Test
+    fun twoChangedTokensOfOneAddressShareOneIndexRead() = runBlocking {
+        val dai = Token("0x6B175474E89094C44Da98b954EedeAC495271d0F", "DAI", 18)
+        val r = usdcChangeReader(history = null).apply {
+            pageFor = { f, t -> usdcPage(f, t) }
+            tokenBalances[dai.key] = hashMapOf(holder to "830639613202492681")
+        }
+        val state = usdcState.copy(
+            addresses = usdcState.addresses +
+                (BalanceWatch.key(holder, BalanceWatch.tokenAsset(dai)) to WatchAddressState(WatchSeen("0", 0, lastCheck, -1, 0))),
+        )
+        val changes = BalanceWatch.check(listOf(WatchEntry(holder, "")), state, r, nowMs = 9, tokens = listOf(usdc, dai)).changes
+        assertEquals(2, changes.size)
+        assertTrue(changes.all { it.index?.outcome == WatchIndexOutcome.SEARCHED })
+        assertEquals(1, r.historyAsks.size)
+    }
+
     // ---- fixtures ----
 
     private class IndexReader(private val historyAnswer: String?) : WatchReader {

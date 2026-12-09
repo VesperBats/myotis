@@ -4,6 +4,7 @@ import kotlin.coroutines.cancellation.CancellationException
 import kotlin.jvm.JvmStatic
 import kotlin.time.Clock
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -14,6 +15,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -286,7 +288,12 @@ object BalanceWatch {
      *  verified block (~100–200 KB on mainnet) or its receipts. */
     const val MAX_INDEX_BLOCKS: Int = 16
 
-    /** Unverified internal-call appearances one search names at most (each may cost a block read). */
+    /** How long one address-index read may take when the check itself has no budget left to
+     *  bound it: a cold start of the embedded Swarm node alone takes ~10 s. */
+    internal val INDEX_TIMEOUT: Duration = 60.seconds
+
+    /** Unverified internal-call appearances one search names at most; their blocks are among
+     *  the [MAX_INDEX_BLOCKS] read. */
     internal const val MAX_INDEX_HITS: Int = 5
 
     /** Index entries one search asks for (the engine's page limit is 500). */
@@ -614,6 +621,9 @@ object BalanceWatch {
         val nativeBudget = if (tokensWait && budget.isFinite()) budget / 2 else budget
         val nativeOutOfTime = { started.elapsedNow() >= nativeBudget }
         val watched = entries.mapTo(HashSet()) { it.address }
+        // The address-index pages this check read, by (address, options): the changed tokens
+        // of one address ask the same range with the same roles.
+        val pages = HashMap<String, String?>()
 
         // ---- the native balances: least recently attempted first (never attempted before
         // all), so what a spent budget left out leads the next check, and a read that keeps
@@ -664,7 +674,7 @@ object BalanceWatch {
                 }
                 val index = indexSearch(
                     reader, e.address, old.blockNumber, r.blockNumber, maxScanBlocks, search, scannedFrom,
-                    NATIVE_INDEX_ROLES, outOfTime,
+                    NATIVE_INDEX_ROLES, nativeOutOfTime, { nativeBudget - started.elapsedNow() }, pages,
                     inBlock = { b -> sliceOf(b)?.let { causesIn(it, e.address, b) } },
                     txHashAt = { b, i -> sliceOf(b)?.hashes?.getOrNull(i) },
                 )
@@ -738,7 +748,7 @@ object BalanceWatch {
                 }
                 val index = indexSearch(
                     reader, e.address, was.blockNumber, block, maxTokenScanBlocks, search, scannedFrom,
-                    TOKEN_INDEX_ROLES, outOfTime,
+                    TOKEN_INDEX_ROLES, outOfTime, { budget - started.elapsedNow() }, pages,
                     inBlock = { b ->
                         val logs = if (b in receipts) receipts[b]
                         else reader.receipts(b)?.let { tokenLogs(it, tokenKeys, watched) }.also { receipts[b] = it }
@@ -865,6 +875,8 @@ object BalanceWatch {
         scannedFrom: Long,
         roles: List<String>,
         outOfTime: () -> Boolean,
+        remaining: () -> Duration,
+        pages: MutableMap<String, String?>,
         inBlock: suspend (Long) -> List<WatchCause>?,
         txHashAt: suspend (Long, Int) -> String?,
     ): Pair<WatchIndexSearch, List<WatchCause>>? {
@@ -878,17 +890,27 @@ object BalanceWatch {
             put("limit", INDEX_PAGE_LIMIT)
             put("roles", buildJsonArray { roles.forEach { add(JsonPrimitive(it)) } })
         }.toString()
-        val answer = try {
-            reader.history(address, options)
-        } catch (c: CancellationException) {
-            throw c
-        } catch (t: Throwable) {
-            return WatchIndexSearch(WatchIndexOutcome.UNAVAILABLE, from, to, listOf(WatchBlockRange(from, to))) to emptyList()
+        val unavailable = WatchIndexSearch(WatchIndexOutcome.UNAVAILABLE, from, to, listOf(WatchBlockRange(from, to))) to
+            emptyList<WatchCause>()
+        val cacheKey = "$address|$options"
+        val answer = if (cacheKey in pages) pages[cacheKey] else {
+            // A Swarm read can take a cold start and retries: bounded by what is left of the
+            // budget, and by INDEX_TIMEOUT where the check has none.
+            val bound = minOf(remaining(), INDEX_TIMEOUT)
+            if (bound <= Duration.ZERO) return null
+            val got = try {
+                withTimeoutOrNull(bound) { Result.success(reader.history(address, options)) }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                Result.failure(t)
+            } ?: return unavailable // timed out
+            if (got.isFailure) return unavailable
+            got.getOrNull().also { pages[cacheKey] = it }
         } ?: return null
         val page = when (val p = parseIndexPage(answer, from, to)) {
             IndexPage.Refused -> return null
-            IndexPage.Failed ->
-                return WatchIndexSearch(WatchIndexOutcome.UNAVAILABLE, from, to, listOf(WatchBlockRange(from, to))) to emptyList()
+            IndexPage.Failed -> return unavailable
             is IndexPage.Entries -> p
         }
         // Newest first; a block's roles merged across its entries.
@@ -917,6 +939,7 @@ object BalanceWatch {
         val named = causes.mapNotNullTo(HashSet()) { it.txHash?.lowercase() }
         val hits = ArrayList<WatchIndexHit>()
         for (e in traceOnly.take(MAX_INDEX_HITS)) {
+            if (outOfTime()) break
             val hash = try {
                 txHashAt(e.block, (e.slot - 1).toInt())
             } catch (c: CancellationException) {
@@ -978,11 +1001,24 @@ object BalanceWatch {
             val hi = minOf(b, to)
             return if (lo <= hi) WatchBlockRange(lo, hi) else null
         }
-        val uncovered = (listOf(range(o["headGap"]), range(o["tailGap"])) +
-            ((o["gaps"] as? JsonArray)?.map { range(it) } ?: emptyList()))
-            .filterNotNull().distinct().sortedByDescending { it.fromBlock }
+        val uncovered = mergeRanges(
+            (listOf(range(o["headGap"]), range(o["tailGap"])) + ((o["gaps"] as? JsonArray)?.map { range(it) } ?: emptyList()))
+                .filterNotNull(),
+        )
         val more = (o["next"] as? JsonPrimitive)?.let { it.isString } == true
         return IndexPage.Entries(entries, uncovered, more)
+    }
+
+    /** [ranges] with the overlapping and adjacent ones merged, newest first. */
+    internal fun mergeRanges(ranges: List<WatchBlockRange>): List<WatchBlockRange> {
+        val out = ArrayList<WatchBlockRange>()
+        for (r in ranges.sortedBy { it.fromBlock }) {
+            val last = out.lastOrNull()
+            if (last != null && r.fromBlock <= last.toBlock + 1) {
+                out[out.size - 1] = WatchBlockRange(last.fromBlock, maxOf(last.toBlock, r.toBlock))
+            } else out += r
+        }
+        return out.asReversed().toList()
     }
 
     /** One block's transaction as the native cause search reads it: who sent it, to whom
