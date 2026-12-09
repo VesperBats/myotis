@@ -903,8 +903,9 @@ object BalanceWatch {
             IndexPage.Failed -> return unavailable
             is IndexPage.Entries -> p
         }
-        // Newest first; a block's roles merged across its entries.
-        val byBlock = page.entries.groupBy { it.block }.entries.sortedByDescending { it.key }.associate { it.key to it.value }
+        // Newest first; a block's roles merged across its entries. Only entries in a role asked
+        // for: an engine that answered more must not spend a block read on it.
+        val byBlock = page.entries.filter { e -> e.roles.any { it in roles } }.groupBy { it.block }.entries.sortedByDescending { it.key }.associate { it.key to it.value }
         val causes = ArrayList<WatchCause>()
         var failed = 0
         var read = 0
@@ -1235,6 +1236,9 @@ object BalanceWatch {
             }
             if (uncoveredBlocks < i.toBlock - i.fromBlock + 1) {
                 append(" That it names every such block rests on the index's publisher.")
+                // `trace` is not asked for (NATIVE_INDEX_ROLES): a payment by a contract's
+                // internal call (an unwrap, a multisig payout) is not among those blocks.
+                if (!c.isToken) append(" Internal calls were not searched.")
             }
         }
     }

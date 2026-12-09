@@ -199,6 +199,7 @@ class BalanceWatchIndexTest {
             pageFor = { from, to ->
                 """{"coveredFrom":0,"coveredTo":2000,"headGap":null,"tailGap":null,"gaps":[],
                    "fromBlock":$from,"toBlock":$to,"entries":[
+                     {"block":700,"slot":2,"roles":["trace"]},
                      {"block":500,"slot":1,"roles":["from","trace"]}],"next":null}"""
             }
         }
@@ -213,11 +214,15 @@ class BalanceWatchIndexTest {
         )
         assertEquals(listOf(WatchCause(WatchCauseKind.SENT, 500, "0x" + "50".repeat(32), bob, "2")), c.causes)
         val i = c.index!!
+        // A trace-only entry an engine answered anyway is neither read nor counted.
         assertEquals(1, i.candidates)
         assertEquals(1, i.checked)
+        assertFalse(700L in r.blockReads)
         val text = BalanceWatch.causeSummary(c, "ETH")
         assertTrue(text, text.contains("Address index (Swarm): searched blocks 101–936; it names 1 block."))
-        assertFalse(text, text.contains("Internal call"))
+        // The text says what was not searched, and shows nothing unverified.
+        assertTrue(text, text.contains("Internal calls were not searched."))
+        assertFalse(text, text.contains("unverified"))
     }
 
     @Test

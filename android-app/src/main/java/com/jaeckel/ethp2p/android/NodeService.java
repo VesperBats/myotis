@@ -369,9 +369,11 @@ public final class NodeService extends Service {
     public static String applyAddressIndex(android.content.Context c) {
         synchronized (ADDRESS_INDEX_APPLY_LOCK) {
             StringBuilder importers = new StringBuilder();
+            boolean userSet = false; // any key the user chose, not a shipped default
             for (String[] chain : ADDRESS_INDEX_CHAINS) {
                 String key = addressIndexImporter(c, chain[0]);
                 if (key.isEmpty()) continue;
+                userSet |= prefs(c).contains(K_ADDRESS_INDEX_PREFIX + chain[0]);
                 if (importers.length() > 0) importers.append(',');
                 importers.append('"').append(chain[1]).append("\":\"").append(key).append('"');
             }
@@ -386,6 +388,13 @@ public final class NodeService extends Service {
             }
             if (answer == null || !answer.contains("\"error\"")) return null;
             if (importers.length() == 0) return null; // nothing asked: a refusal changes nothing
+            if (!userSet) {
+                // Only the shipped default, on an engine without the Swarm reader (the Java
+                // engine, a build without it): nothing the user asked for, so no warning on
+                // every boot; the watch searches no index, as with no key.
+                LogBuffer.i(TAG, "address index: the default importer is not used by this engine");
+                return null;
+            }
             LogBuffer.w(TAG, "address index settings refused: " + answer);
             return "The engine did not take the importer key: " + answer;
         }
