@@ -2101,7 +2101,9 @@ pub fn get_storage_at_json(
 /// selector, held to the pin rules of `myotis_net::el::getproof`: a head tag,
 /// `finalized`, or the number of a block whose state root this node holds
 /// attested — the verified head, one of the recent heads before it, the
-/// finalized block. Any other near-head number is NOT answered from head state
+/// finalized block; with the early head on (`MYOTIS_EARLY_HEAD`), also an
+/// early head above the verified head, for its own number or hash only, at
+/// the configured level. Any other near-head number is NOT answered from head state
 /// as the other reads answer it, since the caller checks the proof against
 /// that block's own `stateRoot`. Since ABI 47 (#641) `block` may also be a
 /// 32-byte block HASH: the proof is pinned to the attested root of exactly the
@@ -5238,12 +5240,10 @@ mod tests {
             early_head: Some(myotis_net::early_head::EarlyHead {
                 slot: 15_831_232,
                 block_root: [0x5e; 32],
-                parent_root: [0x11; 32],
                 level: myotis_consensus::headvote::HeadLevel::HalfCommittee,
                 signatures: 301,
                 block_number: 26_590_936,
                 block_hash: [0xcb; 32],
-                parent_hash: [0x22; 32],
                 state_root: [0x32; 32],
                 receipts_root: [0x28; 32],
                 transactions_root: [0xc0; 32],

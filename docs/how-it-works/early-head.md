@@ -75,9 +75,11 @@ a safety one.
   levelMs}`, the newest early head whatever its level. `blockMs` / `levelMs`
   are milliseconds into the slot when the block arrived and the level was
   reached.
-- **`eth_getProof`.** A block above the optimistic head that is the newest
-  early head at the configured level (`one` or `half`) answers for its own
-  number and its own hash, at its state root. `latest` stays the optimistic
+- **`eth_getProof`.** A block above the optimistic head that is one of the
+  kept early heads at the configured level (`one` or `half`) answers for its
+  own number and its own hash, at its state root, until the optimistic head
+  reaches it. While two kept early heads carry the same number on different
+  blocks (a fork across slots), neither answers. `latest` stays the optimistic
   head. A proof is still pinned to exactly the block it names — a client checks
   it against that block's `stateRoot` — so nothing here serves a proof at a
   root that is not the named block's (el/getproof.rs, *The pin rules*).
@@ -98,11 +100,21 @@ root, not the index, so anyone can resend a member's message under another
 index. The remembered key is therefore a cache, never a claim. A key can be
 remembered for several indices, an index for two keys, and a remembered key
 that fails falls back to the search, so a relabelled message can neither
-block the real member nor count a position twice. Verifications are capped
-per slot (2048, ~2 s of CPU at worst; the cap refills only when the slot moves
-forward, so alternating slots cannot refill it), and the first minutes of a
-period learn the map gradually: `oneSignature` arrives at once,
-`halfCommittee` once enough of the map is known. A message the cap cannot
+block the real member nor count a position twice. Nothing is answered from
+the cache without a verification: a message whose positions are already
+counted is still checked before it is called a duplicate, and a key that
+keeps failing for an index is replaced by the one that verifies.
+
+Verifications are capped per slot in two pools of 1024 each (~1 ms apiece):
+one for messages checked against a remembered key, so the 512 honest
+messages of a slot fit whatever else arrives, and one for the search that
+places validators. Both refill when the wall clock moves to a new slot,
+never on a message's own slot, so messages labelled with a future slot cannot
+spend or refill a budget out of turn. A message that verifies under no key of
+its subnet cannot have come from an honest forwarder, which checks the
+signature first, so the peer that sent it is skipped for two slots. The first
+minutes of a period learn the map gradually: `oneSignature` arrives at once,
+`halfCommittee` once enough of the map is known. A message the budget cannot
 place is not counted, never guessed.
 
 ## Gossip conduct
@@ -115,10 +127,25 @@ binding is inferred, see the index problem above), so a peer that relabels a
 member's message would make an accept forward one the network rejects; and a
 decoding gap on our side must not cost an honest peer its score. A light
 client in the mesh that forwards nothing is a leecher; that is the price of
-not vouching for what it cannot check. While the early head runs, the sync loop keeps dialing pool
-peers up to 40 connections; gossipsub keeps a connection open while its peer
-is in one of our meshes. The message id, the 10 MiB cap and the heartbeat are
-the consensus spec's.
+not vouching for what it cannot check.
+
+What a peer can make this node do is bounded per peer. A `sync_committee_*`
+message over 256 bytes on the wire is dropped before it is queued, and the
+queue to the counting thread holds at most 64 MiB of payload besides its
+4096 messages. A peer may have two blocks per slot decoded, failed decodes
+included, and a slot keeps at most 16 candidate blocks. A block is read for
+its slot from the SSZ prefix before anything is hashed, and its transactions
+are hashed last, after cheap checks: at most 32,768 transactions (a block of
+over 680M gas) and none empty. That keeps a crafted list of a million empty
+transactions (about 200 KB compressed) from costing millions of hashes.
+
+While the early head runs, the sync loop keeps dialing pool peers up to 40
+connections, each over its addresses TCP first where the peer is known to
+stall on QUIC, one address at a time as requests dial. Gossipsub keeps a
+connection open while its peer is in one of our meshes. The message id, the
+10 MiB frame cap and the heartbeat are the consensus spec's, and only a host
+running the early head uses them; every other host keeps gossipsub's
+defaults.
 
 ## Costs
 
@@ -131,7 +158,8 @@ period.
 
 - Gloas (EIP-7732) blocks carry a payload bid, not the payload: the state root
   comes with the separate execution payload envelope. The early head does not
-  run from a network's Gloas fork on until that is added.
+  run from a network's Gloas fork on until that is added: a host started past
+  the fork leaves it off with a warning.
 - Placement by trial could become one pairing per message with a per-root
   table of `e(H(m), pk)` for the 512 keys.
 - Peers are dialed from the light-client pool as they come; preferring peers

@@ -472,6 +472,16 @@ impl ExecAnchor {
                 && !head.is_some_and(|h| e.block_number <= h)
                 && (number == Some(e.block_number) || hash == Some(&e.block_hash))
         })?;
+        // Two kept heads of one number on different blocks (a fork across
+        // slots): neither is served, so a newer block with fewer signatures
+        // never displaces a better-attested one, nor the other way round.
+        let forked = inner
+            .early_heads
+            .iter()
+            .any(|o| o.block_number == e.block_number && o.block_hash != e.block_hash);
+        if forked {
+            return None;
+        }
         Some((e.block_number, e.state_root))
     }
 
@@ -1290,12 +1300,10 @@ mod tests {
         EarlyHead {
             slot,
             block_root: [slot as u8; 32],
-            parent_root: [0; 32],
             level,
             signatures: if level == HeadLevel::HalfCommittee { 300 } else { 1 },
             block_number: number,
             block_hash: [number as u8; 32],
-            parent_hash: [0; 32],
             state_root: [0xa0 | number as u8; 32],
             receipts_root: [0; 32],
             transactions_root: [0; 32],
@@ -1341,6 +1349,11 @@ mod tests {
         anchor.set_early_reads(Some(HeadLevel::HalfCommittee));
         assert_eq!(anchor.early_proof_target(Some(51), None), Some((51, root)));
         assert_eq!(anchor.early_head_at(101).unwrap().block_number, 51);
+        // A second kept head of the same number, another block: refused.
+        let mut fork = early(103, 51, HeadLevel::OneSignature);
+        fork.block_hash = [0x77; 32];
+        anchor.set_early_head(fork);
+        assert_eq!(anchor.early_proof_target(Some(51), None), None);
         // Once the optimistic head reaches it, the ordinary rules answer.
         anchor.update_optimistic(102, 52, [52; 32], [51; 32], [0xa0 | 52u8; 32], 2);
         assert_eq!(anchor.early_proof_target(Some(52), None), None);

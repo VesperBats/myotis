@@ -29,11 +29,17 @@
 //! position twice. (Nor is it relayed: the caller never forwards these
 //! messages, since the index binding is only inferred.)
 //!
-//! Every verification is bounded per slot ([`HeadVotes::with_trial_budget`]),
-//! the budget refilling only when the message slot moves forward, so the first
-//! slots of a period learn the map gradually instead of spending seconds of
-//! CPU at once, and a flood costs at most one budget per slot; a message the
-//! budget cannot place is not counted, never guessed.
+//! Verifications are bounded per slot in two pools
+//! ([`HeadVotes::with_trial_budget`]): one for messages checked against a
+//! remembered key (one verification each, so the 512 honest messages of a
+//! slot fit whatever else arrives) and one for the search that places a
+//! validator. Both refill when the caller's WALL CLOCK moves to a new slot
+//! ([`HeadVotes::set_clock`]), never on a message's own slot, so messages
+//! labelled with a future slot cannot spend or refill a budget out of turn.
+//! A message the budget cannot place is not counted, never guessed. A message
+//! that verifies under no key of its subnet is [`Verdict::Invalid`]: an honest
+//! forwarder validated it, so the caller may hold it against the peer that
+//! sent it.
 //!
 //! Nothing here is final. A committee position that signs a block root says
 //! that member saw it as the head; a reorg can still drop it. The early head
@@ -51,9 +57,10 @@ pub const SYNC_COMMITTEE_SUBNET_COUNT: usize = 4;
 pub const SUBCOMMITTEE_SIZE: usize = SYNC_COMMITTEE_SIZE / SYNC_COMMITTEE_SUBNET_COUNT;
 /// The half-committee level: 256 of 512 positions.
 pub const HALF_COMMITTEE: usize = SYNC_COMMITTEE_SIZE / 2;
-/// Default BLS verifications per slot (~1 ms each): the 512 messages of
-/// remembered validators plus trials placing the rest.
-pub const DEFAULT_TRIALS_PER_SLOT: usize = 2048;
+/// Default BLS verifications per slot (~1 ms each) in EACH of the two pools:
+/// messages checked against a remembered key (the 512 of a slot, with room
+/// for a validator on several subnets), and the search placing the rest.
+pub const DEFAULT_TRIALS_PER_SLOT: usize = 1024;
 /// Keys one validator index may remember (see the module doc).
 pub const MAX_KEYS_PER_INDEX: usize = 2;
 /// Validator indices remembered at most: a member's real index plus room for
@@ -140,8 +147,8 @@ impl HeadLevel {
 pub enum Verdict {
     /// Verified; `positions` committee positions newly counted for its root.
     Counted { positions: usize },
-    /// Every position of this validator's only remembered key was already
-    /// counted for this root: nothing verified, nothing changed.
+    /// Verified, but every position of its key was already counted for this
+    /// root: nothing changed.
     Duplicate,
     /// No key of its subnet verifies it (the whole subnet was tried).
     Invalid,
@@ -161,9 +168,6 @@ impl Positions {
         self.0[w] |= b;
         new
     }
-    fn contains(&self, i: usize) -> bool {
-        self.0[i / 64] & (1u64 << (i % 64)) != 0
-    }
     fn len(&self) -> usize {
         self.0.iter().map(|w| w.count_ones() as usize).sum()
     }
@@ -176,17 +180,15 @@ pub struct HeadVotes {
     /// Position → the lowest position holding the same key: a key's identity.
     key_of: Vec<u16>,
     /// Validator index → the keys (as `key_of` identities) its messages
-    /// verified under: a cache, see the module doc.
+    /// verified under, the latest last: a cache, see the module doc.
     placed: BTreeMap<u64, Vec<u16>>,
-    /// `(slot, validator, subnet)` already tried against every key of the
-    /// subnet without a match: not tried again in that slot.
-    exhausted: BTreeSet<(u64, u64, u8)>,
     tallies: BTreeMap<(u64, Root), Positions>,
     trials_per_slot: usize,
-    /// The highest message slot seen (the budget's slot), and what is left of
-    /// its budget. `None` before the first message.
-    budget_slot: Option<u64>,
-    budget_left: usize,
+    /// The wall-clock slot the budgets belong to ([`Self::set_clock`]).
+    clock: Option<u64>,
+    /// What is left this slot for remembered keys, and for the search.
+    known_left: usize,
+    search_left: usize,
 }
 
 impl HeadVotes {
@@ -202,18 +204,31 @@ impl HeadVotes {
             committee,
             key_of,
             placed: BTreeMap::new(),
-            exhausted: BTreeSet::new(),
             tallies: BTreeMap::new(),
             trials_per_slot: DEFAULT_TRIALS_PER_SLOT,
-            budget_slot: None,
-            budget_left: 0,
+            clock: None,
+            known_left: DEFAULT_TRIALS_PER_SLOT,
+            search_left: DEFAULT_TRIALS_PER_SLOT,
         }
     }
 
-    /// Spend at most `trials` BLS verifications per slot.
+    /// Spend at most `trials` BLS verifications per slot in each pool.
     pub fn with_trial_budget(mut self, trials: usize) -> Self {
         self.trials_per_slot = trials;
+        self.known_left = trials;
+        self.search_left = trials;
         self
+    }
+
+    /// The caller's wall-clock slot: the budgets refill when it moves on.
+    pub fn set_clock(&mut self, now: u64) {
+        if self.clock.is_none_or(|c| now > c) {
+            if self.clock.is_some() {
+                self.known_left = self.trials_per_slot;
+                self.search_left = self.trials_per_slot;
+            }
+            self.clock = Some(now);
+        }
     }
 
     pub fn period(&self) -> u64 {
@@ -229,15 +244,6 @@ impl HeadVotes {
         myotis_bls::fast_aggregate_verify(self.committee.pubkey(position), 1, signing_root, signature)
     }
 
-    /// Take one verification from the budget; false when it is spent.
-    fn spend(&mut self) -> bool {
-        if self.budget_left == 0 {
-            return false;
-        }
-        self.budget_left -= 1;
-        true
-    }
-
     /// Every committee position holding key `key`.
     fn positions_of(&self, key: u16) -> Vec<u16> {
         (0..SYNC_COMMITTEE_SIZE as u16).filter(|&q| self.key_of[q as usize] == key).collect()
@@ -248,13 +254,28 @@ impl HeadVotes {
         range.into_iter().any(|q| self.key_of[q] == key)
     }
 
-    fn remember(&mut self, validator: u64, key: u16) {
+    /// Remember `key` for `validator`; with the entry full, `key` takes the
+    /// place of one that just failed for it (`failed`), else of the oldest.
+    fn remember(&mut self, validator: u64, key: u16, failed: &[u16]) {
         if !self.placed.contains_key(&validator) && self.placed.len() >= MAX_PLACED {
             return;
         }
         let keys = self.placed.entry(validator).or_default();
-        if !keys.contains(&key) && keys.len() < MAX_KEYS_PER_INDEX {
-            keys.push(key);
+        if keys.contains(&key) {
+            return;
+        }
+        if keys.len() >= MAX_KEYS_PER_INDEX {
+            let drop = keys.iter().position(|k| failed.contains(k)).unwrap_or(0);
+            keys.remove(drop);
+        }
+        keys.push(key);
+    }
+
+    fn counted(&mut self, key: (u64, Root), k: u16) -> Verdict {
+        let positions = self.positions_of(k);
+        match self.count(key, &positions) {
+            0 => Verdict::Duplicate,
+            n => Verdict::Counted { positions: n },
         }
     }
 
@@ -262,43 +283,29 @@ impl HeadVotes {
     /// sync-committee domain of its slot's fork is `signing_root` (the caller
     /// knows the fork schedule; see `verify::compute_signing_root`). The caller
     /// also checks that the message's slot belongs to this committee's period
-    /// (`period(slot + 1)`: the committee that includes it in the next block).
+    /// (`period(slot + 1)`: the committee that includes it in the next block),
+    /// and keeps [`Self::set_clock`] current. Nothing is answered without a
+    /// verification: a remembered key is only where the search starts.
     pub fn observe(&mut self, msg: &SyncCommitteeMessage, subnet: u8, signing_root: &Root) -> Verdict {
         let subnet_usize = subnet as usize;
         if subnet_usize >= SYNC_COMMITTEE_SUBNET_COUNT {
             return Verdict::Invalid;
         }
-        // The budget belongs to the highest slot seen: a message of an older
-        // slot spends what is left, so alternating slots cannot refill it.
-        if self.budget_slot.is_none_or(|b| msg.slot > b) {
-            self.budget_slot = Some(msg.slot);
-            self.budget_left = self.trials_per_slot;
-        }
         let key = (msg.slot, msg.beacon_block_root);
         let remembered = self.placed.get(&msg.validator_index).cloned().unwrap_or_default();
-        let known: Vec<u16> = remembered.iter().copied().filter(|&k| self.key_in_subnet(k, subnet_usize)).collect();
-        if remembered.len() == 1 && known.len() == 1 {
-            let tally = self.tallies.get(&key).copied().unwrap_or_default();
-            if self.positions_of(known[0]).iter().all(|&p| tally.contains(p as usize)) {
-                return Verdict::Duplicate;
-            }
-        }
+        let known: Vec<u16> = remembered.iter().rev().copied().filter(|&k| self.key_in_subnet(k, subnet_usize)).collect();
         for &k in &known {
-            if !self.spend() {
+            if self.known_left == 0 {
                 return Verdict::Unplaced;
             }
+            self.known_left -= 1;
             if self.verify(k as usize, signing_root, &msg.signature) {
-                let positions = self.positions_of(k);
-                return Verdict::Counted { positions: self.count(key, &positions) };
+                return self.counted(key, k);
             }
         }
 
-        // Not (or wrongly) remembered: try the subnet's other keys.
-        let trial = (msg.slot, msg.validator_index, subnet);
-        if self.exhausted.contains(&trial) {
-            return Verdict::Invalid;
-        }
-        if self.budget_left == 0 {
+        // Not (or wrongly) remembered: search the subnet's other keys.
+        if self.search_left == 0 {
             return Verdict::Unplaced;
         }
         let range = subnet_usize * SUBCOMMITTEE_SIZE..(subnet_usize + 1) * SUBCOMMITTEE_SIZE;
@@ -310,16 +317,15 @@ impl HeadVotes {
             }
         }
         for k in candidates {
-            if !self.spend() {
+            if self.search_left == 0 {
                 return Verdict::Unplaced;
             }
+            self.search_left -= 1;
             if self.verify(k as usize, signing_root, &msg.signature) {
-                self.remember(msg.validator_index, k);
-                let positions = self.positions_of(k);
-                return Verdict::Counted { positions: self.count(key, &positions) };
+                self.remember(msg.validator_index, k, &known);
+                return self.counted(key, k);
             }
         }
-        self.exhausted.insert(trial);
         Verdict::Invalid
     }
 
@@ -338,10 +344,9 @@ impl HeadVotes {
         HeadLevel::of(self.signatures(slot, root))
     }
 
-    /// Forget tallies and exhausted trials of slots below `min_slot`.
+    /// Forget tallies of slots below `min_slot`.
     pub fn prune(&mut self, min_slot: u64) {
         self.tallies.retain(|(slot, _), _| *slot >= min_slot);
-        self.exhausted.retain(|(slot, _, _)| *slot >= min_slot);
     }
 }
 
@@ -455,10 +460,10 @@ mod tests {
         // Member 5's real message, resent first under index 99.
         let forged = msg(10, root, 99, &keys[5], &signing_root);
         assert_eq!(votes.observe(&forged, 0, &signing_root), Verdict::Counted { positions: 1 });
-        // The real message under index 5 still counts nothing new, and is
-        // not refused: the position is the same.
+        // The real message under index 5 verifies and counts nothing new:
+        // the position is the same, and it is not refused.
         let real = msg(10, root, 5, &keys[5], &signing_root);
-        assert_eq!(votes.observe(&real, 0, &signing_root), Verdict::Counted { positions: 0 });
+        assert_eq!(votes.observe(&real, 0, &signing_root), Verdict::Duplicate);
         assert_eq!(votes.signatures(10, &root), 1);
         // Member 6's message resent under member 5's index, then member 5's
         // own message of the next slot: counted under key 5, not refused.
@@ -467,6 +472,48 @@ mod tests {
         let own = msg(11, [2; 32], 5, &keys[5], &signing_root);
         assert_eq!(votes.observe(&own, 0, &signing_root), Verdict::Counted { positions: 1 });
         assert_eq!(votes.signatures(11, &[2; 32]), 1);
+    }
+
+    #[test]
+    fn a_relabelled_message_cached_first_does_not_drop_the_members_own_vote() {
+        let (c, keys) = committee(512);
+        let mut votes = HeadVotes::new(0, c);
+        let signing_root = [7u8; 32];
+        let root = [1u8; 32];
+        // Member 8's message resent under index 7 before 7 has spoken: index 7
+        // now remembers key 8.
+        assert_eq!(votes.observe(&msg(10, root, 7, &keys[8], &signing_root), 0, &signing_root), Verdict::Counted { positions: 1 });
+        // Member 8 itself: already counted.
+        assert_eq!(votes.observe(&msg(10, root, 8, &keys[8], &signing_root), 0, &signing_root), Verdict::Duplicate);
+        // Member 7's own message for the same root: verified, not answered
+        // from the cache, and counted.
+        assert_eq!(votes.observe(&msg(10, root, 7, &keys[7], &signing_root), 0, &signing_root), Verdict::Counted { positions: 1 });
+        assert_eq!(votes.signatures(10, &root), 2);
+        // Two wrong keys pushed onto index 9 are replaced by its own once it
+        // verifies: its next message costs one verification.
+        let (c, keys) = committee(512);
+        let mut votes = HeadVotes::new(0, c).with_trial_budget(200);
+        votes.set_clock(20);
+        votes.observe(&msg(20, root, 9, &keys[1], &signing_root), 0, &signing_root);
+        votes.observe(&msg(20, root, 9, &keys[2], &signing_root), 0, &signing_root);
+        assert_eq!(votes.observe(&msg(20, root, 9, &keys[9], &signing_root), 0, &signing_root), Verdict::Counted { positions: 1 });
+        votes.set_clock(21);
+        assert_eq!(votes.observe(&msg(21, root, 9, &keys[9], &signing_root), 0, &signing_root), Verdict::Counted { positions: 1 });
+        assert_eq!(votes.known_left, 199, "found under its first remembered key");
+    }
+
+    #[test]
+    fn garbage_cannot_spend_the_remembered_keys_pool() {
+        let (c, keys) = committee(512);
+        let mut votes = HeadVotes::new(0, c).with_trial_budget(130);
+        let signing_root = [7u8; 32];
+        votes.set_clock(10);
+        // Place member 3, then flood the search with a bad signature.
+        assert_eq!(votes.observe(&msg(10, [1; 32], 3, &keys[3], &signing_root), 0, &signing_root), Verdict::Counted { positions: 1 });
+        let junk = msg(10, [1; 32], 1000, &keys[3], &[9u8; 32]);
+        assert_eq!(votes.observe(&junk, 0, &signing_root), Verdict::Unplaced);
+        // The search pool is spent; a remembered member still counts.
+        assert_eq!(votes.observe(&msg(10, [2; 32], 3, &keys[3], &signing_root), 0, &signing_root), Verdict::Counted { positions: 1 });
     }
 
     #[test]
@@ -509,16 +556,21 @@ mod tests {
         let (c, keys) = committee(512);
         let mut votes = HeadVotes::new(0, c).with_trial_budget(10);
         let signing_root = [7u8; 32];
+        votes.set_clock(10);
         // Position 100 needs 101 trials in subnet 0: over a budget of 10.
         let m = msg(10, [1; 32], 1, &keys[100], &signing_root);
         assert_eq!(votes.observe(&m, 0, &signing_root), Verdict::Unplaced);
         // Position 3 would need 4, but this slot's budget is spent.
         let m3 = msg(10, [1; 32], 2, &keys[3], &signing_root);
         assert_eq!(votes.observe(&m3, 0, &signing_root), Verdict::Unplaced);
-        // A new slot, a new budget.
+        // A message labelled with a later slot does not refill it...
         let m3 = msg(11, [1; 32], 2, &keys[3], &signing_root);
+        assert_eq!(votes.observe(&m3, 0, &signing_root), Verdict::Unplaced);
+        // ...the wall clock's next slot does.
+        votes.set_clock(11);
         assert_eq!(votes.observe(&m3, 0, &signing_root), Verdict::Counted { positions: 1 });
         // Going back a slot does not refill it: slot 10 spends the 6 left.
+        votes.set_clock(10);
         let m100 = msg(10, [1; 32], 1, &keys[100], &signing_root);
         assert_eq!(votes.observe(&m100, 0, &signing_root), Verdict::Unplaced);
         let m50 = msg(11, [1; 32], 3, &keys[50], &signing_root);

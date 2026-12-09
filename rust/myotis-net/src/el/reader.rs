@@ -7311,7 +7311,10 @@ impl ElReader {
     /// `eth_getProof` (EIP-1186): the account's proof and one proof per storage
     /// key, every one fetched and verified at ONE root — the attested root of
     /// exactly the block `block` names, by the pin rules of
-    /// [`crate::el::getproof`] — or refused. Hedged across peers like the
+    /// [`crate::el::getproof`], or, with the early head on, an early head's
+    /// state root for that head's own number or hash while it is above the
+    /// optimistic head ([`ExecAnchor::early_proof_target`]) — or refused.
+    /// Hedged across peers like the
     /// other state reads; an attempt is the whole proof from one peer, so a
     /// peer that fails any part of it is a miss and another peer's attempt
     /// answers. Unlike those reads, there is no fallback to a peer's own head:

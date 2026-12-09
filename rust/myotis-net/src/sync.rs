@@ -1541,8 +1541,16 @@ pub struct SyncHandle {
 
 impl SyncHandle {
     /// Start syncing. Must be called from within a tokio runtime.
-    pub fn start(config: ChainConfig) -> Result<SyncHandle, String> {
+    pub fn start(mut config: ChainConfig) -> Result<SyncHandle, String> {
         let (status_tx, status_rx) = watch::channel(SyncStatus::initial());
+
+        // The early head reads Electra/Fulu blocks only: past Gloas it would
+        // hold no topic, so it is refused at the start rather than run empty
+        // (no gossip channel, eth2 gossip settings or peer top-up for nothing).
+        if config.early_head.is_some() && crate::early_head::topics_at(&config, config.wall_clock_epoch()).is_empty() {
+            tracing::warn!(chain = config.name, "early head requested, but this chain is past Gloas, whose blocks it cannot read yet — left off");
+            config.early_head = None;
+        }
 
         // Local Status the responder serves pre-bootstrap: the trusted
         // checkpoint (a real block root — Lighthouse's relevance check
@@ -4716,9 +4724,14 @@ async fn top_up_gossip_peers(client: &ReqRespClient, pool: &mut PeerPool) {
     let n = pool.peers.len();
     let want = PER_ROUND.min(crate::early_head::GOSSIP_TARGET_PEERS - connected).min(n);
     let start = pool.gossip_sweep % n;
-    let batch: Vec<(PeerId, Multiaddr)> = (0..want)
+    // Every address: the swarm orders them TCP first where the peer is on
+    // `TcpFirst` and falls back one at a time, as the request path does.
+    let batch: Vec<(PeerId, Vec<Multiaddr>)> = (0..want)
         .map(|k| &pool.peers[(start + k) % n])
-        .map(|p| (p.id, p.dial_addrs().into_iter().next().unwrap_or_else(|| p.addr.clone())))
+        .map(|p| {
+            let addrs = p.dial_addrs();
+            (p.id, if addrs.is_empty() { vec![p.addr.clone()] } else { addrs })
+        })
         .collect();
     pool.gossip_sweep = pool.gossip_sweep.wrapping_add(want);
     client.dial_for_gossip(batch).await;

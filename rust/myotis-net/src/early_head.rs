@@ -30,7 +30,7 @@
 //! index holds the key that signed a sync-committee message (`headvote`), so
 //! relaying either could forward what the network rejects.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -40,6 +40,7 @@ use myotis_consensus::spec;
 use myotis_consensus::store::LightClientStore;
 use myotis_consensus::types::SyncCommittee;
 use myotis_consensus::verify::{compute_domain, compute_signing_root};
+use libp2p::PeerId;
 use tokio::sync::{mpsc, watch};
 
 use crate::el::anchor::ExecAnchor;
@@ -49,8 +50,20 @@ use crate::sync::ChainConfig;
 /// Slots a candidate block or a tally is kept after its slot.
 const KEEP_SLOTS: u64 = 4;
 /// Candidate blocks kept per slot: an honest slot has one (two on an
-/// equivocation); the rest of a flood is dropped before it is hashed.
-const BLOCKS_PER_SLOT: usize = 4;
+/// equivocation). With [`BLOCK_ATTEMPTS_PER_PEER`] it takes that many
+/// distinct peers to fill a slot with junk.
+const BLOCKS_PER_SLOT: usize = 16;
+/// Blocks one peer may have decoded per slot, failed decodes included: what
+/// bounds the hashing a peer can cause, since a block that fails is never
+/// stored.
+const BLOCK_ATTEMPTS_PER_PEER: u8 = 2;
+/// 342 of 512, the ≥ 2/3 participation the optimistic head's own rule needs:
+/// logged when a block reaches it, to measure how early that is.
+const TWO_THIRDS_MEASURED: usize = 342;
+/// Slots a peer's sync-committee messages are skipped after it forwarded one
+/// that verifies under no key of its subnet (an honest forwarder checks the
+/// signature first).
+const PENALTY_SLOTS: u64 = 2;
 /// Connected peers the sync loop keeps dialing toward while the early head
 /// runs (`sync::top_up_gossip_peers`).
 pub const GOSSIP_TARGET_PEERS: usize = 40;
@@ -62,13 +75,11 @@ pub const GOSSIP_QUEUE: usize = 4096;
 pub struct EarlyHead {
     pub slot: u64,
     pub block_root: [u8; 32],
-    pub parent_root: [u8; 32],
     pub level: HeadLevel,
     /// Committee positions (of 512) whose signatures over `block_root` verified.
     pub signatures: usize,
     pub block_number: u64,
     pub block_hash: [u8; 32],
-    pub parent_hash: [u8; 32],
     pub state_root: [u8; 32],
     pub receipts_root: [u8; 32],
     pub transactions_root: [u8; 32],
@@ -216,6 +227,11 @@ struct Counter {
     votes: BTreeMap<u64, HeadVotes>,
     /// When each `(slot, root)` first reached each level, ms into its slot.
     reached: BTreeMap<(u64, [u8; 32], HeadLevel), u64>,
+    /// Blocks each peer had decoded, per slot ([`BLOCK_ATTEMPTS_PER_PEER`]).
+    block_attempts: HashMap<(u64, PeerId), u8>,
+    /// Peers whose sync-committee messages are skipped, until a slot
+    /// ([`PENALTY_SLOTS`]).
+    penalized: HashMap<PeerId, u64>,
     /// The wall-clock slot (the config's clock; a fixed one in tests).
     now_slot: Box<dyn Fn() -> u64 + Send>,
 }
@@ -231,6 +247,8 @@ impl Counter {
             blocks: BTreeMap::new(),
             votes: BTreeMap::new(),
             reached: BTreeMap::new(),
+            block_attempts: HashMap::new(),
+            penalized: HashMap::new(),
             now_slot: Box::new(move || clock.current_slot_estimate()),
         }
     }
@@ -265,25 +283,33 @@ impl Counter {
         let Some(kind) = kind_of(&msg.topic) else {
             return GossipVerdict::Ignore;
         };
+        let now = (self.now_slot)();
+        if matches!(kind, Kind::SyncCommittee(_)) && self.penalized.get(&msg.source).is_some_and(|&until| now <= until) {
+            return GossipVerdict::Ignore;
+        }
         let Some(data) = decompress_gossip(&msg.data) else {
             return GossipVerdict::Ignore;
         };
         self.prune();
         match kind {
-            Kind::Block => {
-                self.on_block(&data);
-                GossipVerdict::Ignore
+            Kind::Block => self.on_block(&data, msg.source),
+            Kind::SyncCommittee(subnet) => {
+                if let Some(c) = committees {
+                    if self.on_sync_message(&data, subnet, c) == Some(Verdict::Invalid) {
+                        tracing::debug!(peer = %msg.source, "early head: sync-committee message under no key — peer skipped");
+                        self.penalized.insert(msg.source, now.saturating_add(PENALTY_SLOTS));
+                    }
+                }
             }
-            Kind::SyncCommittee(subnet) => match committees {
-                Some(c) => self.on_sync_message(&data, subnet, c),
-                None => GossipVerdict::Ignore,
-            },
         }
+        // Every message is ignored, counted or not (see the module doc).
+        GossipVerdict::Ignore
     }
 
-    fn on_block(&mut self, data: &[u8]) {
-        // The slot first, from the SSZ prefix, so a flood of blocks costs no
-        // hashing past the first few of a slot.
+    fn on_block(&mut self, data: &[u8], source: PeerId) {
+        // The slot first, from the SSZ prefix, and the peer's allowance for it,
+        // so neither a flood of blocks nor of blocks that fail late costs
+        // hashing past a peer's few attempts.
         let Some(slot) = peek_block_slot(data) else {
             return;
         };
@@ -292,6 +318,11 @@ impl Counter {
         {
             return;
         }
+        let attempts = self.block_attempts.entry((slot, source)).or_insert(0);
+        if *attempts >= BLOCK_ATTEMPTS_PER_PEER {
+            return;
+        }
+        *attempts += 1;
         let block = match decode_signed_block(data, self.preset) {
             Ok(b) => b,
             Err(e) => {
@@ -309,12 +340,12 @@ impl Counter {
         self.publish(slot, root);
     }
 
-    fn on_sync_message(&mut self, data: &[u8], subnet: u8, committees: &Committees) -> GossipVerdict {
-        let Ok(msg) = SyncCommitteeMessage::decode(data) else {
-            return GossipVerdict::Ignore;
-        };
+    /// The tally's verdict on a sync-committee message; `None` when it was
+    /// not counted at all (malformed, off the clock, no committee).
+    fn on_sync_message(&mut self, data: &[u8], subnet: u8, committees: &Committees) -> Option<Verdict> {
+        let msg = SyncCommitteeMessage::decode(data).ok()?;
         if !self.slot_is_current(msg.slot) {
-            return GossipVerdict::Ignore;
+            return None;
         }
         // The committee that signs at `slot` is the one the next block's
         // aggregate is checked against: the period of `slot + 1`.
@@ -322,12 +353,9 @@ impl Counter {
         let committee = if period == committees.period {
             &committees.current
         } else if period == committees.period + 1 {
-            match &committees.next {
-                Some(next) => next,
-                None => return GossipVerdict::Ignore,
-            }
+            committees.next.as_ref()?
         } else {
-            return GossipVerdict::Ignore;
+            return None;
         };
         let votes = self
             .votes
@@ -341,14 +369,12 @@ impl Counter {
             &self.config.genesis_validators_root,
         );
         let signing_root = compute_signing_root(&msg.beacon_block_root, &domain);
-        // Never relayed, counted or not: the signature checks the key, but
-        // which validator index holds that key is only inferred (`headvote`),
-        // and a peer that relabels a message would make an Accept forward one
-        // the network rejects.
-        if let Verdict::Counted { .. } = votes.observe(&msg, subnet, &signing_root) {
+        votes.set_clock((self.now_slot)());
+        let verdict = votes.observe(&msg, subnet, &signing_root);
+        if let Verdict::Counted { .. } = verdict {
             self.publish(msg.slot, msg.beacon_block_root);
         }
-        GossipVerdict::Ignore
+        Some(verdict)
     }
 
     /// Publish `(slot, root)` as the early head if its block is here, a level
@@ -384,12 +410,10 @@ impl Counter {
         let head = EarlyHead {
             slot,
             block_root: root,
-            parent_root: block.header.parent_root,
             level,
             signatures,
             block_number: e.block_number,
             block_hash: e.block_hash,
-            parent_hash: e.parent_hash,
             state_root: e.state_root,
             receipts_root: e.receipts_root,
             transactions_root: e.transactions_root,
@@ -404,6 +428,11 @@ impl Counter {
             tracing::info!(slot, number = head.block_number, root = %hex(&root), level = level.as_str(),
                 signatures, block_ms = head.block_ms, level_ms, "early head");
         }
+        // Not a level (see `HeadLevel`): measured only, for the 2/3 bar every
+        // other read rests on (`TWO_THIRDS_MEASURED`).
+        if signatures >= TWO_THIRDS_MEASURED && current.as_ref().is_none_or(|c| c.block_root != root || c.signatures < TWO_THIRDS_MEASURED) {
+            tracing::info!(slot, number = head.block_number, signatures, ms = now_ms, "early head: two thirds of the committee");
+        }
         self.anchor.set_early_head(head);
     }
 
@@ -411,6 +440,9 @@ impl Counter {
         let floor = (self.now_slot)().saturating_sub(KEEP_SLOTS);
         self.blocks.retain(|_, (b, _)| b.header.slot >= floor);
         self.reached.retain(|(slot, _, _), _| *slot >= floor);
+        self.block_attempts.retain(|(slot, _), _| *slot >= floor);
+        let now = (self.now_slot)();
+        self.penalized.retain(|_, until| *until >= now);
         let period = spec::compute_sync_committee_period_with(floor + 1, self.config.slots_per_period());
         self.votes.retain(|p, _| *p >= period);
         for v in self.votes.values_mut() {
@@ -512,6 +544,7 @@ mod tests {
             id: libp2p::gossipsub::MessageId::from(vec![0u8]),
             source: libp2p::PeerId::random(),
             data,
+            charge: Default::default(),
         };
         let signed = |p: usize| {
             let m = SyncCommitteeMessage {
