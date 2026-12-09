@@ -348,3 +348,102 @@ fn a_filtered_page_holds_only_what_the_filter_keeps_and_is_still_full() {
         }
     }
 }
+
+/// [`Chunks`], with the first `fails` reads of one chunk failing for now (a fresh node's "no
+/// usable peers yet").
+struct Flaky<'a> {
+    chunks: &'a Chunks,
+    target: [u8; 32],
+    fails: std::sync::Mutex<u32>,
+}
+
+impl myotis_addr1::client::ChunkSource for Flaky<'_> {
+    fn chunk(
+        &self,
+        address: [u8; 32],
+        expect_missing: bool,
+    ) -> impl std::future::Future<Output = Result<Option<Vec<u8>>, myotis_addr1::client::SourceError>> + Send {
+        let fail = address == self.target && {
+            let mut left = self.fails.lock().unwrap();
+            let fail = *left > 0;
+            *left = left.saturating_sub(1);
+            fail
+        };
+        let got = self.chunks.chunk(address, expect_missing);
+        async move {
+            if fail {
+                return Err(myotis_addr1::client::SourceError::Transient("no BZZ peers available".into()));
+            }
+            got.await
+        }
+    }
+}
+
+/// Counts the waits; lets `allow` of them happen.
+struct Waits {
+    asked: std::sync::Mutex<Vec<u32>>,
+    allow: usize,
+}
+
+impl myotis_addr1::client::Pause for Waits {
+    fn pause(&self, attempt: u32) -> impl std::future::Future<Output = bool> + Send {
+        let mut asked = self.asked.lock().unwrap();
+        asked.push(attempt);
+        let ok = asked.len() <= self.allow;
+        async move { ok }
+    }
+}
+
+#[test]
+fn a_slice_that_failed_for_now_is_read_again_before_it_is_a_gap() {
+    use myotis_addr1::client::{ChunkSource as _, Filter, Index, SLICE_RETRIES};
+    let chunks = Chunks::new();
+    let owner: [u8; 20] = unhex(OWNER).try_into().unwrap();
+    let head = {
+        let index = Index::new(&chunks, CHAIN, owner);
+        let origin = block_on(index.origin()).unwrap();
+        block_on(index.head(&origin, 0)).unwrap().1
+    };
+    // The oldest slice's descriptor: read last, as on Swarm mainnet when the node was fresh.
+    let oldest = *slices_to_read(&head, None).unwrap().slices.last().unwrap();
+    let target = soc_address(&slice_id(CHAIN, oldest.0, oldest.1), &owner);
+    assert!(block_on(chunks.chunk(target, false)).unwrap().is_some());
+    let (address, want) = expected().into_iter().next().unwrap();
+    let all: Vec<Entry> = want.iter().rev().copied().collect();
+    let flaky = |fails| Flaky { chunks: &chunks, target, fails: std::sync::Mutex::new(fails) };
+    let waits = |allow| Waits { asked: Default::default(), allow };
+
+    // Two failures, three retries allowed: read on the third attempt, no gap.
+    let source = flaky(2);
+    let w = waits(usize::MAX);
+    let page = block_on(Index::new(&source, CHAIN, owner).page_retrying(&head, &address, None, 10_000, &Filter::default(), &w)).unwrap();
+    assert_eq!((page.entries.clone(), page.gaps.len()), (all.clone(), 0));
+    assert_eq!(*w.asked.lock().unwrap(), vec![1, 2]);
+
+    // More failures than retries: a gap after SLICE_RETRIES waits.
+    let source = flaky(SLICE_RETRIES + 1);
+    let w = waits(usize::MAX);
+    let page = block_on(Index::new(&source, CHAIN, owner).page_retrying(&head, &address, None, 10_000, &Filter::default(), &w)).unwrap();
+    assert_eq!(page.gaps.len(), 1);
+    assert_eq!(*w.asked.lock().unwrap(), (1..=SLICE_RETRIES).collect::<Vec<_>>());
+
+    // No time left for a wait: a gap at once.
+    let source = flaky(1);
+    let w = waits(0);
+    let page = block_on(Index::new(&source, CHAIN, owner).page_retrying(&head, &address, None, 10_000, &Filter::default(), &w)).unwrap();
+    assert_eq!(page.gaps.len(), 1);
+    assert_eq!(*w.asked.lock().unwrap(), vec![1]);
+
+    // `page` itself never retries.
+    let source = flaky(1);
+    let page = block_on(Index::new(&source, CHAIN, owner).page(&head, &address, None, 10_000, &Filter::default())).unwrap();
+    assert_eq!(page.gaps.len(), 1);
+
+    // A chunk peers answered as missing is not asked again: a gap, no wait.
+    let mut withheld = Chunks::new();
+    withheld.0.remove(&target);
+    let w = waits(usize::MAX);
+    let page = block_on(Index::new(&withheld, CHAIN, owner).page_retrying(&head, &address, None, 10_000, &Filter::default(), &w)).unwrap();
+    assert_eq!(page.gaps.len(), 1);
+    assert!(w.asked.lock().unwrap().is_empty());
+}

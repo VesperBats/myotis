@@ -1003,6 +1003,31 @@ mod reader {
     const STARTUP_WAIT: Duration = Duration::from_secs(20);
     /// The most one page may take, retries included.
     const READ_DEADLINE: Duration = Duration::from_secs(120);
+    /// What a slice retry must leave of [`READ_DEADLINE`]: one chunk read's own timeout
+    /// (`SwarmConfig::mainnet`), so a retry never turns the whole page into a timeout.
+    const RETRY_MARGIN: Duration = Duration::from_secs(60);
+
+    /// A slice read that failed for now (on a fresh node: "no usable peers yet", which ant
+    /// answers at once for every read in its first seconds) is read again after 1, 2 and 4 s,
+    /// while the page's deadline leaves [`RETRY_MARGIN`] after the wait. Without it, every
+    /// slice read in that window became a gap (measured on Swarm mainnet, 2026-12-09: the
+    /// oldest slice of a live index missing on every cold read, all of them after 30 s).
+    struct Backoff {
+        deadline: Instant,
+    }
+
+    impl myotis_addr1::client::Pause for Backoff {
+        fn pause(&self, attempt: u32) -> impl std::future::Future<Output = bool> + Send {
+            let wait = Duration::from_secs(1u64 << attempt.saturating_sub(1).min(4));
+            let fits = Instant::now() + wait + RETRY_MARGIN <= self.deadline;
+            async move {
+                if fits {
+                    tokio::time::sleep(wait).await;
+                }
+                fits
+            }
+        }
+    }
 
     /// Stop the node, if one runs: it shuts down when the last read holding it lets go.
     pub fn stop() {
@@ -1102,6 +1127,7 @@ mod reader {
         let start = hint(chain_id, importer).max(floor);
         let before = opts.before();
         let (limit, filter) = (opts.limit, opts.filter());
+        let pause = Backoff { deadline: Instant::now() + READ_DEADLINE };
         let read = rt.block_on(async {
             let index = Index::new(node.as_ref(), chain_id, importer);
             let attempts = async {
@@ -1109,7 +1135,7 @@ mod reader {
                     let attempt = async {
                         let origin = index.origin().await?;
                         let (n, head) = index.head(&origin, start).await?;
-                        let page = index.page(&head, address, before, limit, &filter).await?;
+                        let page = index.page_retrying(&head, address, before, limit, &filter, &pause).await?;
                         Ok::<_, ReadError>(Read { head_update: n, page })
                     };
                     match attempt.await {
