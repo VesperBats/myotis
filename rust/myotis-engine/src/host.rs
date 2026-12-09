@@ -1127,7 +1127,7 @@ pub fn status_json(handle: i64) -> String {
         // Each arm carries the handle's network name so the status object can
         // report the handle's OWN network (see `status_object`).
         Created(&'static str, u64),
-        Running(&'static str, SyncStatus, u64, Option<Arc<ElReader>>),
+        Running(&'static str, SyncStatus, u64, Option<Arc<ElReader>>, Option<myotis_net::early_head::EarlyHead>),
         // The status frozen at pause time (warm beacon fields keep showing).
         Paused(&'static str, SyncStatus, u64),
         Unknown,
@@ -1155,6 +1155,7 @@ pub fn status_json(handle: i64) -> String {
                 sync.status(),
                 config.wall_clock_period(),
                 reader.clone(),
+                sync.early_head(),
             ),
             Some(ChainEntry::Paused(config, frozen, _)) => {
                 Snap::Paused(config.name, frozen.clone(), config.wall_clock_period())
@@ -1190,8 +1191,8 @@ pub fn status_json(handle: i64) -> String {
             wall,
             ElCounts { upgrade_advisory, usage, metering, checkpoint_alarm: stored_alarm.clone(), ..ElCounts::default() },
         ),
-        Snap::Running(network, status, wall, reader) => {
-            let el = match reader {
+        Snap::Running(network, status, wall, reader, early_head) => {
+            let mut el = match reader {
                 Some(r) => engine.rt.block_on(async {
                     {
                         let (h_asked, h_served, b_asked, b_served) = r.serve_stats();
@@ -1217,11 +1218,13 @@ pub fn status_json(handle: i64) -> String {
                             checkpoint_alarm: r.checkpoint_alarm().or_else(|| stored_alarm.clone()),
                             usage,
                             metering,
+                            early_head: None, // set below, from the sync handle
                         }
                     }
                 }),
                 None => ElCounts { upgrade_advisory, usage, metering, checkpoint_alarm: stored_alarm.clone(), ..ElCounts::default() },
             };
+            el.early_head = early_head;
             status_object(Lifecycle::Running, network, Some(status), wall, el)
         }
         // EL counts are zero while paused: the pool/discovery are torn down. The
@@ -1285,6 +1288,9 @@ struct ElCounts {
     usage: Option<UsageSnapshot>,
     /// The host's last metering report (engine-wide).
     metering: Metering,
+    /// The newest early head (`myotis_net::early_head`), on a running handle
+    /// whose network runs it; None otherwise.
+    early_head: Option<myotis_net::early_head::EarlyHead>,
 }
 
 /// The handle's fork watch — created on its first spin_up from the network's
@@ -2095,7 +2101,9 @@ pub fn get_storage_at_json(
 /// selector, held to the pin rules of `myotis_net::el::getproof`: a head tag,
 /// `finalized`, or the number of a block whose state root this node holds
 /// attested — the verified head, one of the recent heads before it, the
-/// finalized block. Any other near-head number is NOT answered from head state
+/// finalized block; with the early head on (`MYOTIS_EARLY_HEAD`), also an
+/// early head above the verified head that two thirds of the sync committee
+/// signed, for its own number or hash only. Any other near-head number is NOT answered from head state
 /// as the other reads answer it, since the caller checks the proof against
 /// that block's own `stateRoot`. Since ABI 47 (#641) `block` may also be a
 /// 32-byte block HASH: the proof is pinned to the attested root of exactly the
@@ -4392,6 +4400,34 @@ fn status_object(
     );
     // The host's word on the device's network (`ChainHandle`-independent).
     obj.insert("networkMetering".into(), el.metering.as_str().into());
+    // The early head (docs/how-it-works/early-head.md): null, or the newest
+    // block the sync committee's gossiped signatures name, with its level
+    // (`oneSignature` / `halfCommittee` / `twoThirds`) and its signature count
+    // of 512. `verified` is true from two thirds on: the optimistic head's own
+    // bar, so the block counts as verified (owner's decision, 2026-12-09) and
+    // `eth_getProof` serves at it. NEVER final; older wrappers ignore the
+    // unknown key.
+    obj.insert(
+        "earlyHead".into(),
+        match &el.early_head {
+            Some(h) => serde_json::json!({
+                "slot": h.slot,
+                "blockRoot": hex32(&h.block_root),
+                "level": h.level.as_str(),
+                "verified": h.level >= myotis_consensus::headvote::HeadLevel::TwoThirds,
+                "signatures": h.signatures,
+                "blockNumber": h.block_number,
+                "blockHash": hex32(&h.block_hash),
+                "stateRoot": hex32(&h.state_root),
+                "receiptsRoot": hex32(&h.receipts_root),
+                "transactionsRoot": hex32(&h.transactions_root),
+                "timestamp": h.timestamp,
+                "blockMs": h.block_ms,
+                "levelMs": h.level_ms,
+            }),
+            None => serde_json::Value::Null,
+        },
+    );
     // A hand-built object of primitives always serializes; fall back to the
     // literal not-started shape rather than panic on the (impossible) error.
     serde_json::to_string(&serde_json::Value::Object(obj))
@@ -4414,7 +4450,7 @@ const NOT_STARTED_FALLBACK: &str = concat!(
     r#""finalizedBlockNumber":0,"executionBlockNumber":0,"elHunting":false,"#,
     r#""peerHeaderRequests":0,"peerHeaderRequestsServed":0,"#,
     r#""peerBodyRequests":0,"peerBodyRequestsServed":0,"upgradeAdvisory":null,"checkpointAlarm":null,"#,
-    r#""dataUsage":null,"networkMetering":"UNKNOWN","dnsDiscovery":null}"#,
+    r#""dataUsage":null,"networkMetering":"UNKNOWN","dnsDiscovery":null,"earlyHead":null}"#,
 );
 
 #[cfg(test)]
@@ -5204,6 +5240,20 @@ mod tests {
                 today: crate::usage::DayTotals { rx: 400, tx: 60, metered_rx: 100, metered_tx: 9 },
             }),
             metering: Metering::Metered,
+            early_head: Some(myotis_net::early_head::EarlyHead {
+                slot: 15_831_232,
+                block_root: [0x5e; 32],
+                level: myotis_consensus::headvote::HeadLevel::HalfCommittee,
+                signatures: 301,
+                block_number: 26_590_936,
+                block_hash: [0xcb; 32],
+                state_root: [0x32; 32],
+                receipts_root: [0x28; 32],
+                transactions_root: [0xc0; 32],
+                timestamp: 1_796_798_807,
+                block_ms: 1_850,
+                level_ms: 4_400,
+            }),
         };
         let synced: serde_json::Value = serde_json::from_str(&status_object(
             Lifecycle::Running,
@@ -5228,6 +5278,24 @@ mod tests {
             })
         );
         assert_eq!(synced["networkMetering"], "METERED");
+        assert_eq!(
+            synced["earlyHead"],
+            serde_json::json!({
+                "slot": 15_831_232u64,
+                "blockRoot": hex32(&[0x5e; 32]),
+                "level": "halfCommittee",
+                "verified": false,
+                "signatures": 301,
+                "blockNumber": 26_590_936u64,
+                "blockHash": hex32(&[0xcb; 32]),
+                "stateRoot": hex32(&[0x32; 32]),
+                "receiptsRoot": hex32(&[0x28; 32]),
+                "transactionsRoot": hex32(&[0xc0; 32]),
+                "timestamp": 1_796_798_807u64,
+                "blockMs": 1_850,
+                "levelMs": 4_400,
+            })
+        );
         assert_eq!(synced["finalizedSlot"], 100);
         assert_eq!(synced["peerHeaderRequests"], 6);
         assert_eq!(synced["peerHeaderRequestsServed"], 2);
