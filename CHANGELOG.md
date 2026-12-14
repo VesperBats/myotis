@@ -92,6 +92,14 @@ its trust anchors and release checks.
   instead of the refusal. Names registered in ENSv2 stay refused until the
   engine reads ENSv2's registries (#937, #671).
 
+### Security
+
+- hickory-resolver 0.26.4, for its security release: unbounded memory
+  allocation when parsing a question section, a UDP client that stops
+  listening for the answer after a malformed message, and DNSSEC validation
+  and cache fixes. It is used by the EIP-1459 DNS walk on desktop, the daemon
+  and `myotis-rpcd`, not on Android or iOS.
+
 ## [0.1.25] - 2026-11-26
 
 ### Added
