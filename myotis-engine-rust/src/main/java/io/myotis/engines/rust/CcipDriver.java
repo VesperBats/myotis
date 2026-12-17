@@ -46,7 +46,10 @@ import java.util.regex.Pattern;
  * round (ENSIP-21) and its callback re-enters the Universal Resolver. For a
  * reverse query it reads the primary name and then forward-checks it inside
  * that contract, so an off-chain name with an off-chain address record takes
- * two rounds from the SAME sender: {@link #UNIVERSAL_REVERSE_ROUNDS}.
+ * two rounds from the SAME sender: {@link #UNIVERSAL_REVERSE_ROUNDS}. The
+ * engine then forward-checks the name it got once more, as for any claim
+ * (a step of its own, with its own cap), so such a lookup may take up to four
+ * rounds.
  *
  * <p>Failures throw {@link EngineException}; {@link RustEnsApi} folds them into
  * the result's error field (it never throws).

@@ -271,8 +271,9 @@ pub enum EnsError {
         reverse_claim: Option<String>,
     },
     /// A resolution `eth_call` failed for a non-revert reason (state unavailable,
-    /// halt, unsupported chain). A plain revert is treated as "no record", not an
-    /// error.
+    /// halt, unsupported chain), or the Universal Resolver reported that a gateway
+    /// behind its batch gateway failed (then carrying that revert). A plain revert
+    /// is treated as "no record", not an error.
     Call(EvmError),
     /// The query is outside what this engine can answer for this chain — a
     /// non-`.gno` name on Gnosis Chain, or a reverse lookup there (Genome keeps
@@ -1014,7 +1015,7 @@ fn universal_resolve(
     Some(match caller.eth_call(ur, &abi::encode_resolve(dns, inner_call)) {
         Ok(out) if out.is_empty() => return None,
         Ok(out) => Ok(abi::decode_dynamic_bytes(&out, 0)),
-        Err(EvmError::Reverted { data }) => universal_revert(&data, true),
+        Err(EvmError::Reverted { data }) => universal_revert(&data, true, false),
         Err(e) => Err(EnsError::Call(e)),
     })
 }
@@ -1037,7 +1038,7 @@ fn universal_reverse(
     Some(match caller.eth_call(ur, &call) {
         Ok(out) if out.is_empty() => return None,
         Ok(out) => Ok(decode_name_answer(&out).filter(|n| dns_encode(n).is_ok())),
-        Err(EvmError::Reverted { data }) => universal_revert(&data, false).map(|_| None),
+        Err(EvmError::Reverted { data }) => universal_revert(&data, false, false).map(|_| None),
         Err(e) => Err(EnsError::Call(e)),
     })
 }
@@ -1048,17 +1049,24 @@ const HTTP_ERROR_SELECTOR: [u8; 4] = [0x01, 0x80, 0x01, 0x52];
 /// The Universal Resolver's `ResolverError(bytes)`, wrapping a resolver's revert.
 const RESOLVER_ERROR_SELECTOR: [u8; 4] = [0x95, 0xc0, 0xc7, 0x52];
 
-/// Classify a revert of the Universal Resolver (a direct call or its callback):
-/// an `OffchainLookup` is the batch-gateway round, as [`revert_outcome`] reads it;
-/// a gateway that failed (`HttpError`, or a `ResolverError` wrapping one) is an
-/// error to retry, never "no record"; every other revert of its own
-/// (`ResolverNotFound`, `ResolverNotContract`, `UnsupportedResolverProfile`,
-/// `ReverseAddressMismatch`, a `ResolverError` wrapping a resolver's plain revert)
-/// is no record, as a plain revert is on the walk.
-fn universal_revert(data: &[u8], wrapped: bool) -> Result<Option<Vec<u8>>, EnsError> {
-    let gateway_failed = data.starts_with(&HTTP_ERROR_SELECTOR)
+/// Solidity's `Error(string)`.
+const ERROR_STRING_SELECTOR: [u8; 4] = [0x08, 0xc3, 0x79, 0xa0];
+
+/// Classify a revert of the Universal Resolver, from a direct call or (`callback`)
+/// from its batch-gateway callback: an `OffchainLookup` is the batch-gateway round,
+/// as [`revert_outcome`] reads it; a gateway that failed (`HttpError`, or a
+/// `ResolverError` wrapping one) is an error to retry, never "no record", and so is
+/// any `Error(string)`, bare or wrapped, from the callback, where it is a batch
+/// failure or an off-chain answer its resolver refused (an expired signature);
+/// every other revert of its own (`ResolverNotFound`, `ResolverNotContract`,
+/// `UnsupportedResolverProfile`, `ReverseAddressMismatch`, a `ResolverError`
+/// wrapping a resolver's on-chain revert) is no record, as a plain revert is on the
+/// walk.
+fn universal_revert(data: &[u8], wrapped: bool, callback: bool) -> Result<Option<Vec<u8>>, EnsError> {
+    let failed = |e: &[u8]| e.starts_with(&HTTP_ERROR_SELECTOR) || (callback && e.starts_with(&ERROR_STRING_SELECTOR));
+    let gateway_failed = failed(data)
         || (data.starts_with(&RESOLVER_ERROR_SELECTOR)
-            && abi::decode_dynamic_bytes(&data[4..], 0).is_some_and(|inner| inner.starts_with(&HTTP_ERROR_SELECTOR)));
+            && abi::decode_dynamic_bytes(&data[4..], 0).is_some_and(|inner| failed(&inner)));
     if gateway_failed {
         return Err(EnsError::Call(EvmError::Reverted { data: data.to_vec() }));
     }
@@ -1117,7 +1125,7 @@ pub fn ccip_callback(
         // The Universal Resolver's callback reverts as its direct call does: a
         // failed gateway behind its batch gateway is an error, not no record.
         Err(EvmError::Reverted { data }) if Some(sender) == caller.universal_resolver() => {
-            universal_revert(&data, wrapped)
+            universal_revert(&data, wrapped, true)
         }
         Err(EvmError::Reverted { data }) => revert_outcome(&data, wrapped),
         Err(e) => Err(EnsError::Call(e)),
@@ -1750,6 +1758,20 @@ mod tests {
             ccip_callback(&cb, UNIVERSAL_RESOLVER, [0xef, 0x46, 0xc0, 0xb8], &[0xaa], &[], true),
             Err(EnsError::Call(_))
         ));
+        // An Error(string) from its callback (a batch failure, or an off-chain
+        // answer its resolver refused) is an error too; from a direct call it is
+        // a resolver's on-chain revert, no record.
+        let mut reason = abi::selector("Error(string)").to_vec();
+        reason.extend_from_slice(&[0u8; 64]);
+        assert_eq!(&reason[..4], &ERROR_STRING_SELECTOR);
+        let (r1, r2) = (reason.clone(), reason.clone());
+        let cb2 = MockCaller::new().universal().on(move |t, _| (t == UNIVERSAL_RESOLVER).then(|| Err(EvmError::Reverted { data: r1.clone() })));
+        assert!(matches!(
+            ccip_callback(&cb2, UNIVERSAL_RESOLVER, [0xef, 0x46, 0xc0, 0xb8], &[0xaa], &[], true),
+            Err(EnsError::Call(_))
+        ));
+        let direct2 = MockCaller::new().universal().on(move |t, _| (t == UNIVERSAL_RESOLVER).then(|| Err(EvmError::Reverted { data: r2.clone() })));
+        assert_eq!(resolve_address(&direct2, "x.eth"), Ok(None));
         // The same revert from another contract's callback keeps the walk's rule.
         let other = MockCaller::new().universal().on(|t, _| (t == RESOLVER).then(|| Err(EvmError::Reverted { data: http_error() })));
         assert_eq!(ccip_callback(&other, RESOLVER, [0xcb; 4], &[0xaa], &[], true), Ok(None));
