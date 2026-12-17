@@ -164,6 +164,33 @@ class CcipDriverTest {
     }
 
     @Test
+    void universalResolverReverseGetsItsForwardCheckRoundAndNoMore() {
+        // The Universal Resolver reads the primary name in one round and
+        // forward-checks it in a second, both its own callbacks.
+        String ur = CcipDriver.UNIVERSAL_RESOLVER;
+        String urOffchain = offchainJson("u").replace(SENDER, ur);
+        var gw = new FakeGateway("{\"data\":\"0xaa\"}");
+        List<String> calls = new ArrayList<>();
+        String out = CcipDriver.drive(reverseParams(), urOffchain, gw, p -> {
+            calls.add(p);
+            return calls.size() == 1 ? urOffchain : NAME_OK;
+        });
+        assertEquals(NAME_OK, out);
+        assertEquals(2, gw.requests.size());
+        // A third round is past the cap.
+        var gw3 = new FakeGateway("{\"data\":\"0xaa\"}");
+        EngineException e = assertThrows(EngineException.class, () -> CcipDriver.drive(
+                reverseParams(), urOffchain, gw3, p -> urOffchain));
+        assertTrue(e.getMessage().contains("recursion depth 2"), e.getMessage());
+        assertEquals(2, gw3.requests.size());
+        // A forward query through the Universal Resolver keeps one round.
+        var gw1 = new FakeGateway("{\"data\":\"0xaa\"}");
+        assertThrows(EngineException.class, () -> CcipDriver.drive(
+                addrParams(), urOffchain, gw1, p -> urOffchain));
+        assertEquals(1, gw1.requests.size());
+    }
+
+    @Test
     void forwardCheckRoundEchoesTheReverseClaim() {
         // An on-chain claim (x.cb.id) whose address record is off chain: the
         // first envelope is already the forward check's. Its callback must say

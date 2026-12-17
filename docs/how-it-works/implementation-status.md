@@ -78,7 +78,7 @@ Comparison of the [architecture document](architecture-doc.md) against what is a
 ## 6. ENS Resolution — Via Local EVM over SNAP-Verified State
 **Implemented (both engines; full record-type coverage)**
 
-Resolution runs the ENS contracts in the local EVM (§9) with state served from SNAP proofs — ENSIP-10 wildcard resolution and CCIP-Read (ERC-3668) work for every record type. The Java resolver walks the Registry directly (ENSIP-10), the Rust engine likewise over its own verified `eth_call`s.
+Resolution runs the ENS contracts in the local EVM (§9) with state served from SNAP proofs — ENSIP-10 wildcard resolution and CCIP-Read (ERC-3668) work for every record type. The Rust engine resolves through ENS's Universal Resolver on mainnet and Sepolia (owner's decision, 2026-12-17: `resolve(name, recordCall)` and `reverse(address, 60)`, ENS's own contract finding the resolver for v1, ENSv2 and ENSIP-10 wildcards), and walks the Registry directly for Genome's `.gno` names; the Java resolver still walks the Registry directly (ENSIP-10) until part 2 of `feature/ens-universal-resolver` brings it the Universal Resolver too.
 
 | Record | Spec | IPC command |
 |---|---|---|

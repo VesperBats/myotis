@@ -12551,7 +12551,10 @@ fn continue_ccip_round(
         other => other?,
     };
     let Some(raw) = raw else { return Ok(None) };
-    decode_ccip_answer(caller, query, reverse_claim.as_deref(), &raw)
+    // A round the Universal Resolver called back answers as its direct call does:
+    // a primary name it gives has passed its own forward check.
+    let checked = Some(round.sender) == caller.universal_resolver();
+    decode_ccip_answer(caller, query, reverse_claim.as_deref(), checked, &raw)
 }
 
 /// Decode a CCIP callback's raw answer with the ORIGINAL query's record
@@ -12561,11 +12564,13 @@ fn continue_ccip_round(
 /// direct path (the forward walk may itself surface `OffchainLookup`, which
 /// then carries the claim); `Some(name)`, the forward check of `name` — the
 /// answer is its address record. Callers pass a claim only with a `Reverse`
-/// query.
+/// query. `checked`: the round was the Universal Resolver's, whose primary name
+/// has passed its own forward check, so the claim is the answer.
 fn decode_ccip_answer(
     caller: &dyn myotis_evm::EthCaller,
     query: &EnsQuery,
     reverse_claim: Option<&str>,
+    checked: bool,
     raw: &[u8],
 ) -> Result<Option<EnsRecordValue>, EnsError> {
     Ok(match query {
@@ -12592,6 +12597,9 @@ fn decode_ccip_answer(
             // error a malicious resolver can force.
             None => match myotis_evm::decode_name_answer(raw) {
                 None => None,
+                Some(name) if checked => {
+                    myotis_evm::ens::dns_encode(&name).is_ok().then_some(EnsRecordValue::Name(name))
+                }
                 Some(claimed) => {
                     myotis_evm::verify_reverse_claim(caller, *address, claimed)?.map(EnsRecordValue::Name)
                 }
@@ -14204,6 +14212,10 @@ mod tests {
         fn chain_id(&self) -> u64 {
             1
         }
+        // The registry walk's continuation semantics.
+        fn universal_resolver(&self) -> Option<[u8; 20]> {
+            None
+        }
         fn eth_call(
             &self,
             target: [u8; 20],
@@ -14234,6 +14246,7 @@ mod tests {
             &caller,
             &EnsQuery::Addr { name: "a.eth".into() },
             None,
+            false,
             &addr_word([0xd8; 20]),
         )
         .unwrap();
@@ -14244,6 +14257,7 @@ mod tests {
             &caller,
             &EnsQuery::Pubkey { name: "a.eth".into() },
             None,
+            false,
             &addr_word([0xd8; 20]),
         )
         .unwrap();
@@ -14267,13 +14281,15 @@ mod tests {
             &caller,
             &EnsQuery::Reverse { address: [0xd8; 20] },
             None,
+            false,
             &claimed,
         )
         .unwrap();
         assert_eq!(out, None);
     }
 
-    /// An [`myotis_evm::EthCaller`] answering every call through one closure.
+    /// An [`myotis_evm::EthCaller`] answering every call through one closure,
+    /// resolving by the registry walk (no Universal Resolver).
     struct FnCaller<F>(F);
     impl<F> myotis_evm::EthCaller for FnCaller<F>
     where
@@ -14281,6 +14297,9 @@ mod tests {
     {
         fn chain_id(&self) -> u64 {
             1
+        }
+        fn universal_resolver(&self) -> Option<[u8; 20]> {
+            None
         }
         fn eth_call(
             &self,
@@ -14301,18 +14320,18 @@ mod tests {
         let queried = [0xd8; 20];
         let reverse = EnsQuery::Reverse { address: queried };
         let caller = ScriptedCaller(Vec::new());
-        let out = decode_ccip_answer(&caller, &reverse, Some("x.cb.id"), &addr_word(queried)).unwrap();
+        let out = decode_ccip_answer(&caller, &reverse, Some("x.cb.id"), false, &addr_word(queried)).unwrap();
         assert_eq!(out, Some(EnsRecordValue::Name("x.cb.id".into())));
-        let out = decode_ccip_answer(&caller, &reverse, None, &addr_word(queried)).unwrap();
+        let out = decode_ccip_answer(&caller, &reverse, None, false, &addr_word(queried)).unwrap();
         assert_eq!(out, None, "the same answer read as the claim");
         // The claimed name pointing at someone else is a failed verify.
-        let out = decode_ccip_answer(&caller, &reverse, Some("x.cb.id"), &addr_word([0xba; 20])).unwrap();
+        let out = decode_ccip_answer(&caller, &reverse, Some("x.cb.id"), false, &addr_word([0xba; 20])).unwrap();
         assert_eq!(out, None);
         // The forward check reads nothing on chain: the round already answered it.
         let silent = FnCaller(|_: [u8; 20], _: &[u8]| -> Result<Vec<u8>, myotis_evm::EvmError> {
             panic!("a forward-check round made a call")
         });
-        let out = decode_ccip_answer(&silent, &reverse, Some("x.cb.id"), &addr_word(queried)).unwrap();
+        let out = decode_ccip_answer(&silent, &reverse, Some("x.cb.id"), false, &addr_word(queried)).unwrap();
         assert_eq!(out, Some(EnsRecordValue::Name("x.cb.id".into())));
     }
 
@@ -14444,6 +14463,66 @@ mod tests {
         );
     }
 
+    /// An [`myotis_evm::EthCaller`] on mainnet as production resolves there:
+    /// through the pinned Universal Resolver.
+    struct UrCaller<F>(F);
+    impl<F> myotis_evm::EthCaller for UrCaller<F>
+    where
+        F: Fn([u8; 20], &[u8]) -> Result<Vec<u8>, myotis_evm::EvmError>,
+    {
+        fn chain_id(&self) -> u64 {
+            1
+        }
+        fn eth_call(
+            &self,
+            target: [u8; 20],
+            calldata: &[u8],
+        ) -> Result<Vec<u8>, myotis_evm::EvmError> {
+            (self.0)(target, calldata)
+        }
+    }
+
+    #[test]
+    fn ccip_a_universal_resolver_round_answers_its_checked_primary_name() {
+        // The Universal Resolver's reverse callback returns `(string, address,
+        // address)` after its own forward check: the name is the answer, with no
+        // second forward check here (which would cost another gateway round for
+        // an off-chain forward record).
+        const UR: [u8; 20] = [
+            0xee, 0xee, 0xee, 0xee, 0x14, 0xd7, 0x18, 0xc2, 0xb4, 0x7d, 0x99, 0x23, 0xde, 0xab,
+            0x13, 0x35, 0xe1, 0x44, 0xee, 0xee,
+        ];
+        let mut tuple = vec![0u8; 32];
+        tuple[31] = 0x60;
+        tuple.extend_from_slice(&addr_word([0x6c; 20]));
+        tuple.extend_from_slice(&addr_word([0x6c; 20]));
+        let mut len = vec![0u8; 32];
+        len[31] = 7;
+        tuple.extend_from_slice(&len);
+        tuple.extend_from_slice(b"x.cb.id");
+        tuple.extend_from_slice(&[0u8; 25]);
+        let caller = UrCaller(move |t: [u8; 20], _: &[u8]| {
+            assert_eq!(t, UR, "only the Universal Resolver's callback runs");
+            Ok(tuple.clone())
+        });
+        let round = CcipRound {
+            sender: UR,
+            callback_function: [0xef, 0x46, 0xc0, 0xb8],
+            response: vec![0xaa],
+            extra_data: vec![],
+            wrapped: false,
+        };
+        let reverse = EnsQuery::Reverse {
+            address: [0xd8; 20],
+        };
+        assert_eq!(
+            continue_ccip_round(&caller, &reverse, None, &round).unwrap(),
+            Some(EnsRecordValue::Name("x.cb.id".into()))
+        );
+        // A round of another contract is not the Universal Resolver's check.
+        assert_eq!(myotis_evm::EthCaller::universal_resolver(&caller), Some(UR));
+    }
+
     #[test]
     fn ccip_reverse_claim_round_hands_its_offchain_forward_check_the_claim() {
         // A claim round (off-chain claim) whose forward check is off chain too:
@@ -14472,7 +14551,7 @@ mod tests {
         claimed.extend_from_slice(&len);
         claimed.extend_from_slice(b"x.cb.id");
         claimed.extend_from_slice(&[0u8; 25]);
-        let out = decode_ccip_answer(&caller, &EnsQuery::Reverse { address: [0xd8; 20] }, None, &claimed);
+        let out = decode_ccip_answer(&caller, &EnsQuery::Reverse { address: [0xd8; 20] }, None, false, &claimed);
         match out {
             Err(EnsError::OffchainLookup { wrapped: true, reverse_claim, .. }) => {
                 assert_eq!(reverse_claim.as_deref(), Some("x.cb.id"));

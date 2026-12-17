@@ -1,13 +1,23 @@
 //! ENS resolution (EL-C-5) over verified `eth_call`s.
 //!
-//! Mirrors the Java `EnsResolver` direct registry-walk (NOT the Universal
-//! Resolver): find the resolver for the name (or an ancestor, for ENSIP-10
-//! wildcard), detect a wildcard/extended resolver via `supportsInterface`, then
-//! call the record method (`addr(bytes32)`, …) directly (legacy) or wrap it in
-//! `resolve(bytes,bytes)` (ENSIP-10). Every step is an `eth_call` against
-//! verified state, abstracted behind [`EthCaller`] so the walk is unit-testable
-//! without a node. The Universal Resolver resolves nothing here; it is asked
-//! only whether ENSv2 decides a name, for [`resolve_ownership`] (#671).
+//! On a chain where ENS deployed its Universal Resolver (mainnet, Sepolia), every
+//! record and the primary name are resolved THROUGH it (owner's decision,
+//! 2026-12-17): `resolve(dnsName, recordCall)` and `reverse(address, 60)`, ENS's own
+//! contract deciding how a name finds its resolver (v1 registry, ENSIP-10 wildcards,
+//! ENSv2's registries, ENSIP-19 default primary names) and, for a primary name,
+//! running the forward check. A later ENS change is an upgrade of that contract,
+//! not a change here. Every call still runs against verified state.
+//!
+//! Elsewhere (Genome's `.gno` names on Gnosis Chain), and wherever an [`EthCaller`]
+//! names no Universal Resolver ([`EthCaller::universal_resolver`]), the Java
+//! `EnsResolver`'s direct registry-walk resolves: find the resolver for the name (or
+//! an ancestor, for ENSIP-10 wildcard), detect a wildcard/extended resolver via
+//! `supportsInterface`, then call the record method (`addr(bytes32)`, …) directly
+//! (legacy) or wrap it in `resolve(bytes,bytes)` (ENSIP-10). Every step is an
+//! `eth_call` against verified state, abstracted behind [`EthCaller`] so both paths
+//! are unit-testable without a node. Ownership ([`resolve_ownership`]) reads the
+//! registries directly and asks the Universal Resolver only whether ENSv2 decides a
+//! name (#671).
 //!
 //! Scope: forward records ([`resolve_address`] and the other `resolve_*`
 //! record types), [`resolve_ownership`], and reverse resolution
@@ -365,6 +375,14 @@ pub trait EthCaller {
     /// ([`Namespace::for_chain`]). Required, so no caller can silently hash a
     /// Gnosis name into the ENS tree; [`ExecutorCaller`] reports its block's id.
     fn chain_id(&self) -> u64;
+
+    /// The Universal Resolver that resolves records and primary names on this
+    /// chain, or `None` for the registry walk: by default the chain's pinned one
+    /// ([`Namespace::for_chain`]: mainnet, Sepolia, retired Holesky; none for
+    /// Genome). A test of the walk's own semantics overrides it with `None`.
+    fn universal_resolver(&self) -> Option<[u8; 20]> {
+        Namespace::for_chain(self.chain_id()).and_then(|ns| ns.universal_resolver)
+    }
 }
 
 /// Binds an [`EvmExecutor`] + [`BlockContext`] as an [`EthCaller`] (anonymous
@@ -800,6 +818,9 @@ pub fn reverse_resolve(
         // (Java `resolveName` parity).
         return Err(EnsError::Unsupported(NO_GNO_REVERSE));
     }
+    if let Some(ur) = caller.universal_resolver() {
+        return universal_reverse(caller, ur, address);
+    }
     let rev_name = reverse_name(address);
     let rev_node = namehash(&rev_name);
     // name(node) → the claimed primary name (empty/malformed → no record).
@@ -941,6 +962,9 @@ fn resolve_record(
     // "no record" — even when the walk would find no resolver or the legacy
     // path wouldn't need the wire form.
     let dns = dns_encode(name)?;
+    if let Some(ur) = caller.universal_resolver() {
+        return universal_resolve(caller, ur, &dns, inner_call);
+    }
 
     let Some(info) = find_resolver(caller, name)? else {
         return Ok(None);
@@ -960,6 +984,54 @@ fn resolve_record(
             Err(EvmError::Reverted { data }) => revert_outcome(&data, false),
             Err(e) => Err(EnsError::Call(e)),
         }
+    }
+}
+
+/// The coin type of a primary name on Ethereum (ENSIP-11: SLIP-44's ETH), the one
+/// [`universal_reverse`] asks for.
+const ETH_COIN_TYPE: u64 = 60;
+
+/// Resolve `inner_call` for the name `dns` encodes through the Universal Resolver
+/// `ur`: `resolve(dns, inner_call)` returns `(bytes result, address resolver)`, the
+/// result being what the name's resolver returned for `inner_call`, however the
+/// Universal Resolver found it. Its own reverts (`ResolverNotFound`,
+/// `ResolverNotContract`, `UnsupportedResolverProfile`, `ResolverError` wrapping a
+/// resolver's revert) are no record, as a plain revert is on the walk. An
+/// `OffchainLookup` (the Universal Resolver's batch-gateway round, ENSIP-21) is
+/// `wrapped`: its callback returns the same `(bytes, address)`, unwrapped as an
+/// ENSIP-10 answer is.
+fn universal_resolve(
+    caller: &dyn EthCaller,
+    ur: [u8; 20],
+    dns: &[u8],
+    inner_call: &[u8],
+) -> Result<Option<Vec<u8>>, EnsError> {
+    match caller.eth_call(ur, &abi::encode_resolve(dns, inner_call)) {
+        Ok(out) => Ok(abi::decode_dynamic_bytes(&out, 0)),
+        Err(EvmError::Reverted { data }) => revert_outcome(&data, true),
+        Err(e) => Err(EnsError::Call(e)),
+    }
+}
+
+/// The primary name of `address` through the Universal Resolver `ur`:
+/// `reverse(address, 60)` returns `(string name, address resolver, address
+/// reverseResolver)`, having read the reverse record (ENSIP-19: the address's own,
+/// else its default primary name) and checked that the name's address record is
+/// `address` again. An empty name is none; so is a mismatch
+/// (`ReverseAddressMismatch`) and any other revert of its own, and a name that is
+/// not a valid ENS name (no forward check could have passed). An `OffchainLookup`
+/// is not `wrapped`: its callback returns the same tuple, whose first word is the
+/// name as a `name(bytes32)` answer encodes it.
+fn universal_reverse(
+    caller: &dyn EthCaller,
+    ur: [u8; 20],
+    address: [u8; 20],
+) -> Result<Option<String>, EnsError> {
+    let call = abi::encode_call_bytes_u64("reverse(bytes,uint256)", &address, ETH_COIN_TYPE);
+    match caller.eth_call(ur, &call) {
+        Ok(out) => Ok(decode_name_answer(&out).filter(|n| dns_encode(n).is_ok())),
+        Err(EvmError::Reverted { data }) => revert_outcome(&data, false).map(|_| None),
+        Err(e) => Err(EnsError::Call(e)),
     }
 }
 
@@ -1114,11 +1186,19 @@ mod tests {
         handlers: Vec<Box<dyn Fn([u8; 20], &[u8]) -> Option<Result<Vec<u8>, EvmError>>>>,
         calls: RefCell<usize>,
         chain: u64,
+        /// The Universal Resolver resolution goes through: none by default, so a
+        /// test of the registry walk reads the registry ([`MockCaller::universal`]).
+        universal: Option<[u8; 20]>,
     }
 
     impl MockCaller {
         fn new() -> MockCaller {
-            MockCaller { handlers: Vec::new(), calls: RefCell::new(0), chain: 1 }
+            MockCaller { handlers: Vec::new(), calls: RefCell::new(0), chain: 1, universal: None }
+        }
+        /// Resolve through the chain's pinned Universal Resolver, as production does.
+        fn universal(mut self) -> Self {
+            self.universal = Namespace::for_chain(self.chain).and_then(|ns| ns.universal_resolver);
+            self
         }
         fn on_chain(mut self, chain: u64) -> Self {
             self.chain = chain;
@@ -1147,6 +1227,10 @@ mod tests {
 
         fn chain_id(&self) -> u64 {
             self.chain
+        }
+
+        fn universal_resolver(&self) -> Option<[u8; 20]> {
+            self.universal
         }
     }
 
@@ -1362,6 +1446,220 @@ mod tests {
             .on(move |t, cd| (t == RESOLVER && sel(cd) == supports_sel).then(revert))
             .on(move |t, _cd| (t == RESOLVER).then(revert));
         assert_eq!(resolve_address(&plain, "plain.eth"), Ok(None));
+    }
+
+    // ---- The Universal Resolver (owner's decision, 2026-12-17) ----
+
+    /// ABI `(bytes result, address resolver)`, as `UR.resolve` returns it.
+    fn ur_resolve_answer(result: &[u8], resolver: [u8; 20]) -> Vec<u8> {
+        let mut out = vec![0u8; 32];
+        out[31] = 0x40;
+        out.extend_from_slice(&addr_word(resolver));
+        let mut len = vec![0u8; 32];
+        len[31] = result.len() as u8;
+        out.extend_from_slice(&len);
+        out.extend_from_slice(result);
+        out.extend(std::iter::repeat_n(0u8, (32 - result.len() % 32) % 32));
+        out
+    }
+
+    /// ABI `(string name, address resolver, address reverseResolver)`, as
+    /// `UR.reverse` returns it.
+    fn ur_reverse_answer(name: &str) -> Vec<u8> {
+        let mut out = vec![0u8; 32];
+        out[31] = 0x60;
+        out.extend_from_slice(&addr_word(RESOLVER));
+        out.extend_from_slice(&addr_word(RESOLVER));
+        let mut len = vec![0u8; 32];
+        len[31] = name.len() as u8;
+        out.extend_from_slice(&len);
+        out.extend_from_slice(name.as_bytes());
+        out.extend(std::iter::repeat_n(0u8, (32 - name.len() % 32) % 32));
+        out
+    }
+
+    fn custom_error(signature: &str) -> Result<Vec<u8>, EvmError> {
+        let mut data = abi::selector(signature).to_vec();
+        data.extend_from_slice(&[0u8; 64]);
+        Err(EvmError::Reverted { data })
+    }
+
+    #[test]
+    fn production_callers_resolve_through_the_universal_resolver_where_one_is_pinned() {
+        struct Plain(u64);
+        impl EthCaller for Plain {
+            fn eth_call(&self, _: [u8; 20], _: &[u8]) -> Result<Vec<u8>, EvmError> {
+                unreachable!()
+            }
+            fn chain_id(&self) -> u64 {
+                self.0
+            }
+        }
+        assert_eq!(Plain(1).universal_resolver(), Some(UNIVERSAL_RESOLVER));
+        assert_eq!(
+            Plain(11_155_111).universal_resolver(),
+            Some(UNIVERSAL_RESOLVER)
+        );
+        // Genome's tree has none: .gno names keep the registry walk.
+        assert_eq!(Plain(100).universal_resolver(), None);
+        assert_eq!(Plain(10_200).universal_resolver(), None);
+    }
+
+    #[test]
+    fn a_record_is_the_universal_resolvers_answer_for_the_named_call() {
+        let resolve_sel = abi::selector("resolve(bytes,bytes)");
+        let node = namehash("vitalik.eth");
+        let want = abi::encode_resolve(
+            &dns_encode("vitalik.eth").unwrap(),
+            &abi::encode_call_bytes32("addr(bytes32)", &node),
+        );
+        let caller = MockCaller::new()
+            .universal()
+            .on(move |t, cd| {
+                (t == UNIVERSAL_RESOLVER && sel(cd) == resolve_sel && cd == want.as_slice())
+                    .then(|| Ok(ur_resolve_answer(&addr_word(VITALIK), RESOLVER)))
+            })
+            // The registry is never asked: the Universal Resolver finds the resolver.
+            .on(|t, _| {
+                (t == REGISTRY).then(|| panic!("registry read through the Universal Resolver"))
+            });
+        assert_eq!(
+            resolve_address(&caller, "Vitalik.eth").unwrap(),
+            Some(VITALIK)
+        );
+        // Every record rides the same call: a text record.
+        let text = MockCaller::new().universal().on(move |t, cd| {
+            (t == UNIVERSAL_RESOLVER && sel(cd) == resolve_sel).then(|| {
+                let mut s = vec![0u8; 32];
+                s[31] = 0x20;
+                let mut len = vec![0u8; 32];
+                len[31] = 3;
+                s.extend_from_slice(&len);
+                s.extend_from_slice(b"hi!");
+                s.extend(std::iter::repeat_n(0u8, 29));
+                Ok(ur_resolve_answer(&s, RESOLVER))
+            })
+        });
+        assert_eq!(
+            resolve_text(&text, "x.eth", "url").unwrap().as_deref(),
+            Some("hi!")
+        );
+    }
+
+    #[test]
+    fn the_universal_resolvers_own_reverts_are_no_record_and_offchain_stays_distinguishable() {
+        for e in [
+            "ResolverNotFound(bytes)",
+            "ResolverNotContract(bytes,address)",
+            "UnsupportedResolverProfile(bytes4)",
+            "ResolverError(bytes)",
+        ] {
+            let caller = MockCaller::new()
+                .universal()
+                .on(move |t, _| (t == UNIVERSAL_RESOLVER).then(|| custom_error(e)));
+            assert_eq!(resolve_address(&caller, "nobody.eth"), Ok(None), "{e}");
+        }
+        // Its batch-gateway round (ENSIP-21) is wrapped: the callback returns
+        // `(bytes, address)` too.
+        let caller = MockCaller::new().universal().on(|t, _| {
+            (t == UNIVERSAL_RESOLVER).then(|| {
+                let mut data = OFFCHAIN_LOOKUP_SELECTOR.to_vec();
+                data.extend_from_slice(&[0u8; 32]);
+                Err(EvmError::Reverted { data })
+            })
+        });
+        assert!(matches!(
+            resolve_address(&caller, "jesse.base.eth"),
+            Err(EnsError::OffchainLookup {
+                lookup: None,
+                wrapped: true,
+                reverse_claim: None
+            })
+        ));
+        // A malformed name is refused before any call.
+        let none = MockCaller::new().universal();
+        assert!(matches!(
+            resolve_address(&none, "a..eth"),
+            Err(EnsError::InvalidName(_))
+        ));
+        assert_eq!(*none.calls.borrow(), 0);
+    }
+
+    #[test]
+    fn a_primary_name_is_the_universal_resolvers_checked_answer() {
+        let reverse_sel = abi::selector("reverse(bytes,uint256)");
+        let mut want = reverse_sel.to_vec();
+        want.extend_from_slice(&{
+            let mut w = [0u8; 32];
+            w[31] = 0x40;
+            w
+        });
+        want.extend_from_slice(&{
+            let mut w = [0u8; 32];
+            w[31] = 60;
+            w
+        });
+        want.extend_from_slice(&{
+            let mut w = [0u8; 32];
+            w[31] = 20;
+            w
+        });
+        want.extend_from_slice(&VITALIK);
+        want.extend_from_slice(&[0u8; 12]);
+        let caller = MockCaller::new()
+            .universal()
+            .on(move |t, cd| {
+                (t == UNIVERSAL_RESOLVER && cd == want.as_slice())
+                    .then(|| Ok(ur_reverse_answer("vitalik.eth")))
+            })
+            .on(|t, _| {
+                (t == REGISTRY).then(|| panic!("registry read through the Universal Resolver"))
+            });
+        assert_eq!(
+            reverse_resolve(&caller, VITALIK).unwrap().as_deref(),
+            Some("vitalik.eth")
+        );
+        // No primary name: an empty string.
+        let empty = MockCaller::new().universal().on(move |t, cd| {
+            (t == UNIVERSAL_RESOLVER && sel(cd) == reverse_sel).then(|| Ok(ur_reverse_answer("")))
+        });
+        assert_eq!(reverse_resolve(&empty, VITALIK), Ok(None));
+        // A name that does not point back, or any other revert of its own: none.
+        for e in [
+            "ReverseAddressMismatch(string,bytes)",
+            "ResolverNotFound(bytes)",
+        ] {
+            let c = MockCaller::new()
+                .universal()
+                .on(move |t, _| (t == UNIVERSAL_RESOLVER).then(|| custom_error(e)));
+            assert_eq!(reverse_resolve(&c, VITALIK), Ok(None), "{e}");
+        }
+        // A name no forward check could have passed (an empty label): none.
+        let bad = MockCaller::new()
+            .universal()
+            .on(move |t, _| (t == UNIVERSAL_RESOLVER).then(|| Ok(ur_reverse_answer("a..eth"))));
+        assert_eq!(reverse_resolve(&bad, VITALIK), Ok(None));
+        // Off chain: not wrapped, so its callback's `(string, …)` reads as a
+        // `name(bytes32)` answer.
+        let off = MockCaller::new().universal().on(|t, _| {
+            (t == UNIVERSAL_RESOLVER).then(|| {
+                let mut data = OFFCHAIN_LOOKUP_SELECTOR.to_vec();
+                data.extend_from_slice(&[0u8; 32]);
+                Err(EvmError::Reverted { data })
+            })
+        });
+        assert!(matches!(
+            reverse_resolve(&off, VITALIK),
+            Err(EnsError::OffchainLookup {
+                lookup: None,
+                wrapped: false,
+                reverse_claim: None
+            })
+        ));
+        assert_eq!(
+            decode_name_answer(&ur_reverse_answer("vitalik.eth")).as_deref(),
+            Some("vitalik.eth")
+        );
     }
 
     #[test]

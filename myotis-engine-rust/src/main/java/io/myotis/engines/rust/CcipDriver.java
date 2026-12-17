@@ -41,6 +41,13 @@ import java.util.regex.Pattern;
  * chain takes two rounds, as on the Java engine; it is entered once, and a
  * further OffchainLookup in it hits the cap.
  *
+ * <p>Where the native resolver goes through ENS's Universal Resolver (mainnet,
+ * Sepolia), the OffchainLookup is the Universal Resolver's own batch-gateway
+ * round (ENSIP-21) and its callback re-enters the Universal Resolver. For a
+ * reverse query it reads the primary name and then forward-checks it inside
+ * that contract, so an off-chain name with an off-chain address record takes
+ * two rounds from the SAME sender: {@link #UNIVERSAL_REVERSE_ROUNDS}.
+ *
  * <p>Failures throw {@link EngineException}; {@link RustEnsApi} folds them into
  * the result's error field (it never throws).
  */
@@ -48,6 +55,15 @@ final class CcipDriver {
 
     /** Java {@code CcipReadHandler.MAX_RECURSION_DEPTH} twin. */
     static final int MAX_ROUNDS = 1;
+
+    /**
+     * Rounds of a reverse query whose sender is the Universal Resolver: the
+     * primary name, then its forward check, both in that contract's callbacks.
+     */
+    static final int UNIVERSAL_REVERSE_ROUNDS = 2;
+
+    /** ENS's Universal Resolver proxy, the Rust engine's {@code UNIVERSAL_RESOLVER}. */
+    static final String UNIVERSAL_RESOLVER = "0xeeeeeeee14d718c2b47d9923deab1335e144eeee";
 
     /** Lenient {@code "data":"0x…"} extraction — Java parity (not a JSON parser). */
     private static final Pattern DATA_FIELD =
@@ -102,12 +118,15 @@ final class CcipDriver {
                 forwardCheck = true;
                 round = 0;
             }
-            if (round >= MAX_ROUNDS) {
+            String senderHex = sender.asString();
+            int cap = UNIVERSAL_RESOLVER.equalsIgnoreCase(senderHex)
+                    && "reverse".equals(originalParams.getString("method", ""))
+                    ? UNIVERSAL_REVERSE_ROUNDS : MAX_ROUNDS;
+            if (round >= cap) {
                 // Java parity message shape (CcipReadEvmExecutor's cap).
                 throw new EngineException(
-                        "CCIP-Read recursion depth " + MAX_ROUNDS + " exceeds cap " + MAX_ROUNDS);
+                        "CCIP-Read recursion depth " + cap + " exceeds cap " + cap);
             }
-            String senderHex = sender.asString();
             String callDataHex = requireString(o, "callDataHex");
             String callbackHex = requireString(o, "callbackFunctionHex");
             String extraDataHex = requireString(o, "extraDataHex");
