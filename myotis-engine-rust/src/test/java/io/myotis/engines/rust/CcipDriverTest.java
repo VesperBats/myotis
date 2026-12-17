@@ -181,13 +181,27 @@ class CcipDriverTest {
         var gw3 = new FakeGateway("{\"data\":\"0xaa\"}");
         EngineException e = assertThrows(EngineException.class, () -> CcipDriver.drive(
                 reverseParams(), urOffchain, gw3, p -> urOffchain));
-        assertTrue(e.getMessage().contains("recursion depth 2"), e.getMessage());
+        assertTrue(e.getMessage().contains("recursion depth 2 exceeds cap 2"), e.getMessage());
         assertEquals(2, gw3.requests.size());
         // A forward query through the Universal Resolver keeps one round.
         var gw1 = new FakeGateway("{\"data\":\"0xaa\"}");
         assertThrows(EngineException.class, () -> CcipDriver.drive(
                 addrParams(), urOffchain, gw1, p -> urOffchain));
         assertEquals(1, gw1.requests.size());
+    }
+
+    @Test
+    void theLocalBatchGatewayMarkerIsNeverFetched() {
+        var gw = new FakeGateway("{\"data\":\"0xaa\"}");
+        String out = CcipDriver.drive(addrParams(),
+                offchainJson(CcipDriver.LOCAL_BATCH_GATEWAY, "https://gw/{sender}"), gw, p -> NAME_OK);
+        assertEquals(NAME_OK, out);
+        assertEquals(1, gw.requests.size());
+        assertTrue(gw.requests.get(0).url().startsWith("https://gw/"));
+        // Alone, it fails as a gateway that answered nothing.
+        EngineException e = assertThrows(EngineException.class, () -> CcipDriver.drive(addrParams(),
+                offchainJson(CcipDriver.LOCAL_BATCH_GATEWAY), new FakeGateway("x"), p -> "unused"));
+        assertTrue(e.getMessage().contains("local batch gateway"), e.getMessage());
     }
 
     @Test

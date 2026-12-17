@@ -819,7 +819,9 @@ pub fn reverse_resolve(
         return Err(EnsError::Unsupported(NO_GNO_REVERSE));
     }
     if let Some(ur) = caller.universal_resolver() {
-        return universal_reverse(caller, ur, address);
+        if let Some(answer) = universal_reverse(caller, ur, address) {
+            return answer;
+        }
     }
     let rev_name = reverse_name(address);
     let rev_node = namehash(&rev_name);
@@ -963,7 +965,11 @@ fn resolve_record(
     // path wouldn't need the wire form.
     let dns = dns_encode(name)?;
     if let Some(ur) = caller.universal_resolver() {
-        return universal_resolve(caller, ur, &dns, inner_call);
+        // `None`: no Universal Resolver at that address in this state (its call
+        // returned nothing), so the registry walk below resolves.
+        if let Some(answer) = universal_resolve(caller, ur, &dns, inner_call) {
+            return answer;
+        }
     }
 
     let Some(info) = find_resolver(caller, name)? else {
@@ -994,23 +1000,23 @@ const ETH_COIN_TYPE: u64 = 60;
 /// Resolve `inner_call` for the name `dns` encodes through the Universal Resolver
 /// `ur`: `resolve(dns, inner_call)` returns `(bytes result, address resolver)`, the
 /// result being what the name's resolver returned for `inner_call`, however the
-/// Universal Resolver found it. Its own reverts (`ResolverNotFound`,
-/// `ResolverNotContract`, `UnsupportedResolverProfile`, `ResolverError` wrapping a
-/// resolver's revert) are no record, as a plain revert is on the walk. An
+/// Universal Resolver found it. Its reverts are read by [`universal_revert`]. An
 /// `OffchainLookup` (the Universal Resolver's batch-gateway round, ENSIP-21) is
 /// `wrapped`: its callback returns the same `(bytes, address)`, unwrapped as an
-/// ENSIP-10 answer is.
+/// ENSIP-10 answer is. `None` when the call returned nothing at all: no contract at
+/// `ur` in this state, which leaves the name to the registry walk.
 fn universal_resolve(
     caller: &dyn EthCaller,
     ur: [u8; 20],
     dns: &[u8],
     inner_call: &[u8],
-) -> Result<Option<Vec<u8>>, EnsError> {
-    match caller.eth_call(ur, &abi::encode_resolve(dns, inner_call)) {
+) -> Option<Result<Option<Vec<u8>>, EnsError>> {
+    Some(match caller.eth_call(ur, &abi::encode_resolve(dns, inner_call)) {
+        Ok(out) if out.is_empty() => return None,
         Ok(out) => Ok(abi::decode_dynamic_bytes(&out, 0)),
-        Err(EvmError::Reverted { data }) => revert_outcome(&data, true),
+        Err(EvmError::Reverted { data }) => universal_revert(&data, true),
         Err(e) => Err(EnsError::Call(e)),
-    }
+    })
 }
 
 /// The primary name of `address` through the Universal Resolver `ur`:
@@ -1018,21 +1024,45 @@ fn universal_resolve(
 /// reverseResolver)`, having read the reverse record (ENSIP-19: the address's own,
 /// else its default primary name) and checked that the name's address record is
 /// `address` again. An empty name is none; so is a mismatch
-/// (`ReverseAddressMismatch`) and any other revert of its own, and a name that is
-/// not a valid ENS name (no forward check could have passed). An `OffchainLookup`
-/// is not `wrapped`: its callback returns the same tuple, whose first word is the
-/// name as a `name(bytes32)` answer encodes it.
+/// (`ReverseAddressMismatch`), and a name that is not a valid ENS name (no forward
+/// check could have passed). An `OffchainLookup` is not `wrapped`: its callback
+/// returns the same tuple, whose first word is the name as a `name(bytes32)` answer
+/// encodes it. `None` as for [`universal_resolve`].
 fn universal_reverse(
     caller: &dyn EthCaller,
     ur: [u8; 20],
     address: [u8; 20],
-) -> Result<Option<String>, EnsError> {
+) -> Option<Result<Option<String>, EnsError>> {
     let call = abi::encode_call_bytes_u64("reverse(bytes,uint256)", &address, ETH_COIN_TYPE);
-    match caller.eth_call(ur, &call) {
+    Some(match caller.eth_call(ur, &call) {
+        Ok(out) if out.is_empty() => return None,
         Ok(out) => Ok(decode_name_answer(&out).filter(|n| dns_encode(n).is_ok())),
-        Err(EvmError::Reverted { data }) => revert_outcome(&data, false).map(|_| None),
+        Err(EvmError::Reverted { data }) => universal_revert(&data, false).map(|_| None),
         Err(e) => Err(EnsError::Call(e)),
+    })
+}
+
+/// The Universal Resolver's `HttpError(uint16,string)`: a gateway it asked (through
+/// the batch gateway) failed.
+const HTTP_ERROR_SELECTOR: [u8; 4] = [0x01, 0x80, 0x01, 0x52];
+/// The Universal Resolver's `ResolverError(bytes)`, wrapping a resolver's revert.
+const RESOLVER_ERROR_SELECTOR: [u8; 4] = [0x95, 0xc0, 0xc7, 0x52];
+
+/// Classify a revert of the Universal Resolver (a direct call or its callback):
+/// an `OffchainLookup` is the batch-gateway round, as [`revert_outcome`] reads it;
+/// a gateway that failed (`HttpError`, or a `ResolverError` wrapping one) is an
+/// error to retry, never "no record"; every other revert of its own
+/// (`ResolverNotFound`, `ResolverNotContract`, `UnsupportedResolverProfile`,
+/// `ReverseAddressMismatch`, a `ResolverError` wrapping a resolver's plain revert)
+/// is no record, as a plain revert is on the walk.
+fn universal_revert(data: &[u8], wrapped: bool) -> Result<Option<Vec<u8>>, EnsError> {
+    let gateway_failed = data.starts_with(&HTTP_ERROR_SELECTOR)
+        || (data.starts_with(&RESOLVER_ERROR_SELECTOR)
+            && abi::decode_dynamic_bytes(&data[4..], 0).is_some_and(|inner| inner.starts_with(&HTTP_ERROR_SELECTOR)));
+    if gateway_failed {
+        return Err(EnsError::Call(EvmError::Reverted { data: data.to_vec() }));
     }
+    revert_outcome(data, wrapped)
 }
 
 /// ENSIP-10: `resolver.resolve(dns, inner)` → the bytes wrapping the inner
@@ -1084,6 +1114,11 @@ pub fn ccip_callback(
         // right final unwrap. It carries no `reverse_claim`: the step a round
         // answers is the caller's to re-attach (the reader does, for a
         // forward-check round).
+        // The Universal Resolver's callback reverts as its direct call does: a
+        // failed gateway behind its batch gateway is an error, not no record.
+        Err(EvmError::Reverted { data }) if Some(sender) == caller.universal_resolver() => {
+            universal_revert(&data, wrapped)
+        }
         Err(EvmError::Reverted { data }) => revert_outcome(&data, wrapped),
         Err(e) => Err(EnsError::Call(e)),
     }
@@ -1660,6 +1695,80 @@ mod tests {
             decode_name_answer(&ur_reverse_answer("vitalik.eth")).as_deref(),
             Some("vitalik.eth")
         );
+    }
+
+    /// ABI `HttpError(uint16 status, string message)`.
+    fn http_error() -> Vec<u8> {
+        let mut data = abi::selector("HttpError(uint16,string)").to_vec();
+        data.extend_from_slice(&{
+            let mut w = [0u8; 32];
+            w[30] = 0x01;
+            w[31] = 0xf4; // 500
+            w
+        });
+        data.extend_from_slice(&{
+            let mut w = [0u8; 32];
+            w[31] = 0x40;
+            w
+        });
+        data.extend_from_slice(&[0u8; 32]); // ""
+        data
+    }
+
+    #[test]
+    fn a_failed_gateway_behind_the_universal_resolver_is_an_error_not_no_record() {
+        assert_eq!(abi::selector("HttpError(uint16,string)"), HTTP_ERROR_SELECTOR);
+        assert_eq!(abi::selector("ResolverError(bytes)"), RESOLVER_ERROR_SELECTOR);
+        let direct = MockCaller::new()
+            .universal()
+            .on(|t, _| (t == UNIVERSAL_RESOLVER).then(|| Err(EvmError::Reverted { data: http_error() })));
+        assert!(matches!(resolve_address(&direct, "jesse.base.eth"), Err(EnsError::Call(_))));
+        assert!(matches!(reverse_resolve(&direct, VITALIK), Err(EnsError::Call(_))));
+        // A ResolverError wrapping one, as the callback of a batch-gateway round
+        // reverts when the name's own gateway failed.
+        let wrapped = {
+            let inner = http_error();
+            let mut data = abi::selector("ResolverError(bytes)").to_vec();
+            data.extend_from_slice(&{
+                let mut w = [0u8; 32];
+                w[31] = 0x20;
+                w
+            });
+            data.extend_from_slice(&{
+                let mut w = [0u8; 32];
+                w[31] = inner.len() as u8;
+                w
+            });
+            data.extend_from_slice(&inner);
+            data.extend(std::iter::repeat_n(0u8, (32 - inner.len() % 32) % 32));
+            data
+        };
+        let cb = MockCaller::new()
+            .universal()
+            .on(move |t, _| (t == UNIVERSAL_RESOLVER).then(|| Err(EvmError::Reverted { data: wrapped.clone() })));
+        assert!(matches!(
+            ccip_callback(&cb, UNIVERSAL_RESOLVER, [0xef, 0x46, 0xc0, 0xb8], &[0xaa], &[], true),
+            Err(EnsError::Call(_))
+        ));
+        // The same revert from another contract's callback keeps the walk's rule.
+        let other = MockCaller::new().universal().on(|t, _| (t == RESOLVER).then(|| Err(EvmError::Reverted { data: http_error() })));
+        assert_eq!(ccip_callback(&other, RESOLVER, [0xcb; 4], &[0xaa], &[], true), Ok(None));
+    }
+
+    #[test]
+    fn no_contract_at_the_universal_resolver_leaves_the_name_to_the_walk() {
+        // Its call returns nothing (no code in this state): the registry walk
+        // resolves, as on a chain without one.
+        let resolver_sel = abi::selector("resolver(bytes32)");
+        let supports_sel = abi::selector("supportsInterface(bytes4)");
+        let addr_sel = abi::selector("addr(bytes32)");
+        let caller = MockCaller::new()
+            .universal()
+            .on(|t, _| (t == UNIVERSAL_RESOLVER).then(|| Ok(Vec::new())))
+            .on(move |t, cd| (t == REGISTRY && sel(cd) == resolver_sel).then(|| Ok(addr_word(RESOLVER))))
+            .on(move |t, cd| (t == RESOLVER && sel(cd) == supports_sel).then(|| Ok(bool_word(false))))
+            .on(move |t, cd| (t == RESOLVER && sel(cd) == addr_sel).then(|| Ok(addr_word(VITALIK))));
+        assert_eq!(resolve_address(&caller, "vitalik.eth"), Ok(Some(VITALIK)));
     }
 
     #[test]

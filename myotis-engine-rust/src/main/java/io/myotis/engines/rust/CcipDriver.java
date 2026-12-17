@@ -62,6 +62,9 @@ final class CcipDriver {
      */
     static final int UNIVERSAL_REVERSE_ROUNDS = 2;
 
+    /** ENSIP-21's URL for a batch gateway run by the client itself. */
+    static final String LOCAL_BATCH_GATEWAY = "x-batch-gateway:true";
+
     /** ENS's Universal Resolver proxy, the Rust engine's {@code UNIVERSAL_RESOLVER}. */
     static final String UNIVERSAL_RESOLVER = "0xeeeeeeee14d718c2b47d9923deab1335e144eeee";
 
@@ -123,7 +126,8 @@ final class CcipDriver {
                     && "reverse".equals(originalParams.getString("method", ""))
                     ? UNIVERSAL_REVERSE_ROUNDS : MAX_ROUNDS;
             if (round >= cap) {
-                // Java parity message shape (CcipReadEvmExecutor's cap).
+                // Java parity message shape (CcipReadEvmExecutor's cap, which
+                // names the cap twice).
                 throw new EngineException(
                         "CCIP-Read recursion depth " + cap + " exceeds cap " + cap);
             }
@@ -175,6 +179,13 @@ final class CcipDriver {
         }
         List<String> reasons = new ArrayList<>();
         for (String template : urls) {
+            // ENSIP-21's marker for a batch gateway the client runs itself, which
+            // the Universal Resolver lists beside its hosted one: no URL to fetch.
+            // Part 2 of feature/ens-universal-resolver runs it locally.
+            if (LOCAL_BATCH_GATEWAY.equals(template)) {
+                reasons.add("local batch gateway (" + LOCAL_BATCH_GATEWAY + ") not run by this host");
+                continue;
+            }
             try {
                 // GET iff the template consumes the data inline — decided
                 // BEFORE substitution (Java parity).
