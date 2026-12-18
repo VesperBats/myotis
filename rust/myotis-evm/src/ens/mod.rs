@@ -49,8 +49,9 @@ const REGISTRY: [u8; 20] = [
 ];
 
 /// ENS's Universal Resolver proxy, the same address on mainnet and Sepolia:
-/// `0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe`. Read for one question only:
-/// whether ENSv2 decides a name (#671), never to resolve a record through it.
+/// `0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe`. Every record and primary name is
+/// resolved through it where it is pinned (owner's decision, 2026-12-17), and ownership
+/// asks it whether ENSv2 decides a name (#671).
 const UNIVERSAL_RESOLVER: [u8; 20] = [
     0xee, 0xee, 0xee, 0xee, 0x14, 0xd7, 0x18, 0xc2, 0xb4, 0x7d, 0x99, 0x23, 0xde, 0xab, 0x13, 0x35,
     0xe1, 0x44, 0xee, 0xee,
@@ -149,8 +150,8 @@ pub struct Namespace {
     registrar: [u8; 20],
     /// `Some(tld)` = refuse every name outside `.tld` (Genome); `None` = any (ENS).
     required_tld: Option<&'static str>,
-    /// The Universal Resolver that tells whether ENSv2 decides a name (ENS only;
-    /// Genome has none).
+    /// The Universal Resolver that resolves records and primary names and tells
+    /// whether ENSv2 decides a name (ENS only; Genome has none).
     universal_resolver: Option<[u8; 20]>,
 }
 
@@ -1052,25 +1053,37 @@ const RESOLVER_ERROR_SELECTOR: [u8; 4] = [0x95, 0xc0, 0xc7, 0x52];
 /// Solidity's `Error(string)`.
 const ERROR_STRING_SELECTOR: [u8; 4] = [0x08, 0xc3, 0x79, 0xa0];
 
-/// Classify a revert of the Universal Resolver, from a direct call or (`callback`)
-/// from its batch-gateway callback: an `OffchainLookup` is the batch-gateway round,
-/// as [`revert_outcome`] reads it; a gateway that failed (`HttpError`, or a
-/// `ResolverError` wrapping one) is an error to retry, never "no record", and so is
-/// any `Error(string)`, bare or wrapped, from the callback, where it is a batch
-/// failure or an off-chain answer its resolver refused (an expired signature);
-/// every other revert of its own (`ResolverNotFound`, `ResolverNotContract`,
-/// `UnsupportedResolverProfile`, `ReverseAddressMismatch`, a `ResolverError`
-/// wrapping a resolver's on-chain revert) is no record, as a plain revert is on the
-/// walk.
+/// The Universal Resolver's errors that mean "no record": `ResolverNotFound(bytes)`,
+/// `ResolverNotContract(bytes,address)`, `UnsupportedResolverProfile(bytes4)`,
+/// `ReverseAddressMismatch(string,bytes)`.
+const UR_NO_RECORD_SELECTORS: [[u8; 4]; 4] = [
+    [0x77, 0x20, 0x9f, 0xe8],
+    [0x1e, 0x95, 0x35, 0xf2],
+    [0x7b, 0x1c, 0x46, 0x1b],
+    [0xef, 0x9c, 0x03, 0xce],
+];
+
+/// Classify a revert of the Universal Resolver, from a direct call or (`callback`) from
+/// its batch-gateway callback. It fails closed: an `OffchainLookup` is the batch-gateway
+/// round, as [`revert_outcome`] reads it; its errors that mean no record
+/// ([`UR_NO_RECORD_SELECTORS`]) and a `ResolverError` wrapping a resolver's own revert
+/// are no record, as a plain revert is on the walk; everything else is an error, never
+/// "no record": a gateway that failed (`HttpError`, or a `ResolverError` wrapping one,
+/// or any `Error(string)` from the callback, a batch failure or an off-chain answer its
+/// resolver refused), and any revert it does not name (an empty one, a `Panic`, an error
+/// a later upgrade adds).
 fn universal_revert(data: &[u8], wrapped: bool, callback: bool) -> Result<Option<Vec<u8>>, EnsError> {
-    let failed = |e: &[u8]| e.starts_with(&HTTP_ERROR_SELECTOR) || (callback && e.starts_with(&ERROR_STRING_SELECTOR));
-    let gateway_failed = failed(data)
-        || (data.starts_with(&RESOLVER_ERROR_SELECTOR)
-            && abi::decode_dynamic_bytes(&data[4..], 0).is_some_and(|inner| failed(&inner)));
-    if gateway_failed {
-        return Err(EnsError::Call(EvmError::Reverted { data: data.to_vec() }));
+    if data.starts_with(&OFFCHAIN_LOOKUP_SELECTOR) {
+        return revert_outcome(data, wrapped);
     }
-    revert_outcome(data, wrapped)
+    let failed = |e: &[u8]| e.starts_with(&HTTP_ERROR_SELECTOR) || (callback && e.starts_with(&ERROR_STRING_SELECTOR));
+    let no_record = UR_NO_RECORD_SELECTORS.iter().any(|sel| data.starts_with(sel))
+        || (data.starts_with(&RESOLVER_ERROR_SELECTOR)
+            && abi::decode_dynamic_bytes(&data[4..], 0).is_some_and(|inner| !failed(&inner)));
+    if no_record {
+        return Ok(None);
+    }
+    Err(EnsError::Call(EvmError::Reverted { data: data.to_vec() }))
 }
 
 /// ENSIP-10: `resolver.resolve(dns, inner)` → the bytes wrapping the inner
@@ -1590,6 +1603,18 @@ mod tests {
     }
 
     #[test]
+    fn the_universal_resolvers_no_record_errors_are_pinned() {
+        let want = [
+            "ResolverNotFound(bytes)",
+            "ResolverNotContract(bytes,address)",
+            "UnsupportedResolverProfile(bytes4)",
+            "ReverseAddressMismatch(string,bytes)",
+        ]
+        .map(abi::selector);
+        assert_eq!(UR_NO_RECORD_SELECTORS, want);
+    }
+
+    #[test]
     fn the_universal_resolvers_own_reverts_are_no_record_and_offchain_stays_distinguishable() {
         for e in [
             "ResolverNotFound(bytes)",
@@ -1759,8 +1784,9 @@ mod tests {
             Err(EnsError::Call(_))
         ));
         // An Error(string) from its callback (a batch failure, or an off-chain
-        // answer its resolver refused) is an error too; from a direct call it is
-        // a resolver's on-chain revert, no record.
+        // answer its resolver refused) is an error too; and so is one from a direct
+        // call, which the Universal Resolver itself or its proxy raised (a
+        // resolver's own revert comes wrapped in ResolverError): it fails closed.
         let mut reason = abi::selector("Error(string)").to_vec();
         reason.extend_from_slice(&[0u8; 64]);
         assert_eq!(&reason[..4], &ERROR_STRING_SELECTOR);
@@ -1771,7 +1797,13 @@ mod tests {
             Err(EnsError::Call(_))
         ));
         let direct2 = MockCaller::new().universal().on(move |t, _| (t == UNIVERSAL_RESOLVER).then(|| Err(EvmError::Reverted { data: r2.clone() })));
-        assert_eq!(resolve_address(&direct2, "x.eth"), Ok(None));
+        assert!(matches!(resolve_address(&direct2, "x.eth"), Err(EnsError::Call(_))));
+        // An empty revert or a Panic: not a reason it names, so an error.
+        for data in [Vec::new(), abi::selector("Panic(uint256)").to_vec()] {
+            let c = MockCaller::new().universal().on(move |t, _| (t == UNIVERSAL_RESOLVER).then(|| Err(EvmError::Reverted { data: data.clone() })));
+            assert!(matches!(resolve_address(&c, "x.eth"), Err(EnsError::Call(_))));
+            assert!(matches!(reverse_resolve(&c, VITALIK), Err(EnsError::Call(_))));
+        }
         // The same revert from another contract's callback keeps the walk's rule.
         let other = MockCaller::new().universal().on(|t, _| (t == RESOLVER).then(|| Err(EvmError::Reverted { data: http_error() })));
         assert_eq!(ccip_callback(&other, RESOLVER, [0xcb; 4], &[0xaa], &[], true), Ok(None));

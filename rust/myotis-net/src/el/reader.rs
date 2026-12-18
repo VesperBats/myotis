@@ -7910,8 +7910,9 @@ impl ElReader {
     }
 
     /// Verified ENS forward resolution: `name` → its address record, resolved
-    /// entirely over verified `eth_call`s against the current head (the registry
-    /// resolver-walk + `addr`/ENSIP-10 `resolve` in `myotis_evm::ens`). Runs the
+    /// entirely over verified `eth_call`s against the current head (through ENS's
+    /// Universal Resolver where one is pinned, else the registry resolver-walk +
+    /// `addr`/ENSIP-10 `resolve`, in `myotis_evm::ens`). Runs the
     /// whole walk on one blocking thread (each step's oracle fetch bridges via
     /// `block_on`, same as [`Self::eth_call_overridden`]). An invalid name or a state failure
     /// is `Err`; an offchain (CCIP) name is the distinguishable

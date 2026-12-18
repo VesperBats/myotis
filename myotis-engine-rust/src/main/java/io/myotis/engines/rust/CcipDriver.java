@@ -42,14 +42,13 @@ import java.util.regex.Pattern;
  * further OffchainLookup in it hits the cap.
  *
  * <p>Where the native resolver goes through ENS's Universal Resolver (mainnet,
- * Sepolia), the OffchainLookup is the Universal Resolver's own batch-gateway
- * round (ENSIP-21) and its callback re-enters the Universal Resolver. For a
- * reverse query it reads the primary name and then forward-checks it inside
- * that contract, so an off-chain name with an off-chain address record takes
- * two rounds from the SAME sender: {@link #UNIVERSAL_REVERSE_ROUNDS}. The
- * engine then forward-checks the name it got once more, as for any claim
- * (a step of its own, with its own cap), so such a lookup may take up to four
- * rounds.
+ * Sepolia), an off-chain name's OffchainLookup is the Universal Resolver's own
+ * batch-gateway round (ENSIP-21): its URLs are ENS's hosted batch gateway, a third
+ * party that would see every off-chain query, and the marker of a batch gateway the
+ * client runs itself. This driver drives neither: until the local batch gateway of
+ * part 2 of {@code feature/ens-universal-resolver}, such a round is refused, so an
+ * off-chain name through the Universal Resolver is an error, never an answer relayed by
+ * a third party.
  *
  * <p>Failures throw {@link EngineException}; {@link RustEnsApi} folds them into
  * the result's error field (it never throws).
@@ -58,12 +57,6 @@ final class CcipDriver {
 
     /** Java {@code CcipReadHandler.MAX_RECURSION_DEPTH} twin. */
     static final int MAX_ROUNDS = 1;
-
-    /**
-     * Rounds of a reverse query whose sender is the Universal Resolver: the
-     * primary name, then its forward check, both in that contract's callbacks.
-     */
-    static final int UNIVERSAL_REVERSE_ROUNDS = 2;
 
     /** ENSIP-21's URL for a batch gateway run by the client itself. */
     static final String LOCAL_BATCH_GATEWAY = "x-batch-gateway:true";
@@ -125,14 +118,15 @@ final class CcipDriver {
                 round = 0;
             }
             String senderHex = sender.asString();
-            int cap = UNIVERSAL_RESOLVER.equalsIgnoreCase(senderHex)
-                    && "reverse".equals(originalParams.getString("method", ""))
-                    ? UNIVERSAL_REVERSE_ROUNDS : MAX_ROUNDS;
-            if (round >= cap) {
-                // Java parity message shape (CcipReadEvmExecutor's cap, which
-                // names the cap twice).
+            if (UNIVERSAL_RESOLVER.equalsIgnoreCase(senderHex)) {
                 throw new EngineException(
-                        "CCIP-Read recursion depth " + cap + " exceeds cap " + cap);
+                        "name resolves offchain through ENS's Universal Resolver, whose batch"
+                        + " gateway this host does not run yet; its hosted one is not used");
+            }
+            if (round >= MAX_ROUNDS) {
+                // Java parity message shape (CcipReadEvmExecutor's cap).
+                throw new EngineException(
+                        "CCIP-Read recursion depth " + MAX_ROUNDS + " exceeds cap " + MAX_ROUNDS);
             }
             String callDataHex = requireString(o, "callDataHex");
             String callbackHex = requireString(o, "callbackFunctionHex");

@@ -164,30 +164,23 @@ class CcipDriverTest {
     }
 
     @Test
-    void universalResolverReverseGetsItsForwardCheckRoundAndNoMore() {
-        // The Universal Resolver reads the primary name in one round and
-        // forward-checks it in a second, both its own callbacks.
-        String ur = CcipDriver.UNIVERSAL_RESOLVER;
-        String urOffchain = offchainJson("u").replace(SENDER, ur);
+    void aUniversalResolverRoundIsRefusedAndNoGatewayIsAsked() {
+        // Its URLs are ENS's hosted batch gateway and the local marker: neither is
+        // driven until the local batch gateway exists (part 2), for a forward or a
+        // reverse query, a claim or a forward check.
+        String urOffchain = offchainJson("https://ccip-v3.ens.xyz", CcipDriver.LOCAL_BATCH_GATEWAY)
+                .replace(SENDER, CcipDriver.UNIVERSAL_RESOLVER);
+        for (JsonObject params : List.of(addrParams(), reverseParams())) {
+            var gw = new FakeGateway("{\"data\":\"0xaa\"}");
+            EngineException e = assertThrows(EngineException.class,
+                    () -> CcipDriver.drive(params, urOffchain, gw, p -> NAME_OK));
+            assertTrue(e.getMessage().contains("Universal Resolver"), e.getMessage());
+            assertEquals(0, gw.requests.size());
+        }
         var gw = new FakeGateway("{\"data\":\"0xaa\"}");
-        List<String> calls = new ArrayList<>();
-        String out = CcipDriver.drive(reverseParams(), urOffchain, gw, p -> {
-            calls.add(p);
-            return calls.size() == 1 ? urOffchain : NAME_OK;
-        });
-        assertEquals(NAME_OK, out);
-        assertEquals(2, gw.requests.size());
-        // A third round is past the cap.
-        var gw3 = new FakeGateway("{\"data\":\"0xaa\"}");
-        EngineException e = assertThrows(EngineException.class, () -> CcipDriver.drive(
-                reverseParams(), urOffchain, gw3, p -> urOffchain));
-        assertTrue(e.getMessage().contains("recursion depth 2 exceeds cap 2"), e.getMessage());
-        assertEquals(2, gw3.requests.size());
-        // A forward query through the Universal Resolver keeps one round.
-        var gw1 = new FakeGateway("{\"data\":\"0xaa\"}");
-        assertThrows(EngineException.class, () -> CcipDriver.drive(
-                addrParams(), urOffchain, gw1, p -> urOffchain));
-        assertEquals(1, gw1.requests.size());
+        String forward = forwardCheckJson("x.cb.id", "https://ccip-v3.ens.xyz").replace(SENDER, CcipDriver.UNIVERSAL_RESOLVER);
+        assertThrows(EngineException.class, () -> CcipDriver.drive(reverseParams(), forward, gw, p -> NAME_OK));
+        assertEquals(0, gw.requests.size());
     }
 
     @Test
