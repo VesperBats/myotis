@@ -821,8 +821,11 @@ pub fn reverse_resolve(
         return Err(EnsError::Unsupported(NO_GNO_REVERSE));
     }
     if let Some(ur) = caller.universal_resolver() {
-        if let Some(answer) = universal_reverse(caller, ur, address) {
-            return answer;
+        // As in `resolve_record`: no contract there, or an off-chain answer, goes to
+        // the walk.
+        match universal_reverse(caller, ur, address) {
+            None | Some(Err(EnsError::OffchainLookup { .. })) => {}
+            Some(answer) => return answer,
         }
     }
     let rev_name = reverse_name(address);
@@ -968,9 +971,14 @@ fn resolve_record(
     let dns = dns_encode(name)?;
     if let Some(ur) = caller.universal_resolver() {
         // `None`: no Universal Resolver at that address in this state (its call
-        // returned nothing), so the registry walk below resolves.
-        if let Some(answer) = universal_resolve(caller, ur, &dns, inner_call) {
-            return answer;
+        // returned nothing), so the registry walk below resolves. An off-chain
+        // answer goes to the walk too: the Universal Resolver's round would need a
+        // batch gateway, the walk's is the resolver's own gateway (no third party),
+        // until the host runs the batch itself (part 2 of
+        // feature/ens-universal-resolver).
+        match universal_resolve(caller, ur, &dns, inner_call) {
+            None | Some(Err(EnsError::OffchainLookup { .. })) => {}
+            Some(answer) => return answer,
         }
     }
 
@@ -1052,6 +1060,8 @@ const RESOLVER_ERROR_SELECTOR: [u8; 4] = [0x95, 0xc0, 0xc7, 0x52];
 
 /// Solidity's `Error(string)`.
 const ERROR_STRING_SELECTOR: [u8; 4] = [0x08, 0xc3, 0x79, 0xa0];
+/// Solidity's `Panic(uint256)`.
+const PANIC_SELECTOR: [u8; 4] = [0x4e, 0x48, 0x7b, 0x71];
 
 /// The Universal Resolver's errors that mean "no record": `ResolverNotFound(bytes)`,
 /// `ResolverNotContract(bytes,address)`, `UnsupportedResolverProfile(bytes4)`,
@@ -1077,9 +1087,12 @@ fn universal_revert(data: &[u8], wrapped: bool, callback: bool) -> Result<Option
         return revert_outcome(data, wrapped);
     }
     let failed = |e: &[u8]| e.starts_with(&HTTP_ERROR_SELECTOR) || (callback && e.starts_with(&ERROR_STRING_SELECTOR));
+    // A resolver's own revert, wrapped: no record, unless it is a gateway that failed,
+    // an off-chain lookup the Universal Resolver could not follow, or a Panic.
+    let unreached = |e: &[u8]| failed(e) || e.starts_with(&OFFCHAIN_LOOKUP_SELECTOR) || e.starts_with(&PANIC_SELECTOR);
     let no_record = UR_NO_RECORD_SELECTORS.iter().any(|sel| data.starts_with(sel))
         || (data.starts_with(&RESOLVER_ERROR_SELECTOR)
-            && abi::decode_dynamic_bytes(&data[4..], 0).is_some_and(|inner| !failed(&inner)));
+            && abi::decode_dynamic_bytes(&data[4..], 0).is_some_and(|inner| !unreached(&inner)));
     if no_record {
         return Ok(None);
     }
@@ -1627,23 +1640,47 @@ mod tests {
                 .on(move |t, _| (t == UNIVERSAL_RESOLVER).then(|| custom_error(e)));
             assert_eq!(resolve_address(&caller, "nobody.eth"), Ok(None), "{e}");
         }
-        // Its batch-gateway round (ENSIP-21) is wrapped: the callback returns
-        // `(bytes, address)` too.
-        let caller = MockCaller::new().universal().on(|t, _| {
-            (t == UNIVERSAL_RESOLVER).then(|| {
-                let mut data = OFFCHAIN_LOOKUP_SELECTOR.to_vec();
-                data.extend_from_slice(&[0u8; 32]);
-                Err(EvmError::Reverted { data })
-            })
-        });
+        // Its batch-gateway round (ENSIP-21) is not followed: the registry walk
+        // resolves the name, whose off-chain round is its resolver's own gateway.
+        let resolver_sel = abi::selector("resolver(bytes32)");
+        let supports_sel = abi::selector("supportsInterface(bytes4)");
+        let resolve_sel = abi::selector("resolve(bytes,bytes)");
+        let offchain = || {
+            let mut data = OFFCHAIN_LOOKUP_SELECTOR.to_vec();
+            data.extend_from_slice(&[0u8; 32]);
+            Err(EvmError::Reverted { data })
+        };
+        let caller = MockCaller::new()
+            .universal()
+            .on(move |t, _| (t == UNIVERSAL_RESOLVER).then(offchain))
+            .on(move |t, cd| (t == REGISTRY && sel(cd) == resolver_sel).then(|| Ok(addr_word(RESOLVER))))
+            .on(move |t, cd| (t == RESOLVER && sel(cd) == supports_sel).then(|| Ok(bool_word(true))))
+            .on(move |t, cd| (t == RESOLVER && sel(cd) == resolve_sel).then(offchain));
         assert!(matches!(
             resolve_address(&caller, "jesse.base.eth"),
-            Err(EnsError::OffchainLookup {
-                lookup: None,
-                wrapped: true,
-                reverse_claim: None
-            })
+            Err(EnsError::OffchainLookup { lookup: None, wrapped: true, reverse_claim: None })
         ));
+        assert!(*caller.calls.borrow() > 1, "the walk ran after the Universal Resolver");
+        // A ResolverError wrapping a lookup it could not follow, or a Panic: an error.
+        for inner in [OFFCHAIN_LOOKUP_SELECTOR, PANIC_SELECTOR] {
+            let mut data = abi::selector("ResolverError(bytes)").to_vec();
+            data.extend_from_slice(&{
+                let mut w = [0u8; 32];
+                w[31] = 0x20;
+                w
+            });
+            data.extend_from_slice(&{
+                let mut w = [0u8; 32];
+                w[31] = 36;
+                w
+            });
+            data.extend_from_slice(&inner);
+            data.extend_from_slice(&[0u8; 60]);
+            let c = MockCaller::new()
+                .universal()
+                .on(move |t, _| (t == UNIVERSAL_RESOLVER).then(|| Err(EvmError::Reverted { data: data.clone() })));
+            assert!(matches!(resolve_address(&c, "x.eth"), Err(EnsError::Call(_))));
+        }
         // A malformed name is refused before any call.
         let none = MockCaller::new().universal();
         assert!(matches!(
@@ -1707,8 +1744,8 @@ mod tests {
             .universal()
             .on(move |t, _| (t == UNIVERSAL_RESOLVER).then(|| Ok(ur_reverse_answer("a..eth"))));
         assert_eq!(reverse_resolve(&bad, VITALIK), Ok(None));
-        // Off chain: not wrapped, so its callback's `(string, …)` reads as a
-        // `name(bytes32)` answer.
+        // Off chain: the registry walk reads the reverse record instead (here it
+        // finds none), as for a record.
         let off = MockCaller::new().universal().on(|t, _| {
             (t == UNIVERSAL_RESOLVER).then(|| {
                 let mut data = OFFCHAIN_LOOKUP_SELECTOR.to_vec();
@@ -1716,14 +1753,8 @@ mod tests {
                 Err(EvmError::Reverted { data })
             })
         });
-        assert!(matches!(
-            reverse_resolve(&off, VITALIK),
-            Err(EnsError::OffchainLookup {
-                lookup: None,
-                wrapped: false,
-                reverse_claim: None
-            })
-        ));
+        assert_eq!(reverse_resolve(&off, VITALIK), Ok(None));
+        assert!(*off.calls.borrow() > 1, "the walk ran after the Universal Resolver");
         assert_eq!(
             decode_name_answer(&ur_reverse_answer("vitalik.eth")).as_deref(),
             Some("vitalik.eth")

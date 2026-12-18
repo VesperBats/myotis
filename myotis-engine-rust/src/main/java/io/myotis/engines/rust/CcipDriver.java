@@ -42,13 +42,13 @@ import java.util.regex.Pattern;
  * further OffchainLookup in it hits the cap.
  *
  * <p>Where the native resolver goes through ENS's Universal Resolver (mainnet,
- * Sepolia), an off-chain name's OffchainLookup is the Universal Resolver's own
- * batch-gateway round (ENSIP-21): its URLs are ENS's hosted batch gateway, a third
- * party that would see every off-chain query, and the marker of a batch gateway the
- * client runs itself. This driver drives neither: until the local batch gateway of
- * part 2 of {@code feature/ens-universal-resolver}, such a round is refused, so an
- * off-chain name through the Universal Resolver is an error, never an answer relayed by
- * a third party.
+ * Sepolia), an off-chain answer goes to its registry walk, whose round is the
+ * resolver's own gateway. A round of the Universal Resolver itself (its sender) or
+ * of any batch gateway (ENSIP-21's {@code x-batch-gateway:true} among its URLs) is
+ * refused before anything is fetched: ENS's hosted batch gateway is a third party
+ * that would see every off-chain query, and its failure payloads could become a
+ * further round it shapes. Part 2 of {@code feature/ens-universal-resolver} runs the
+ * batch locally.
  *
  * <p>Failures throw {@link EngineException}; {@link RustEnsApi} folds them into
  * the result's error field (it never throws).
@@ -104,11 +104,6 @@ final class CcipDriver {
                 // tuple case: offchain without senderHex) — hand it back.
                 return json;
             }
-            if (gateway == null) {
-                throw new EngineException(
-                        "name resolves offchain (ERC-3668) and no CCIP-Read HTTP gateway"
-                        + " is configured on this host");
-            }
             // Echoed, never dropped: without it the callback reads the forward
             // check's answer as the claim.
             String reverseClaim = o.get("reverseClaim") == null ? null
@@ -118,10 +113,18 @@ final class CcipDriver {
                 round = 0;
             }
             String senderHex = sender.asString();
-            if (UNIVERSAL_RESOLVER.equalsIgnoreCase(senderHex)) {
+            var listed = o.get("urls");
+            boolean batch = listed != null && listed.isArray() && listed.asArray().values().stream()
+                    .anyMatch(u -> u.isString() && LOCAL_BATCH_GATEWAY.equals(u.asString()));
+            if (UNIVERSAL_RESOLVER.equalsIgnoreCase(senderHex) || batch) {
                 throw new EngineException(
-                        "name resolves offchain through ENS's Universal Resolver, whose batch"
-                        + " gateway this host does not run yet; its hosted one is not used");
+                        "name resolves offchain through a batch gateway (ENS's Universal"
+                        + " Resolver), which this host does not run yet; the hosted one is not used");
+            }
+            if (gateway == null) {
+                throw new EngineException(
+                        "name resolves offchain (ERC-3668) and no CCIP-Read HTTP gateway"
+                        + " is configured on this host");
             }
             if (round >= MAX_ROUNDS) {
                 // Java parity message shape (CcipReadEvmExecutor's cap).
@@ -176,9 +179,9 @@ final class CcipDriver {
         }
         List<String> reasons = new ArrayList<>();
         for (String template : urls) {
-            // ENSIP-21's marker for a batch gateway the client runs itself, which
-            // the Universal Resolver lists beside its hosted one: no URL to fetch.
-            // Part 2 of feature/ens-universal-resolver runs it locally.
+            // ENSIP-21's marker for a batch gateway the client runs itself: no URL
+            // to fetch. A lookup that lists it is refused before this (drive()); kept
+            // as a second guard.
             if (LOCAL_BATCH_GATEWAY.equals(template)) {
                 reasons.add("local batch gateway (" + LOCAL_BATCH_GATEWAY + ") not run by this host");
                 continue;
