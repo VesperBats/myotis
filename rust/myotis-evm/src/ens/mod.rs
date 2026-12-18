@@ -1060,12 +1060,18 @@ const ERROR_STRING_SELECTOR: [u8; 4] = [0x08, 0xc3, 0x79, 0xa0];
 
 /// The Universal Resolver's errors that mean "no record": `ResolverNotFound(bytes)`,
 /// `ResolverNotContract(bytes,address)`, `UnsupportedResolverProfile(bytes4)`,
-/// `ReverseAddressMismatch(string,bytes)`.
-const UR_NO_RECORD_SELECTORS: [[u8; 4]; 4] = [
+/// `ReverseAddressMismatch(string,bytes)`, and its name coder's
+/// `DNSEncodingFailed(string)` and `DNSDecodingFailed(bytes)`: a reverse record that
+/// names no valid ENS name (an empty or oversized label) has no primary name, as on the
+/// walk, and a malicious one cannot force an error (`DNSDecodingFailed` checked against
+/// the deployed proxy on mainnet, 2026-12-18).
+const UR_NO_RECORD_SELECTORS: [[u8; 4]; 6] = [
     [0x77, 0x20, 0x9f, 0xe8],
     [0x1e, 0x95, 0x35, 0xf2],
     [0x7b, 0x1c, 0x46, 0x1b],
     [0xef, 0x9c, 0x03, 0xce],
+    [0x9a, 0x4c, 0x3e, 0x3b],
+    [0xba, 0x4a, 0xdc, 0x23],
 ];
 
 /// Classify a revert of the Universal Resolver, from a direct call or (`callback`) from
@@ -1618,6 +1624,8 @@ mod tests {
             "ResolverNotContract(bytes,address)",
             "UnsupportedResolverProfile(bytes4)",
             "ReverseAddressMismatch(string,bytes)",
+            "DNSEncodingFailed(string)",
+            "DNSDecodingFailed(bytes)",
         ]
         .map(abi::selector);
         assert_eq!(UR_NO_RECORD_SELECTORS, want);
@@ -1650,8 +1658,9 @@ mod tests {
             Err(EnsError::OffchainLookup { lookup: None, wrapped: true, reverse_claim: None })
         ));
         assert_eq!(*caller.calls.borrow(), 1, "no walk after the Universal Resolver");
-        // A ResolverError wrapping a lookup it could not follow: an error.
-        for inner in [OFFCHAIN_LOOKUP_SELECTOR] {
+        // A ResolverError wrapping a lookup it could not follow, or a failed gateway:
+        // an error.
+        for inner in [OFFCHAIN_LOOKUP_SELECTOR, HTTP_ERROR_SELECTOR] {
             let mut data = abi::selector("ResolverError(bytes)").to_vec();
             data.extend_from_slice(&{
                 let mut w = [0u8; 32];

@@ -8024,6 +8024,9 @@ impl ElReader {
             let (block_number, block_timestamp) = (ctx.block_number, ctx.timestamp);
             let walk = super::request::blocking(move || {
                 let caller = ExecutorCaller { executor: &executor, ctx: &ctx };
+                if let Some(refused) = ccip_sender_refusal(&caller, sender) {
+                    return Err(EnsError::Unsupported(refused));
+                }
                 let round = CcipRound { sender, callback_function, response, extra_data, wrapped };
                 continue_ccip_round(&caller, &query, reverse_claim, &round)
             });
@@ -12518,6 +12521,15 @@ fn ccip_callback_refusal(query: &EnsQuery, chain_id: u64, reverse_claim: Option<
     None
 }
 
+/// Why a ccipCallback round of `sender` is refused, if it is: the Universal Resolver's own
+/// batch-gateway round, which the host does not drive until part 2 of
+/// feature/ens-universal-resolver runs the batch itself (its hosted gateway is a third
+/// party), so an answer for it is not taken.
+fn ccip_sender_refusal(caller: &dyn myotis_evm::EthCaller, sender: [u8; 20]) -> Option<&'static str> {
+    (Some(sender) == caller.universal_resolver())
+        .then_some("a CCIP round of ENS's Universal Resolver is not taken until the host runs its batch gateway")
+}
+
 /// One gateway round's callback tuple, as the host hands it back.
 struct CcipRound {
     sender: [u8; 20],
@@ -14523,6 +14535,19 @@ mod tests {
             });
             assert_eq!(continue_ccip_round(&caller, &reverse, None, &round).unwrap(), want, "{forward:?}");
         }
+    }
+
+    #[test]
+    fn ccip_a_universal_resolver_round_is_refused_until_the_host_runs_its_batch() {
+        const UR: [u8; 20] = [
+            0xee, 0xee, 0xee, 0xee, 0x14, 0xd7, 0x18, 0xc2, 0xb4, 0x7d, 0x99, 0x23, 0xde, 0xab,
+            0x13, 0x35, 0xe1, 0x44, 0xee, 0xee,
+        ];
+        let caller = UrCaller(|_: [u8; 20], _: &[u8]| -> Result<Vec<u8>, myotis_evm::EvmError> {
+            panic!("nothing runs for a refused round")
+        });
+        assert!(ccip_sender_refusal(&caller, UR).is_some());
+        assert_eq!(ccip_sender_refusal(&caller, [0x6c; 20]), None);
     }
 
     #[test]
