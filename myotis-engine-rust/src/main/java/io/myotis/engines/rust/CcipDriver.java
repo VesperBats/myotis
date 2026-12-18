@@ -41,6 +41,16 @@ import java.util.regex.Pattern;
  * chain takes two rounds, as on the Java engine; it is entered once, and a
  * further OffchainLookup in it hits the cap.
  *
+ * <p>Where the native resolver goes through ENS's Universal Resolver (mainnet,
+ * Sepolia), an off-chain name's OffchainLookup is the Universal Resolver's own
+ * batch-gateway round (ENSIP-21). Its URLs are ENS's hosted batch gateway, a third
+ * party that would see every off-chain query and whose failure payloads could become
+ * a further round it shapes, and the marker of a batch gateway the client runs
+ * itself. Such a round is refused before anything is fetched, until part 2 of
+ * {@code feature/ens-universal-resolver} runs the batch locally: until then an
+ * off-chain name through the Universal Resolver is an error. Another sender's round
+ * that lists the marker is driven on its other URLs ({@link #fetch} skips it).
+ *
  * <p>Failures throw {@link EngineException}; {@link RustEnsApi} folds them into
  * the result's error field (it never throws).
  */
@@ -48,6 +58,12 @@ final class CcipDriver {
 
     /** Java {@code CcipReadHandler.MAX_RECURSION_DEPTH} twin. */
     static final int MAX_ROUNDS = 1;
+
+    /** ENSIP-21's URL for a batch gateway run by the client itself. */
+    static final String LOCAL_BATCH_GATEWAY = "x-batch-gateway:true";
+
+    /** ENS's Universal Resolver proxy, the Rust engine's {@code UNIVERSAL_RESOLVER}. */
+    static final String UNIVERSAL_RESOLVER = "0xeeeeeeee14d718c2b47d9923deab1335e144eeee";
 
     /** Lenient {@code "data":"0x…"} extraction — Java parity (not a JSON parser). */
     private static final Pattern DATA_FIELD =
@@ -89,11 +105,6 @@ final class CcipDriver {
                 // tuple case: offchain without senderHex) — hand it back.
                 return json;
             }
-            if (gateway == null) {
-                throw new EngineException(
-                        "name resolves offchain (ERC-3668) and no CCIP-Read HTTP gateway"
-                        + " is configured on this host");
-            }
             // Echoed, never dropped: without it the callback reads the forward
             // check's answer as the claim.
             String reverseClaim = o.get("reverseClaim") == null ? null
@@ -102,12 +113,22 @@ final class CcipDriver {
                 forwardCheck = true;
                 round = 0;
             }
+            String senderHex = sender.asString();
+            if (UNIVERSAL_RESOLVER.equalsIgnoreCase(senderHex)) {
+                throw new EngineException(
+                        "name resolves offchain through ENS's Universal Resolver, whose batch"
+                        + " gateway this host does not run yet; the hosted one is not used");
+            }
+            if (gateway == null) {
+                throw new EngineException(
+                        "name resolves offchain (ERC-3668) and no CCIP-Read HTTP gateway"
+                        + " is configured on this host");
+            }
             if (round >= MAX_ROUNDS) {
                 // Java parity message shape (CcipReadEvmExecutor's cap).
                 throw new EngineException(
                         "CCIP-Read recursion depth " + MAX_ROUNDS + " exceeds cap " + MAX_ROUNDS);
             }
-            String senderHex = sender.asString();
             String callDataHex = requireString(o, "callDataHex");
             String callbackHex = requireString(o, "callbackFunctionHex");
             String extraDataHex = requireString(o, "extraDataHex");
@@ -156,6 +177,12 @@ final class CcipDriver {
         }
         List<String> reasons = new ArrayList<>();
         for (String template : urls) {
+            // ENSIP-21's marker for a batch gateway the client runs itself: no URL
+            // to fetch (the Universal Resolver's round is refused before this).
+            if (LOCAL_BATCH_GATEWAY.equals(template)) {
+                reasons.add("local batch gateway (" + LOCAL_BATCH_GATEWAY + ") not run by this host");
+                continue;
+            }
             try {
                 // GET iff the template consumes the data inline — decided
                 // BEFORE substitution (Java parity).

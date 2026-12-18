@@ -164,6 +164,45 @@ class CcipDriverTest {
     }
 
     @Test
+    void aUniversalResolverRoundIsRefusedAndNoGatewayIsAsked() {
+        // Its URLs are ENS's hosted batch gateway and the local marker: neither is
+        // driven until the local batch gateway exists (part 2), for a forward or a
+        // reverse query, a claim or a forward check.
+        String urOffchain = offchainJson("https://ccip-v3.ens.xyz", CcipDriver.LOCAL_BATCH_GATEWAY)
+                .replace(SENDER, CcipDriver.UNIVERSAL_RESOLVER);
+        for (JsonObject params : List.of(addrParams(), reverseParams())) {
+            var gw = new FakeGateway("{\"data\":\"0xaa\"}");
+            EngineException e = assertThrows(EngineException.class,
+                    () -> CcipDriver.drive(params, urOffchain, gw, p -> NAME_OK));
+            assertTrue(e.getMessage().contains("Universal Resolver"), e.getMessage());
+            assertEquals(0, gw.requests.size());
+        }
+        // With no gateway configured, the refusal is said as what it is.
+        EngineException none = assertThrows(EngineException.class,
+                () -> CcipDriver.drive(addrParams(), urOffchain, null, p -> NAME_OK));
+        assertTrue(none.getMessage().contains("Universal Resolver"), none.getMessage());
+        var gw = new FakeGateway("{\"data\":\"0xaa\"}");
+        String forward = forwardCheckJson("x.cb.id", "https://ccip-v3.ens.xyz").replace(SENDER, CcipDriver.UNIVERSAL_RESOLVER);
+        assertThrows(EngineException.class, () -> CcipDriver.drive(reverseParams(), forward, gw, p -> NAME_OK));
+        assertEquals(0, gw.requests.size());
+    }
+
+    @Test
+    void theLocalBatchGatewayMarkerIsNeverFetched() {
+        // Another sender's round that lists it is driven on its other URLs.
+        var gw = new FakeGateway("{\"data\":\"0xaa\"}");
+        String out = CcipDriver.drive(addrParams(),
+                offchainJson(CcipDriver.LOCAL_BATCH_GATEWAY, "https://gw/{sender}"), gw, p -> NAME_OK);
+        assertEquals(NAME_OK, out);
+        assertEquals(1, gw.requests.size());
+        assertTrue(gw.requests.get(0).url().startsWith("https://gw/"));
+        // Alone, it fails as a gateway that answered nothing.
+        EngineException e = assertThrows(EngineException.class, () -> CcipDriver.drive(addrParams(),
+                offchainJson(CcipDriver.LOCAL_BATCH_GATEWAY), new FakeGateway("x"), p -> "unused"));
+        assertTrue(e.getMessage().contains("local batch gateway"), e.getMessage());
+    }
+
+    @Test
     void forwardCheckRoundEchoesTheReverseClaim() {
         // An on-chain claim (x.cb.id) whose address record is off chain: the
         // first envelope is already the forward check's. Its callback must say
