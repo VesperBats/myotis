@@ -278,7 +278,7 @@ pinned UniversalResolver (`resolve(dnsName, recordCall)`, `reverse(address, 60)`
 contract decides how a name finds its resolver; what stays is **no third-party CCIP relay in the
 trust path**: the UniversalResolver's batch-gateway round (ENSIP-21) is run by the host itself,
 never by the hosted gateway (part 2 of `feature/ens-universal-resolver`; the Rust engine is part 1,
-and until part 2 an off-chain answer of it is resolved by the walk below). Below is the registry walk, which the
+and until part 2 an off-chain name through it is an error). Below is the registry walk, which the
 Java engine runs until part 2 and both engines keep for Genome's `.gno` names (no
 UniversalResolver on Gnosis):
 

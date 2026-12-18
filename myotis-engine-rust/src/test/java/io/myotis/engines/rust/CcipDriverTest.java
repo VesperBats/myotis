@@ -177,15 +177,10 @@ class CcipDriverTest {
             assertTrue(e.getMessage().contains("Universal Resolver"), e.getMessage());
             assertEquals(0, gw.requests.size());
         }
-        // Another sender that lists the local marker is a batch gateway's round too.
-        var other = new FakeGateway("{\"data\":\"0xaa\"}");
-        assertThrows(EngineException.class, () -> CcipDriver.drive(addrParams(),
-                offchainJson("https://ccip-v3.ens.xyz", CcipDriver.LOCAL_BATCH_GATEWAY), other, p -> NAME_OK));
-        assertEquals(0, other.requests.size());
-        // And with no gateway configured, the refusal is said as what it is.
+        // With no gateway configured, the refusal is said as what it is.
         EngineException none = assertThrows(EngineException.class,
                 () -> CcipDriver.drive(addrParams(), urOffchain, null, p -> NAME_OK));
-        assertTrue(none.getMessage().contains("batch gateway"), none.getMessage());
+        assertTrue(none.getMessage().contains("Universal Resolver"), none.getMessage());
         var gw = new FakeGateway("{\"data\":\"0xaa\"}");
         String forward = forwardCheckJson("x.cb.id", "https://ccip-v3.ens.xyz").replace(SENDER, CcipDriver.UNIVERSAL_RESOLVER);
         assertThrows(EngineException.class, () -> CcipDriver.drive(reverseParams(), forward, gw, p -> NAME_OK));
@@ -194,11 +189,17 @@ class CcipDriverTest {
 
     @Test
     void theLocalBatchGatewayMarkerIsNeverFetched() {
+        // Another sender's round that lists it is driven on its other URLs.
         var gw = new FakeGateway("{\"data\":\"0xaa\"}");
+        String out = CcipDriver.drive(addrParams(),
+                offchainJson(CcipDriver.LOCAL_BATCH_GATEWAY, "https://gw/{sender}"), gw, p -> NAME_OK);
+        assertEquals(NAME_OK, out);
+        assertEquals(1, gw.requests.size());
+        assertTrue(gw.requests.get(0).url().startsWith("https://gw/"));
+        // Alone, it fails as a gateway that answered nothing.
         EngineException e = assertThrows(EngineException.class, () -> CcipDriver.drive(addrParams(),
-                offchainJson(CcipDriver.LOCAL_BATCH_GATEWAY, "https://gw/{sender}"), gw, p -> NAME_OK));
-        assertTrue(e.getMessage().contains("batch gateway"), e.getMessage());
-        assertEquals(0, gw.requests.size());
+                offchainJson(CcipDriver.LOCAL_BATCH_GATEWAY), new FakeGateway("x"), p -> "unused"));
+        assertTrue(e.getMessage().contains("local batch gateway"), e.getMessage());
     }
 
     @Test
