@@ -1537,7 +1537,11 @@ impl SyncHandle {
         let local_status = LocalStatus::new(StatusMessage {
             fork_digest: config.current_fork_digest(),
             finalized_root: config.checkpoint_root,
-            finalized_epoch: config.checkpoint_slot / config.slots_per_epoch.max(1),
+            // The epoch the checkpoint block's slot rounds UP to: the latest
+            // block at or before an epoch's first slot is that epoch's
+            // checkpoint, so a block past the boundary belongs to the next one
+            // (#968). Rounding down named another epoch's checkpoint.
+            finalized_epoch: config.checkpoint_slot.div_ceil(config.slots_per_epoch.max(1)),
             head_root: config.checkpoint_root,
             head_slot: config.checkpoint_slot,
             earliest_available_slot: 0,
@@ -2431,6 +2435,11 @@ async fn run_sync(
                 "FINALITY ALARM kept from an earlier run: verified reads refused");
             anchor.raise_finality_alarm(&alarm);
         }
+    }
+    // Without a data dir the alarm lives in the config's census, which outlives
+    // a pause and resume of this handle (a fresh anchor each start).
+    if let Some(alarm) = config.finality_census.standing_alarm() {
+        anchor.raise_finality_alarm(&alarm);
     }
 
     // CL peer cache — the SAME file the Java hosts maintain, so proven LC
@@ -4516,7 +4525,8 @@ fn local_status_message(config: &ChainConfig, store: &LightClientStore) -> Optio
     Some(StatusMessage {
         fork_digest: config.current_fork_digest(),
         finalized_root,
-        finalized_epoch: finalized.beacon.slot / config.slots_per_epoch.max(1),
+        // Rounded up, as at start (#968): the epoch whose checkpoint this block is.
+        finalized_epoch: finalized.beacon.slot.div_ceil(config.slots_per_epoch.max(1)),
         head_root,
         head_slot,
         earliest_available_slot: 0,
@@ -4741,10 +4751,10 @@ fn check_finality(
     let path = config.snapshot_path.as_deref().and_then(fc::alarm_path);
     if let Some(conflict) = store.any_finality_conflict(config.slots_per_epoch) {
         let (message, evidence) = fc::conflict_alarm(&conflict);
-        fc::raise(anchor, path.as_deref(), &message, &evidence);
+        fc::raise(anchor, &config.finality_census, path.as_deref(), &message, &evidence);
     }
     if let Some((message, evidence)) = config.finality_census.take_known_alarm() {
-        fc::raise(anchor, path.as_deref(), &message, &evidence);
+        fc::raise(anchor, &config.finality_census, path.as_deref(), &message, &evidence);
     }
     let ours = fc::checkpoint_epochs(store, config.slots_per_epoch);
     let now = Instant::now();
@@ -4841,6 +4851,20 @@ mod tests {
         assert_eq!(crate::finality_check::load_alarm(&path).as_deref(), Some(alarm.as_str()));
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text.lines().filter(|l| l.starts_with("evidence ")).count(), 2);
+    }
+
+    #[test]
+    fn our_status_names_the_epoch_our_finalized_block_is_the_checkpoint_of() {
+        // Chiado: 16-slot epochs. A block at slot 65 is the latest at or before
+        // slot 80, so it is epoch 5's checkpoint, never epoch 4's (#968).
+        let config = ChainConfig::chiado();
+        let mut store = LightClientStore::new(config.slots_per_period());
+        store.update_finalized(&finality_test_header(65, 1), 65);
+        store.update_optimistic(&finality_test_header(66, 1), 67);
+        let status = local_status_message(&config, &store).expect("status");
+        assert_eq!(status.finalized_epoch, 5);
+        store.update_finalized(&finality_test_header(80, 1), 80);
+        assert_eq!(local_status_message(&config, &store).unwrap().finalized_epoch, 5);
     }
 
     #[tokio::test]

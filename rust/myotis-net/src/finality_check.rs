@@ -117,6 +117,10 @@ pub struct FinalityCensus {
     last_logged: Mutex<Option<(usize, usize)>>,    /// A long-known peer's contradiction, found by a background round and
     /// raised by the next status publish.
     known_alarm: Mutex<Option<(String, Vec<String>)>>,
+    /// The alarm once raised, kept here too: the census is shared by every
+    /// clone of the handle's config, so a resumed sync (a new anchor) raises
+    /// it again even without a data dir.
+    standing: Mutex<Option<String>>,
 }
 
 impl FinalityCensus {
@@ -179,6 +183,11 @@ impl FinalityCensus {
                 true
             }
         }
+    }
+
+    /// The alarm raised in this process, if any.
+    pub fn standing_alarm(&self) -> Option<String> {
+        self.standing.lock().ok()?.clone()
     }
 
     /// Hand a long-known peer's contradiction to the next status publish.
@@ -352,6 +361,7 @@ pub fn save_alarm(path: &Path, message: &str, evidence: &[String]) -> std::io::R
 /// Raise the alarm on `anchor` and keep it at `path` (when there is one).
 pub fn raise(
     anchor: &crate::el::anchor::ExecAnchor,
+    census: &FinalityCensus,
     path: Option<&Path>,
     message: &str,
     evidence: &[String],
@@ -361,6 +371,9 @@ pub fn raise(
     }
     tracing::error!(alarm = %message, evidence = ?evidence, "FINALITY ALARM: verified reads refused");
     anchor.raise_finality_alarm(message);
+    if let (Ok(mut standing), Some(alarm)) = (census.standing.lock(), anchor.finality_alarm()) {
+        standing.get_or_insert(alarm);
+    }
     match path {
         Some(path) => {
             if let Err(e) = save_alarm(path, message, evidence) {
@@ -570,14 +583,17 @@ mod tests {
     fn raise_refuses_the_anchor_and_writes_the_file() {
         let path = temp_dir("raise").join("finality-alarm.txt");
         let anchor = crate::el::anchor::ExecAnchor::new();
+        let census = FinalityCensus::new();
         anchor.update_finalized(64, [1; 32], 100, [2; 32], 1_700_000_000);
         assert!(anchor.is_synced());
-        raise(&anchor, Some(&path), &format!("{FINALITY_ALARM_PREFIX} first"), &[]);
+        raise(&anchor, &census, Some(&path), &format!("{FINALITY_ALARM_PREFIX} first"), &[]);
         assert!(!anchor.is_synced(), "what the anchor held is dropped");
         anchor.update_finalized(96, [1; 32], 101, [3; 32], 1_700_000_012);
         assert!(!anchor.is_synced(), "and nothing new lands");
-        raise(&anchor, Some(&path), &format!("{FINALITY_ALARM_PREFIX} second"), &[]);
+        raise(&anchor, &census, Some(&path), &format!("{FINALITY_ALARM_PREFIX} second"), &[]);
         assert_eq!(anchor.finality_alarm().as_deref(), Some(&*format!("{FINALITY_ALARM_PREFIX} first")));
+        // Kept in the census too, for a resumed sync's fresh anchor.
+        assert_eq!(census.standing_alarm(), anchor.finality_alarm());
         assert!(load_alarm(&path).unwrap().ends_with("first"));
     }
 }
