@@ -25,6 +25,7 @@
 //! than a panic. The JNI shim never dereferences a raw pointer it didn't just
 //! create from a valid Rust value.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -3988,16 +3989,28 @@ fn resolve_block_target(
 fn snapshot_reader_evm(
     engine: &EngineState,
     handle: i64,
-) -> Result<(Arc<ElReader>, u64), &'static str> {
+) -> Result<(Arc<ElReader>, u64), Cow<'static, str>> {
     let map = engine.handles.lock().map_err(|_| "engine lock poisoned")?;
     match map.get(&handle) {
         Some(ChainEntry::Running(config, _, Some(reader))) => {
+            unless_finality_alarm(reader)?;
             Ok((Arc::clone(reader), config.chain_id))
         }
-        Some(ChainEntry::Running(_, _, None)) => Err("EL reader unavailable on this handle"),
-        Some(ChainEntry::Paused(..)) => Err("handle is paused"),
-        Some(ChainEntry::Created(_)) => Err("handle not started"),
-        None => Err("unknown handle"),
+        Some(ChainEntry::Running(_, _, None)) => Err("EL reader unavailable on this handle".into()),
+        Some(ChainEntry::Paused(..)) => Err("handle is paused".into()),
+        Some(ChainEntry::Created(_)) => Err("handle not started".into()),
+        None => Err("unknown handle".into()),
+    }
+}
+
+/// Every verified read goes through one of the reader snapshots below, and
+/// each refuses while the finality alarm stands (#968): the message starts
+/// with `FINALITY_ALARM_PREFIX`, which `eljson::error_json` answers with the
+/// permanent `-32602`.
+fn unless_finality_alarm(reader: &ElReader) -> Result<(), Cow<'static, str>> {
+    match reader.finality_alarm() {
+        Some(alarm) => Err(alarm.into()),
+        None => Ok(()),
     }
 }
 
@@ -4006,18 +4019,21 @@ fn snapshot_reader_evm(
 fn snapshot_reader(
     engine: &EngineState,
     handle: i64,
-) -> Result<(Arc<ElReader>, u64, u64), &'static str> {
+) -> Result<(Arc<ElReader>, u64, u64), Cow<'static, str>> {
     let map = engine.handles.lock().map_err(|_| "engine lock poisoned")?;
     match map.get(&handle) {
-        Some(ChainEntry::Running(config, sync, Some(reader))) => Ok((
-            Arc::clone(reader),
-            sync.status().finalized_slot / SLOTS_PER_PERIOD,
-            config.wall_clock_period(),
-        )),
-        Some(ChainEntry::Running(_, _, None)) => Err("EL reader unavailable on this handle"),
-        Some(ChainEntry::Paused(..)) => Err("handle is paused"),
-        Some(ChainEntry::Created(_)) => Err("handle not started"),
-        None => Err("unknown handle"),
+        Some(ChainEntry::Running(config, sync, Some(reader))) => {
+            unless_finality_alarm(reader)?;
+            Ok((
+                Arc::clone(reader),
+                sync.status().finalized_slot / SLOTS_PER_PERIOD,
+                config.wall_clock_period(),
+            ))
+        }
+        Some(ChainEntry::Running(_, _, None)) => Err("EL reader unavailable on this handle".into()),
+        Some(ChainEntry::Paused(..)) => Err("handle is paused".into()),
+        Some(ChainEntry::Created(_)) => Err("handle not started".into()),
+        None => Err("unknown handle".into()),
     }
 }
 
@@ -4034,14 +4050,17 @@ fn handle_chain_id(engine: &EngineState, handle: i64) -> Option<u64> {
 
 /// The EL reader of a running handle, or an error message. Holds the map lock
 /// only for the clone.
-fn running_reader(engine: &EngineState, handle: i64) -> Result<Arc<ElReader>, &'static str> {
+fn running_reader(engine: &EngineState, handle: i64) -> Result<Arc<ElReader>, Cow<'static, str>> {
     let map = engine.handles.lock().map_err(|_| "engine lock poisoned")?;
     match map.get(&handle) {
-        Some(ChainEntry::Running(_, _, Some(reader))) => Ok(Arc::clone(reader)),
-        Some(ChainEntry::Running(_, _, None)) => Err("EL reader unavailable on this handle"),
-        Some(ChainEntry::Paused(..)) => Err("handle is paused"),
-        Some(ChainEntry::Created(_)) => Err("handle not started"),
-        None => Err("unknown handle"),
+        Some(ChainEntry::Running(_, _, Some(reader))) => {
+            unless_finality_alarm(reader)?;
+            Ok(Arc::clone(reader))
+        }
+        Some(ChainEntry::Running(_, _, None)) => Err("EL reader unavailable on this handle".into()),
+        Some(ChainEntry::Paused(..)) => Err("handle is paused".into()),
+        Some(ChainEntry::Created(_)) => Err("handle not started".into()),
+        None => Err("unknown handle".into()),
     }
 }
 
@@ -4369,6 +4388,19 @@ fn status_object(
         "checkpointAlarm".into(),
         el.checkpoint_alarm.clone().map(serde_json::Value::from).unwrap_or(serde_json::Value::Null),
     );
+    // The finality alarm (#968): null, or why every verified read is refused —
+    // two verified finalized headers that cannot both be finalized, or a
+    // long-known peer naming another finalized root. Kept across restarts until
+    // its file is deleted. Beside it, the latest peer census: source networks
+    // whose Status names the finalized root the light client verified, and
+    // those naming another (a contradiction warns, and asks the long-known
+    // peers). Older wrappers ignore the unknown keys.
+    obj.insert(
+        "finalityAlarm".into(),
+        s.finality_alarm.clone().map(serde_json::Value::from).unwrap_or(serde_json::Value::Null),
+    );
+    obj.insert("finalityPeersAgree".into(), s.finality_peers_agree.into());
+    obj.insert("finalityPeersContradict".into(), s.finality_peers_contradict.into());
     // Data usage (docs/how-it-works/data-usage.md): this handle's bytes since it was
     // created, by layer, and the local day's figures with their metered part.
     obj.insert(
@@ -4414,6 +4446,7 @@ const NOT_STARTED_FALLBACK: &str = concat!(
     r#""finalizedBlockNumber":0,"executionBlockNumber":0,"elHunting":false,"#,
     r#""peerHeaderRequests":0,"peerHeaderRequestsServed":0,"#,
     r#""peerBodyRequests":0,"peerBodyRequestsServed":0,"upgradeAdvisory":null,"checkpointAlarm":null,"#,
+    r#""finalityAlarm":null,"finalityPeersAgree":0,"finalityPeersContradict":0,"#,
     r#""dataUsage":null,"networkMetering":"UNKNOWN","dnsDiscovery":null}"#,
 );
 
@@ -5179,6 +5212,9 @@ mod tests {
             sync_start_period: 1777,
             hunting: false,
             ws_bound_periods: 13,
+            finality_alarm: None,
+            finality_peers_agree: 0,
+            finality_peers_contradict: 0,
         };
         let el = ElCounts {
             reader_available: true,
@@ -5294,6 +5330,9 @@ mod tests {
             sync_start_period: 1777,
             hunting: false,
             ws_bound_periods: 13,
+            finality_alarm: None,
+            finality_peers_agree: 0,
+            finality_peers_contradict: 0,
         };
         let v: serde_json::Value = serde_json::from_str(&status_object(
             Lifecycle::Paused,
@@ -5650,6 +5689,9 @@ mod tests {
             sync_start_period: 1777,
             hunting: false,
             ws_bound_periods: 13,
+            finality_alarm: None,
+            finality_peers_agree: 0,
+            finality_peers_contradict: 0,
         };
         let v: serde_json::Value = serde_json::from_str(&status_object(
             Lifecycle::Running,
@@ -5661,6 +5703,33 @@ mod tests {
         .unwrap();
         assert_eq!(v["currentPeriod"], 1777);
         assert_eq!(v["targetPeriod"], 1777);
+    }
+
+    #[test]
+    fn the_finality_alarm_and_census_reach_the_status() {
+        let mut s = SyncStatus::initial();
+        s.state = SyncState::Synced;
+        let quiet: serde_json::Value = serde_json::from_str(&status_object(
+            Lifecycle::Running, "mainnet", Some(s.clone()), 0, ElCounts::default(),
+        ))
+        .unwrap();
+        assert!(quiet["finalityAlarm"].is_null());
+        assert_eq!(quiet["finalityPeersAgree"], 0);
+        s.finality_alarm = Some("finality alarm: test".into());
+        s.finality_peers_agree = 5;
+        s.finality_peers_contradict = 1;
+        let v: serde_json::Value = serde_json::from_str(&status_object(
+            Lifecycle::Running, "mainnet", Some(s), 0, ElCounts::default(),
+        ))
+        .unwrap();
+        assert_eq!(v["finalityAlarm"], "finality alarm: test");
+        assert_eq!(v["finalityPeersAgree"], 5);
+        assert_eq!(v["finalityPeersContradict"], 1);
+        // The fallback literal carries the same keys.
+        let fallback: serde_json::Value = serde_json::from_str(NOT_STARTED_FALLBACK).unwrap();
+        for key in ["finalityAlarm", "finalityPeersAgree", "finalityPeersContradict"] {
+            assert!(fallback.get(key).is_some(), "{key}");
+        }
     }
 
     #[test]
@@ -5706,6 +5775,9 @@ mod tests {
             sync_start_period: -1,
             hunting: false,
             ws_bound_periods: 13,
+            finality_alarm: None,
+            finality_peers_agree: 0,
+            finality_peers_contradict: 0,
         };
         let v: serde_json::Value = serde_json::from_str(&status_object(
             Lifecycle::Running,

@@ -158,10 +158,20 @@ struct Inner {
     pending_optimistic: Option<(u64, [u8; 32])>,
 }
 
+/// The start of every refusal the finality alarm causes (#968). The engine's
+/// hosts answer an error that starts with it with the permanent `-32602`, as
+/// for the checkpoint table's alarm.
+pub const FINALITY_ALARM_PREFIX: &str = "finality alarm:";
+
 /// Shared, mutable execution anchor. Cloneable handle over one `Mutex` — the
 /// CL loop writes, the EL query path reads (both off their own threads).
 pub struct ExecAnchor {
     inner: Mutex<Inner>,
+    /// The finality alarm (#968), once raised: two verified finalized headers
+    /// that cannot both be finalized, or a long-known peer naming another
+    /// finalized root. Set under the `inner` lock, and every feed checks it
+    /// under that lock, so nothing lands after the raise.
+    finality_alarm: std::sync::OnceLock<String>,
     /// Wakes the pool's resolver when a hash becomes pending (`notify_one`
     /// stores a permit, so a hash noted between two waits is not missed).
     pending_changed: tokio::sync::Notify,
@@ -190,6 +200,7 @@ impl Default for ExecAnchor {
     fn default() -> Self {
         ExecAnchor {
             inner: Mutex::new(Inner::default()),
+            finality_alarm: std::sync::OnceLock::new(),
             pending_changed: tokio::sync::Notify::new(),
             reanchors: std::sync::atomic::AtomicU64::new(0),
             epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
@@ -245,6 +256,34 @@ impl ExecAnchor {
         ExecAnchor::default()
     }
 
+    /// Raise the finality alarm (#968): drop the finality, the heads and the
+    /// roots held, and take no new ones, so every verified read refuses. The
+    /// first message stands; a later raise changes nothing. `message` should
+    /// start with [`FINALITY_ALARM_PREFIX`] (prefixed here when it does not).
+    /// Only removing the alarm file and restarting clears it.
+    pub fn raise_finality_alarm(&self, message: &str) {
+        let message = if message.starts_with(FINALITY_ALARM_PREFIX) {
+            message.to_string()
+        } else {
+            format!("{FINALITY_ALARM_PREFIX} {message}")
+        };
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if self.finality_alarm.set(message).is_ok() {
+            *inner = Inner::default();
+        }
+    }
+
+    /// The finality alarm's message, once raised.
+    pub fn finality_alarm(&self) -> Option<String> {
+        self.finality_alarm.get().cloned()
+    }
+
+    /// The `inner` lock for a FEED, or `None` while the alarm stands.
+    fn feed(&self) -> Option<std::sync::MutexGuard<'_, Inner>> {
+        let inner = self.inner.lock().expect("anchor mutex");
+        self.finality_alarm.get().is_none().then_some(inner)
+    }
+
     /// Record a finalized update (on every beacon finality step), with the
     /// execution block's timestamp from the same proven payload header. Also
     /// appends the finalized `(slot, state_root)` to the fast-path window as
@@ -257,7 +296,7 @@ impl ExecAnchor {
         execution_block_hash: [u8; 32],
         execution_timestamp: u64,
     ) {
-        let mut inner = self.inner.lock().expect("anchor mutex");
+        let Some(mut inner) = self.feed() else { return };
         set_finalized(
             &mut inner,
             finalized_slot,
@@ -281,7 +320,7 @@ impl ExecAnchor {
         optimistic_state_root: [u8; 32],
         optimistic_timestamp: u64,
     ) {
-        let mut inner = self.inner.lock().expect("anchor mutex");
+        let Some(mut inner) = self.feed() else { return };
         set_optimistic(
             &mut inner,
             optimistic_slot,
@@ -300,7 +339,7 @@ impl ExecAnchor {
     /// resolved finality (payloads empty or withheld since) only moves its slot
     /// forward; a finality older than the one resolved or pending is ignored.
     pub fn note_finalized_hash(&self, slot: u64, block_hash: [u8; 32]) {
-        let mut inner = self.inner.lock().expect("anchor mutex");
+        let Some(mut inner) = self.feed() else { return };
         if inner.execution_block_hash == Some(block_hash) {
             if slot > inner.finalized_slot {
                 inner.finalized_slot = slot;
@@ -325,7 +364,7 @@ impl ExecAnchor {
 
     /// The optimistic twin of [`Self::note_finalized_hash`].
     pub fn note_optimistic_hash(&self, slot: u64, block_hash: [u8; 32]) {
-        let mut inner = self.inner.lock().expect("anchor mutex");
+        let Some(mut inner) = self.feed() else { return };
         if inner.optimistic_block_hash == Some(block_hash) {
             if slot > inner.optimistic_slot {
                 inner.optimistic_slot = slot;
@@ -385,7 +424,7 @@ impl ExecAnchor {
         }
         let (number, root, timestamp) = (header.header.number, header.header.state_root, header.header.timestamp);
         let parent = header.header.parent_hash;
-        let mut inner = self.inner.lock().expect("anchor mutex");
+        let Some(mut inner) = self.feed() else { return false };
         let mut adopted = false;
         if let Some((slot, pending)) = inner.pending_finalized {
             if pending == hash {
@@ -408,7 +447,7 @@ impl ExecAnchor {
     /// Record a standalone BLS-attested `(slot, state_root)` into the window
     /// (the catch-up path records 40-80 per invocation).
     pub fn record_state_root(&self, slot: u64, state_root: [u8; 32], bls_verified: bool) {
-        let mut inner = self.inner.lock().expect("anchor mutex");
+        let Some(mut inner) = self.feed() else { return };
         push_root(&mut inner.known_roots, slot, state_root, bls_verified);
     }
 
@@ -461,7 +500,9 @@ impl ExecAnchor {
     /// within a few epochs of the wall clock. Set by the CL loop on every
     /// status publish.
     pub fn set_finality_current(&self, current: bool) {
-        self.inner.lock().expect("anchor mutex").finality_current = current;
+        if let Some(mut inner) = self.feed() {
+            inner.finality_current = current;
+        }
     }
 
     /// Whether [`Self::finalized_execution`] is the network's finality give or

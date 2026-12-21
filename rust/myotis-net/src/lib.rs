@@ -36,6 +36,7 @@ pub mod cl_fork_watch;
 pub mod clcache;
 pub mod codec;
 pub mod discovery;
+pub mod finality_check;
 pub mod https;
 pub mod known_peers;
 pub mod el;

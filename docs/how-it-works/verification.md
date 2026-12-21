@@ -166,6 +166,50 @@ optimistic (attested) header likewise, and the committee rotates when the finali
 period advances. The Java engine runs the same sequence in `LightClientProcessor` and
 `SyncCommitteeVerifier`, with BLS from blst over JNI or pure-Java Milagro.
 
+### What the sync committee can sign
+
+The checks above prove that **at least 342 of the 512** committee members signed. They
+cannot prove that what those members signed is true. A sync committee is a random set of
+validators drawn for one period, and no consensus rule punishes a member for signing a
+wrong header: the beacon chain slashes proposer and attester equivocation only, never a
+sync-committee signature (README, §Weak-subjectivity age bound). If 342 members of one
+committee sign a forged history, every check in §4 passes. Every answer Myotis gives
+therefore rests on an **honesty assumption**: that no 2/3 of a single sync committee
+collude.
+
+Two things stand in such an attacker's way besides the signatures:
+
+- **The execution layer has to agree.** A forged finalized header names an execution
+  `block_hash`. Myotis serves a read only once a devp2p peer has sent the header that
+  hashes to it, and SNAP proofs against that header's state root (§5, §6). Honest
+  execution peers have no such block, so the forgery gets nowhere unless the attacker also
+  controls this node's execution peers.
+- **Cross-checks on finality** (Rust engine, #968, `rust/myotis-net/src/finality_check.rs`):
+  - The store remembers every finalized header it has verified. Two different blocks
+    finalized at one slot, or two checkpoint blocks for one epoch, raise the **finality
+    alarm**. On a working chain neither can happen.
+  - Every libp2p peer reports its finalized epoch and root in its `Status`. Myotis compares
+    each report with the checkpoint it verified for that epoch, one vote per source network
+    (/24 or /48). The engine's status object carries the counts as `finalityPeersAgree`
+    and `finalityPeersContradict`. `Status` is unauthenticated, so a disagreement only logs a
+    warning, and then asks the **long-known peers**, at most once every ten minutes. These
+    are the peers pinned by peer ID in the release, or peers in this device's CL peer cache
+    for at least a week, the same as for the stale-anchor recovery. A long-known peer that
+    names another root for an epoch Myotis verified raises the alarm.
+
+The alarm refuses every verified read with the permanent `-32602`, and the refusal names the
+reason. It stays across restarts, and the engine's status object carries it as
+`finalityAlarm`. It is kept in `finality-alarm[-net].txt` in
+the data dir, with both headers (or both roots) as evidence. The only way to clear it is to
+delete that file while the node is stopped. Do that only once you know why the alarm was
+raised.
+
+None of this is a proof. An attacker who controls 2/3 of one committee **and** every peer
+this node talks to (an eclipse of both layers) still gets through. Checking the attestations
+of the whole validator set behind each finalized checkpoint would remove the honesty
+assumption, but it costs close to running a beacon node, so Myotis does not do it. The Java
+engine has none of these cross-checks.
+
 ## 5. From the beacon header to the execution layer
 
 The sync committee signs the **beacon** block header, which says nothing directly about
@@ -345,6 +389,9 @@ transaction (`rust/myotis-net/src/el/send_check.rs`; Java: `SendCheck`).
 
 ## 11. What is not verified
 
+- **The sync committee's honesty.** At least 2/3 of one 512-member committee can sign a
+  forged history, and nothing penalizes them for it. §4, *What the sync committee can
+  sign*, says what else then stands in the way.
 - **Withholding.** A peer can refuse to answer or answer slowly. That is a liveness problem,
   not a correctness one: the node reports `CATCHING_UP` (beacon side) or a retryable error
   (execution side), never a wrong value.
@@ -475,6 +522,7 @@ answer; Myotis spreads its reads over many peers and moves on from one that refu
 | Checkpoint, WS gate, sync loop | `rust/myotis-net/src/sync.rs` | `consensus/.../BeaconLightClient.java` |
 | Bootstrap and update checks | `rust/myotis-consensus/src/store.rs`, `verify.rs`, `spec.rs` | `consensus/.../lightclient/LightClientProcessor.java`, `SyncCommitteeVerifier.java` |
 | SSZ Merkle branches | `rust/myotis-consensus/src/ssz.rs` | `consensus/.../ssz/SszUtil.java` |
+| Finality cross-checks and alarm (#968) | `rust/myotis-net/src/finality_check.rs`, `rust/myotis-consensus/src/store.rs` (`finalized_seen`) | — |
 | Execution anchor | `rust/myotis-net/src/el/anchor.rs` | `consensus/.../BeaconSyncState.java` |
 | stateRootMatch / headerChain | `rust/myotis-net/src/el/verify.rs` | `node-core/.../VerifiedAccountQuery.java`, `VerifiedStorageQuery.java` |
 | MPT proofs | `rust/myotis-core/src/trie.rs` | `core/.../trie/MerklePatriciaProofVerifier.java` (wallet reads), `consensus/.../proof/MerklePatriciaVerifier.java` (operator queries) |
