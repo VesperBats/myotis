@@ -10660,6 +10660,13 @@ impl ElReader {
         self.deep.alarm()
     }
 
+    /// The finality alarm (#968, `crate::finality_check`), once raised: the
+    /// anchor holds nothing and takes nothing, and every verified read is
+    /// refused with this message. Kept across restarts.
+    pub fn finality_alarm(&self) -> Option<String> {
+        self.anchor.finality_alarm()
+    }
+
     /// The beacon-anchored optimistic head `(number, hash)`, or the standard
     /// not-ready errors every verified read shares.
     fn anchored_head(&self) -> Result<(u64, [u8; 32]), String> {

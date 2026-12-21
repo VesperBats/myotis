@@ -288,6 +288,10 @@ pub struct ChainConfig {
     /// clones like [`Self::ws_policy`]: the libp2p host and discv5 count into
     /// it, and the engine host hands it to the EL reader.
     pub traffic: Arc<crate::traffic::TrafficMeter>,
+    /// The peers' finalized `(epoch, root)` from their Status, which the sync
+    /// loop compares with its own finality (#968, [`crate::finality_check`]).
+    /// Shared across config clones, like [`Self::traffic`].
+    pub finality_census: Arc<crate::finality_check::FinalityCensus>,
 }
 
 impl ChainConfig {
@@ -427,6 +431,7 @@ impl ChainConfig {
             ],
             traffic: crate::traffic::TrafficMeter::new(),
             cl_fork_watch: None,
+            finality_census: Arc::new(crate::finality_check::FinalityCensus::new()),
         }
         .with_env_overrides()
     }
@@ -502,6 +507,7 @@ impl ChainConfig {
             ],
             traffic: crate::traffic::TrafficMeter::new(),
             cl_fork_watch: None,
+            finality_census: Arc::new(crate::finality_check::FinalityCensus::new()),
         }
         .with_env_overrides()
     }
@@ -580,6 +586,7 @@ impl ChainConfig {
             ],
             traffic: crate::traffic::TrafficMeter::new(),
             cl_fork_watch: None,
+            finality_census: Arc::new(crate::finality_check::FinalityCensus::new()),
         }
         .with_env_overrides()
     }
@@ -653,6 +660,7 @@ impl ChainConfig {
             ],
             traffic: crate::traffic::TrafficMeter::new(),
             cl_fork_watch: None,
+            finality_census: Arc::new(crate::finality_check::FinalityCensus::new()),
         }
         .with_env_overrides()
     }
@@ -1467,6 +1475,14 @@ pub struct SyncStatus {
     /// is the refused anchor's period, so the wall-clock target minus `period`
     /// is the anchor age the bound was compared against.
     pub ws_bound_periods: u64,
+    /// The finality alarm (#968), once raised: every verified read is refused
+    /// with it ([`crate::finality_check`]). The light client keeps running, so
+    /// `state` still reports its progress.
+    pub finality_alarm: Option<String>,
+    /// The latest peer census (#968): source networks whose Status names the
+    /// finalized root this node verified, and those naming another one.
+    pub finality_peers_agree: usize,
+    pub finality_peers_contradict: usize,
 }
 
 impl SyncStatus {
@@ -1485,6 +1501,9 @@ impl SyncStatus {
             sync_start_period: -1,
             hunting: false,
             ws_bound_periods: 0,
+            finality_alarm: None,
+            finality_peers_agree: 0,
+            finality_peers_contradict: 0,
         }
     }
 }
@@ -1518,7 +1537,11 @@ impl SyncHandle {
         let local_status = LocalStatus::new(StatusMessage {
             fork_digest: config.current_fork_digest(),
             finalized_root: config.checkpoint_root,
-            finalized_epoch: config.checkpoint_slot / config.slots_per_epoch.max(1),
+            // The epoch the checkpoint block's slot rounds UP to: the latest
+            // block at or before an epoch's first slot is that epoch's
+            // checkpoint, so a block past the boundary belongs to the next one
+            // (#968). Rounding down named another epoch's checkpoint.
+            finalized_epoch: config.checkpoint_slot.div_ceil(config.slots_per_epoch.max(1)),
             head_root: config.checkpoint_root,
             head_slot: config.checkpoint_slot,
             earliest_available_slot: 0,
@@ -1530,6 +1553,7 @@ impl SyncHandle {
             Arc::clone(&local_status),
             reqresp::HostConfig {
                 cl_fork_watch: config.cl_fork_watch.clone(),
+                finality_census: Some(Arc::clone(&config.finality_census)),
                 traffic: Some(Arc::clone(&config.traffic)),
                 ..reqresp::HostConfig::with_ports(config.libp2p_tcp_port, config.libp2p_quic_port)
             },
@@ -2403,6 +2427,21 @@ async fn run_sync(
         config.genesis_validators_root,
     );
 
+    // A finality alarm raised in an earlier run stands (#968): before anything
+    // can feed the anchor.
+    if let Some(path) = config.snapshot_path.as_deref().and_then(crate::finality_check::alarm_path) {
+        if let Some(alarm) = crate::finality_check::load_alarm(&path) {
+            tracing::error!(alarm = %alarm, path = %path.display(),
+                "FINALITY ALARM kept from an earlier run: verified reads refused");
+            anchor.raise_finality_alarm(&alarm);
+        }
+    }
+    // Without a data dir the alarm lives in the config's census, which outlives
+    // a pause and resume of this handle (a fresh anchor each start).
+    if let Some(alarm) = config.finality_census.standing_alarm() {
+        anchor.raise_finality_alarm(&alarm);
+    }
+
     // CL peer cache — the SAME file the Java hosts maintain, so proven LC
     // servers survive restarts and engine switches.
     let mut clcache = config
@@ -2766,6 +2805,8 @@ async fn run_sync(
                 tracing::warn!(rejects = RESUME_REJECTS_MAX,
                     "restored snapshot failed verification repeatedly — discarding; \
                      re-bootstrapping from the configured checkpoint");
+                // A conflict the discarded store found must not go with it.
+                check_finality(&config, &client, &processor.store, &anchor);
                 if let Some(path) = &config.snapshot_path {
                     let _ = std::fs::remove_file(path);
                 }
@@ -4452,8 +4493,7 @@ fn refresh_local_status(
     local_status: &LocalStatus,
 ) {
     let store = &processor.store;
-    let (Some(finalized), Some(optimistic)) = (store.finalized_header(), store.optimistic_header())
-    else {
+    let Some(status) = local_status_message(config, store) else {
         // Not bootstrapped yet: the checkpoint fields stay, but the digest must
         // still follow the fork schedule at the wall clock. A process parked or
         // peer-starved across a fork activation otherwise keeps offering the
@@ -4469,20 +4509,28 @@ fn refresh_local_status(
         }
         return;
     };
+    local_status.set(status);
+}
+
+/// The Status this node sends once its store holds a finalized and an
+/// optimistic header; `None` before.
+fn local_status_message(config: &ChainConfig, store: &LightClientStore) -> Option<StatusMessage> {
+    let (finalized, optimistic) = (store.finalized_header()?, store.optimistic_header()?);
     let finalized_root = finalized.beacon.hash_tree_root();
     let (head_slot, head_root) = if optimistic.beacon.slot >= finalized.beacon.slot {
         (optimistic.beacon.slot, optimistic.beacon.hash_tree_root())
     } else {
         (finalized.beacon.slot, finalized_root)
     };
-    local_status.set(StatusMessage {
+    Some(StatusMessage {
         fork_digest: config.current_fork_digest(),
         finalized_root,
-        finalized_epoch: finalized.beacon.slot / config.slots_per_epoch.max(1),
+        // Rounded up, as at start (#968): the epoch whose checkpoint this block is.
+        finalized_epoch: finalized.beacon.slot.div_ceil(config.slots_per_epoch.max(1)),
         head_root,
         head_slot,
         earliest_available_slot: 0,
-    });
+    })
 }
 
 /// Feed the EL execution anchor from the verified beacon store — the CL→EL
@@ -4653,6 +4701,8 @@ async fn publish_status(
     hunting: bool,
 ) {
     let store = &processor.store;
+    // Before the anchor is fed: a conflict found in this round must not reach it.
+    let census = check_finality(config, client, store, anchor);
     let state = feed_exec_anchor(
         store,
         anchor,
@@ -4678,8 +4728,53 @@ async fn publish_status(
         sync_start_period: pool.sync_start_period,
         hunting,
         ws_bound_periods: config.effective_ws_bound_periods(),
+        finality_alarm: anchor.finality_alarm(),
+        finality_peers_agree: census.agree,
+        finality_peers_contradict: census.contradict.len(),
     };
     let _ = status_tx.send(status);
+}
+
+/// The finality cross-checks of #968 ([`crate::finality_check`]), run at every
+/// status publish: a conflict among the verified finalized headers raises the
+/// alarm; the peer census is judged and logged, and a contradiction asks the
+/// long-known peers in the background (at most once per
+/// [`crate::finality_check::ESCALATION_INTERVAL`]); a contradiction THEY
+/// confirm, found by an earlier round, raises the alarm here.
+fn check_finality(
+    config: &ChainConfig,
+    client: &ReqRespClient,
+    store: &LightClientStore,
+    anchor: &ExecAnchor,
+) -> crate::finality_check::CensusVerdict {
+    use crate::finality_check as fc;
+    let path = config.snapshot_path.as_deref().and_then(fc::alarm_path);
+    if let Some(conflict) = store.any_finality_conflict(config.slots_per_epoch) {
+        let (message, evidence) = fc::conflict_alarm(&conflict);
+        fc::raise(anchor, &config.finality_census, path.as_deref(), &message, &evidence);
+    }
+    if let Some((message, evidence)) = config.finality_census.take_known_alarm() {
+        fc::raise(anchor, &config.finality_census, path.as_deref(), &message, &evidence);
+    }
+    let ours = fc::checkpoint_epochs(store, config.slots_per_epoch);
+    let now = Instant::now();
+    let verdict = config.finality_census.judge(&ours, fc::CENSUS_MAX_AGE, now);
+    if anchor.finality_alarm().is_none() && fc::log_census(&config.finality_census, &verdict, now) {
+        if let Some(our_status) = local_status_message(config, store) {
+            let peers = crate::known_peers::long_known_peers(config);
+            let census = Arc::clone(&config.finality_census);
+            let client = client.clone();
+            tokio::spawn(async move {
+                let verdicts = fc::ask_long_known(&client, &our_status, &peers, &ours).await;
+                tracing::info!(asked = peers.len(), verdicts = ?verdicts,
+                    "finality census: long-known peers asked");
+                if let Some(alarm) = fc::known_contradiction_alarm(&verdicts) {
+                    census.set_known_alarm(alarm);
+                }
+            });
+        }
+    }
+    verdict
 }
 
 #[cfg(test)]
@@ -4713,6 +4808,89 @@ mod tests {
         config.ws_policy.stale_policy.store(StalePolicy::Continue as u8, Ordering::Relaxed);
         auto_resolve_park(&config, &client, &status, &mut last).await;
         assert!(config.ws_policy.accept_stale_anchor.load(Ordering::Relaxed));
+    }
+
+    fn finality_test_header(slot: u64, body: u8) -> myotis_consensus::types::LightClientHeader {
+        use myotis_consensus::types::{BeaconBlockHeader, LightClientHeader};
+        LightClientHeader {
+            beacon: BeaconBlockHeader { slot, body_root: [body; 32], ..Default::default() },
+            execution: HeaderExecution::BlockHash([0; 32]),
+            execution_branch: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_finality_conflict_raises_the_alarm_and_keeps_it() {
+        let dir = std::env::temp_dir().join(format!("myotis-sync-finality-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = ChainConfig::chiado();
+        config.snapshot_path = Some(dir.join("sync-state-chiado.snapshot"));
+        let status = LocalStatus::new(crate::status::StatusMessage {
+            fork_digest: [0; 4],
+            finalized_root: [0; 32],
+            finalized_epoch: 0,
+            head_root: [0; 32],
+            head_slot: 0,
+            earliest_available_slot: 0,
+        });
+        let client = crate::reqresp::start_host(Arc::clone(&status)).expect("host");
+        let anchor = ExecAnchor::new();
+
+        let mut store = LightClientStore::new(config.slots_per_period());
+        store.update_finalized(&finality_test_header(64, 1), 64);
+        let quiet = check_finality(&config, &client, &store, &anchor);
+        assert!(anchor.finality_alarm().is_none());
+        assert_eq!(quiet, crate::finality_check::CensusVerdict::default());
+
+        store.update_finalized(&finality_test_header(64, 2), 64);
+        check_finality(&config, &client, &store, &anchor);
+        let alarm = anchor.finality_alarm().expect("alarm");
+        assert!(alarm.starts_with(crate::el::anchor::FINALITY_ALARM_PREFIX));
+        let path = dir.join("finality-alarm-chiado.txt");
+        assert_eq!(crate::finality_check::load_alarm(&path).as_deref(), Some(alarm.as_str()));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().filter(|l| l.starts_with("evidence ")).count(), 2);
+    }
+
+    #[test]
+    fn our_status_names_the_epoch_our_finalized_block_is_the_checkpoint_of() {
+        // Chiado: 16-slot epochs. A block at slot 65 is the latest at or before
+        // slot 80, so it is epoch 5's checkpoint, never epoch 4's (#968).
+        let config = ChainConfig::chiado();
+        let mut store = LightClientStore::new(config.slots_per_period());
+        store.update_finalized(&finality_test_header(65, 1), 65);
+        store.update_optimistic(&finality_test_header(66, 1), 67);
+        let status = local_status_message(&config, &store).expect("status");
+        assert_eq!(status.finalized_epoch, 5);
+        store.update_finalized(&finality_test_header(80, 1), 80);
+        assert_eq!(local_status_message(&config, &store).unwrap().finalized_epoch, 5);
+    }
+
+    #[tokio::test]
+    async fn a_census_contradiction_warns_but_never_refuses() {
+        let config = ChainConfig::chiado();
+        let status = LocalStatus::new(crate::status::StatusMessage {
+            fork_digest: [0; 4],
+            finalized_root: [0; 32],
+            finalized_epoch: 0,
+            head_root: [0; 32],
+            head_slot: 0,
+            earliest_available_slot: 0,
+        });
+        let client = crate::reqresp::start_host(Arc::clone(&status)).expect("host");
+        let anchor = ExecAnchor::new();
+        let mut store = LightClientStore::new(config.slots_per_period());
+        // Chiado: 16-slot epochs, so slot 64 is epoch 4's checkpoint.
+        store.update_finalized(&finality_test_header(64, 1), 64);
+        let root = finality_test_header(64, 1).beacon.hash_tree_root();
+        config.finality_census.observe("10.0.0.0/24", "a", 4, root);
+        config.finality_census.observe("10.0.1.0/24", "b", 4, [9; 32]);
+        // Start the escalation clock, so the test asks no real peer.
+        assert!(config.finality_census.escalation_due(Instant::now()));
+        let verdict = check_finality(&config, &client, &store, &anchor);
+        assert_eq!((verdict.agree, verdict.contradict.len()), (1, 1));
+        assert!(anchor.finality_alarm().is_none(), "anonymous peers never refuse reads");
     }
 
     #[test]

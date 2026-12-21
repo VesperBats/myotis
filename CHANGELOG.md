@@ -49,6 +49,19 @@ its trust anchors and release checks.
   stored `blockHash`. Until then such a log leaves the field out; a block
   before Gnosis Chain's merge (an AuRa header) stays undated. Myotis never
   guesses a date.
+- Cross-checks on the light client's finality, Rust engine (#968). A sync
+  committee is never penalized for signing a wrong header, so every answer
+  rests on 2/3 of one committee being honest. The engine now raises a
+  finality alarm when two verified finalized headers cannot both be
+  finalized, or when a long-known peer names another finalized root than
+  the one it verified. Other peers' `Status` reports are counted, one per
+  source network, and a disagreement warns and asks the long-known peers.
+  While the alarm stands, every verified read is refused with `-32602`. It
+  is kept in `finality-alarm[-net].txt` in the data dir until that file is
+  deleted. The engine's status object carries `finalityAlarm`,
+  `finalityPeersAgree` and `finalityPeersContradict`; the apps do not show
+  them yet. `docs/how-it-works/verification.md` now states the honesty
+  assumption.
 
 ### Changed
 

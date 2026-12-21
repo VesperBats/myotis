@@ -1147,6 +1147,10 @@ pub struct HostConfig {
     /// Fed every peer's Status `fork_digest` (with the peer's source address),
     /// so a fork this build does not know surfaces as an upgrade advisory.
     pub cl_fork_watch: Option<Arc<crate::cl_fork_watch::ClForkWatch>>,
+    /// Fed every peer's Status finalized `(epoch, root)` (with the peer's
+    /// source network), so the sync loop can compare its finality with what
+    /// peers report (#968, [`crate::finality_check`]).
+    pub finality_census: Option<Arc<crate::finality_check::FinalityCensus>>,
     /// Counts every connection's bytes into this meter's CL layer
     /// ([`crate::traffic`]). None (the default) counts nothing.
     pub traffic: Option<Arc<crate::traffic::TrafficMeter>>,
@@ -1173,6 +1177,7 @@ impl HostConfig {
             keypair: None,
             lc_responder: None,
             cl_fork_watch: None,
+            finality_census: None,
             traffic: None,
         }
     }
@@ -1366,6 +1371,7 @@ pub fn start_host_with(
         local_status,
         config.lc_responder,
         config.cl_fork_watch,
+        config.finality_census,
         agents.clone(),
         tcp_first.clone(),
     ));
@@ -1455,6 +1461,8 @@ struct SwarmCtx {
     peer_source_ips: HashMap<PeerId, (IpAddr, bool)>,
     /// The CL fork watch every decoded peer Status is reported to.
     cl_fork_watch: Option<Arc<crate::cl_fork_watch::ClForkWatch>>,
+    /// The finality census every decoded peer Status is reported to (#968).
+    finality_census: Option<Arc<crate::finality_check::FinalityCensus>>,
 }
 
 impl SwarmCtx {
@@ -1467,6 +1475,7 @@ impl SwarmCtx {
     ) -> Self {
         Self {
             cl_fork_watch,
+            finality_census: None,
             pending: HashMap::new(),
             connected: HashSet::new(),
             dns_dials: HashMap::new(),
@@ -1488,16 +1497,19 @@ impl SwarmCtx {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_swarm(
     mut swarm: Swarm<Behaviour>,
     mut rx: mpsc::Receiver<Command>,
     local_status: Arc<LocalStatus>,
     lc: Option<Arc<dyn LcResponder>>,
     cl_fork_watch: Option<Arc<crate::cl_fork_watch::ClForkWatch>>,
+    finality_census: Option<Arc<crate::finality_check::FinalityCensus>>,
     agents: AgentMap,
     tcp_first: TcpFirst,
 ) {
     let mut ctx = SwarmCtx::new(local_status, lc, cl_fork_watch, agents, tcp_first);
+    ctx.finality_census = finality_census;
     loop {
         tokio::select! {
             cmd = rx.recv() => match cmd {
@@ -2030,22 +2042,28 @@ fn complete(
 }
 
 /// Record what a peer's auto-Status reply says: its `earliest_available_slot`
-/// for request routing, and its `fork_digest` for the CL fork watch (keyed by
-/// the connection's source address — one vote per source network).
+/// for request routing, its `fork_digest` for the CL fork watch, and its
+/// finalized `(epoch, root)` for the finality census (both keyed by the
+/// connection's source address — one vote per source network).
 fn note_peer_status(ctx: &mut SwarmCtx, version: &str, peer_id: PeerId, raw: &[u8]) {
-    let Some((earliest, fork_digest)) = log_peer_status(version, peer_id, raw) else {
+    let Some(status) = log_peer_status(version, peer_id, raw) else {
         return;
     };
-    ctx.peer_earliest.insert(peer_id, earliest);
-    if let (Some(watch), Some((ip, _))) = (&ctx.cl_fork_watch, ctx.peer_source_ips.get(&peer_id)) {
-        watch.observe_status(&crate::cl_fork_watch::source_of(*ip), fork_digest);
+    ctx.peer_earliest.insert(peer_id, status.earliest_available_slot);
+    let Some((ip, _)) = ctx.peer_source_ips.get(&peer_id) else { return };
+    let source = crate::cl_fork_watch::source_of(*ip);
+    if let Some(watch) = &ctx.cl_fork_watch {
+        watch.observe_status(&source, status.fork_digest);
+    }
+    if let Some(census) = &ctx.finality_census {
+        census.observe(&source, &peer_id.to_string(), status.finalized_epoch, status.finalized_root);
     }
 }
 
-/// Logs a peer's auto-Status reply and returns its `earliest_available_slot`
-/// and `fork_digest` (None on a decode/frame error). v1 peers report an
-/// earliest slot of 0 — genesis history.
-fn log_peer_status(version: &str, peer: PeerId, raw: &[u8]) -> Option<(u64, [u8; 4])> {
+/// Logs a peer's auto-Status reply and returns it decoded (None on a
+/// decode/frame error). v1 peers report an earliest slot of 0 — genesis
+/// history.
+fn log_peer_status(version: &str, peer: PeerId, raw: &[u8]) -> Option<StatusMessage> {
     match codec::decode_response(raw, false) {
         Ok(d) => {
             let decoded = if version == "v2" {
@@ -2059,7 +2077,7 @@ fn log_peer_status(version: &str, peer: PeerId, raw: &[u8]) -> Option<(u64, [u8;
                         fork_digest = %hex4(&s.fork_digest),
                         finalized_epoch = s.finalized_epoch, head_slot = s.head_slot,
                         earliest = s.earliest_available_slot, "auto-status ok");
-                    Some((s.earliest_available_slot, s.fork_digest))
+                    Some(s)
                 }
                 Err(e) => {
                     tracing::debug!(peer = %peer, version, error = %e,

@@ -5,11 +5,12 @@
 
 #[allow(unused_imports)]
 use alloc::{boxed::Box, format, string::{String, ToString}, vec, vec::Vec};
+use alloc::collections::BTreeMap;
 use crate::fork::{ForkSchedule, LcFork};
 use crate::spec;
 use crate::ssz::{self, Root};
 use crate::types::{
-    HeaderExecution, LightClientBootstrap, LightClientFinalityUpdate, LightClientHeader,
+    BeaconBlockHeader, HeaderExecution, LightClientBootstrap, LightClientFinalityUpdate, LightClientHeader,
     LightClientUpdate, SyncCommittee,
 };
 use crate::verify;
@@ -28,6 +29,48 @@ pub struct LightClientStore {
     /// 8192, so the old global constant was right by coincidence — see
     /// `spec::compute_sync_committee_period_with`.
     slots_per_period: u64,
+    /// Every finalized beacon header this store was handed after verification,
+    /// by slot (#968): the newest [`FINALIZED_SEEN_MAX`] of them. Recorded
+    /// whether or not the header moved the store, so a verified header for a
+    /// slot the store has passed is still compared.
+    finalized_seen: BTreeMap<u64, SeenFinalized>,
+    /// The first conflict found among them, kept until the store is replaced.
+    finality_conflict: Option<FinalityConflict>,
+}
+
+/// How many verified finalized headers [`LightClientStore`] remembers: at about
+/// one per epoch, roughly a month on mainnet.
+pub const FINALIZED_SEEN_MAX: usize = 8192;
+
+/// One verified finalized beacon header the store has seen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeenFinalized {
+    pub header: BeaconBlockHeader,
+    pub root: Root,
+    /// It came from a verified update's finality branch, so it is the block of
+    /// a finalized CHECKPOINT. A bootstrap or a restored snapshot may name any
+    /// finalized block, so only the same-slot check applies to it.
+    pub checkpoint: bool,
+}
+
+/// Two finalized beacon headers that both verified and cannot both be
+/// finalized (#968). On a correct chain this never happens: either at least
+/// 2/3 of a sync committee signed a forged history, or finality itself broke.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinalityConflict {
+    pub first: BeaconBlockHeader,
+    pub second: BeaconBlockHeader,
+    pub reason: FinalityConflictReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinalityConflictReason {
+    /// Two different blocks, both finalized, at the same slot.
+    SameSlot,
+    /// Two checkpoint blocks whose slots fall in the same epoch boundary
+    /// window: each would be the latest block at or before that epoch's first
+    /// slot, which only one block can be.
+    SameEpoch,
 }
 
 impl LightClientStore {
@@ -67,6 +110,7 @@ impl LightClientStore {
         self.optimistic_slot = header.beacon.slot;
         self.current_sync_committee_period =
             self.period_of(self.finalized_slot);
+        self.note_finalized(&header.beacon, false);
         self.finalized_header = Some(header.clone());
         self.optimistic_header = Some(header);
         self.current_sync_committee = Some(committee);
@@ -77,7 +121,10 @@ impl LightClientStore {
         self.current_sync_committee.is_some()
     }
 
+    /// `header` must be a VERIFIED update's finalized header (the processor
+    /// calls this only after the signature and the finality branch checked).
     pub fn update_finalized(&mut self, header: &LightClientHeader, slot: u64) {
+        self.note_finalized(&header.beacon, true);
         if slot > self.finalized_slot {
             self.finalized_header = Some(header.clone());
             self.finalized_slot = slot;
@@ -176,6 +223,7 @@ impl LightClientStore {
     /// the resume path that replaces bootstrap-from-checkpoint. Mirrors the
     /// Java `LightClientStore.restore(snapshot)`.
     pub fn restore(&mut self, s: crate::snapshot::StoreSnapshot) {
+        self.note_finalized(&s.finalized_header.beacon, false);
         self.finalized_header = Some(s.finalized_header);
         self.optimistic_header = Some(s.optimistic_header);
         self.current_sync_committee = Some(s.current_sync_committee);
@@ -183,6 +231,95 @@ impl LightClientStore {
         self.finalized_slot = s.finalized_slot;
         self.optimistic_slot = s.optimistic_slot;
         self.current_sync_committee_period = s.current_sync_committee_period;
+    }
+
+    /// The verified finalized headers seen so far, by slot (#968).
+    pub fn finalized_seen(&self) -> &BTreeMap<u64, SeenFinalized> {
+        &self.finalized_seen
+    }
+
+    /// The first finality conflict found, if any (#968).
+    pub fn finality_conflict(&self) -> Option<&FinalityConflict> {
+        self.finality_conflict.as_ref()
+    }
+
+    /// The root of the verified checkpoint block for `epoch`, if this store
+    /// saw one whose slot rounds up to that epoch (`slots_per_epoch` from the
+    /// chain config): the block a peer's Status must name for `epoch` (#968).
+    ///
+    /// Sound for exactly that epoch: a checkpoint block at slot `s` is the
+    /// latest block at or before the first slot of every epoch from
+    /// `ceil(s / slots_per_epoch)` up to the epoch it was finalized for.
+    pub fn checkpoint_root_for_epoch(&self, epoch: u64, slots_per_epoch: u64) -> Option<Root> {
+        if slots_per_epoch == 0 || epoch == 0 {
+            return None;
+        }
+        let low = (epoch - 1).saturating_mul(slots_per_epoch) + 1;
+        let high = epoch.saturating_mul(slots_per_epoch);
+        self.finalized_seen
+            .range(low..=high)
+            .find(|(_, seen)| seen.checkpoint)
+            .map(|(_, seen)| seen.root)
+    }
+
+    /// The first finality conflict, of either kind: one found at a slot seen
+    /// twice ([`Self::finality_conflict`]) or, failing that, two verified
+    /// checkpoint blocks in one epoch boundary window
+    /// (`(e-1)*slots_per_epoch < slot <= e*slots_per_epoch`), which the store
+    /// cannot check as headers arrive because it does not know the epoch
+    /// length (#968).
+    pub fn any_finality_conflict(&self, slots_per_epoch: u64) -> Option<FinalityConflict> {
+        if let Some(c) = &self.finality_conflict {
+            return Some(c.clone());
+        }
+        if slots_per_epoch == 0 {
+            return None;
+        }
+        let mut prev: Option<&SeenFinalized> = None;
+        for seen in self.finalized_seen.values().filter(|s| s.checkpoint) {
+            if let Some(p) = prev {
+                if p.header.slot.div_ceil(slots_per_epoch) == seen.header.slot.div_ceil(slots_per_epoch) {
+                    return Some(FinalityConflict {
+                        first: p.header.clone(),
+                        second: seen.header.clone(),
+                        reason: FinalityConflictReason::SameEpoch,
+                    });
+                }
+            }
+            prev = Some(seen);
+        }
+        None
+    }
+
+    /// Record a verified finalized header; a different root at a slot already
+    /// seen is a conflict. Slot 0 (genesis) is skipped: nothing finalizes it
+    /// through an update.
+    fn note_finalized(&mut self, header: &BeaconBlockHeader, checkpoint: bool) {
+        if header.slot == 0 {
+            return;
+        }
+        let root = header.hash_tree_root();
+        match self.finalized_seen.get_mut(&header.slot) {
+            Some(seen) if seen.root != root => {
+                if self.finality_conflict.is_none() {
+                    self.finality_conflict = Some(FinalityConflict {
+                        first: seen.header.clone(),
+                        second: header.clone(),
+                        reason: FinalityConflictReason::SameSlot,
+                    });
+                }
+            }
+            Some(seen) => seen.checkpoint |= checkpoint,
+            None => {
+                self.finalized_seen.insert(
+                    header.slot,
+                    SeenFinalized { header: header.clone(), root, checkpoint },
+                );
+                while self.finalized_seen.len() > FINALIZED_SEEN_MAX {
+                    self.finalized_seen.pop_first();
+                }
+            }
+        }
     }
 }
 
@@ -637,5 +774,107 @@ pub fn verify_execution_branch_at(header: &LightClientHeader, slot_fork: LcFork)
                     body_root,
                 )
         }
+    }
+}
+
+#[cfg(test)]
+mod finality_conflict_tests {
+    use super::*;
+
+    fn header(slot: u64, body: u8) -> LightClientHeader {
+        LightClientHeader {
+            beacon: BeaconBlockHeader { slot, body_root: [body; 32], ..Default::default() },
+            execution: HeaderExecution::BlockHash([0; 32]),
+            execution_branch: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_same_header_twice_is_no_conflict() {
+        let mut store = LightClientStore::new_mainnet_preset();
+        store.update_finalized(&header(64, 1), 64);
+        store.update_finalized(&header(64, 1), 64);
+        assert!(store.finality_conflict().is_none());
+        assert!(store.any_finality_conflict(32).is_none());
+    }
+
+    #[test]
+    fn two_blocks_finalized_at_one_slot_conflict() {
+        let mut store = LightClientStore::new_mainnet_preset();
+        store.update_finalized(&header(64, 1), 64);
+        store.update_finalized(&header(96, 1), 96);
+        // Older than the store's finalized header, so it moves nothing — and
+        // is compared all the same.
+        store.update_finalized(&header(64, 2), 64);
+        let c = store.finality_conflict().expect("conflict");
+        assert_eq!(c.reason, FinalityConflictReason::SameSlot);
+        assert_eq!((c.first.body_root, c.second.body_root), ([1; 32], [2; 32]));
+        assert_eq!(store.finalized_slot(), 96);
+    }
+
+    #[test]
+    fn a_bootstrap_header_conflicts_by_slot() {
+        let mut store = LightClientStore::new_mainnet_preset();
+        let committee = SyncCommittee { pubkeys: vec![0u8; 48 * 512], aggregate_pubkey: [0u8; 48] };
+        store.initialize(header(100, 1), committee);
+        store.update_finalized(&header(100, 2), 100);
+        assert_eq!(store.finality_conflict().map(|c| c.reason), Some(FinalityConflictReason::SameSlot));
+    }
+
+    #[test]
+    fn two_checkpoints_in_one_epoch_window_conflict() {
+        let mut store = LightClientStore::new_mainnet_preset();
+        // ceil(33/32) == ceil(64/32) == 2: only one of them can be the latest
+        // block at or before slot 64.
+        store.update_finalized(&header(33, 1), 33);
+        store.update_finalized(&header(64, 1), 64);
+        assert!(store.finality_conflict().is_none(), "the store alone does not know the epoch length");
+        let c = store.any_finality_conflict(32).expect("conflict");
+        assert!(store.any_finality_conflict(0).is_none());
+        assert_eq!(c.reason, FinalityConflictReason::SameEpoch);
+        assert_eq!((c.first.slot, c.second.slot), (33, 64));
+    }
+
+    #[test]
+    fn checkpoints_in_neighbouring_windows_do_not_conflict() {
+        let mut store = LightClientStore::new_mainnet_preset();
+        for slot in [32, 33, 96, 128] {
+            store.update_finalized(&header(slot, 1), slot);
+        }
+        // 32 → epoch 1, 33 → 2, 96 → 3, 128 → 4.
+        assert!(store.any_finality_conflict(32).is_none());
+    }
+
+    #[test]
+    fn a_bootstrap_header_is_not_a_checkpoint() {
+        // A bootstrap may name any finalized block (`-Pslot` pins one): it must
+        // not be judged by the epoch rule.
+        let mut store = LightClientStore::new_mainnet_preset();
+        let committee = SyncCommittee { pubkeys: vec![0u8; 48 * 512], aggregate_pubkey: [0u8; 48] };
+        store.initialize(header(40, 1), committee);
+        store.update_finalized(&header(64, 1), 64);
+        assert!(store.any_finality_conflict(32).is_none());
+        assert_eq!(store.checkpoint_root_for_epoch(2, 32), Some(header(64, 1).beacon.hash_tree_root()));
+    }
+
+    #[test]
+    fn checkpoint_root_for_epoch_rounds_the_slot_up() {
+        let mut store = LightClientStore::new_mainnet_preset();
+        store.update_finalized(&header(95, 7), 95);
+        let root = header(95, 7).beacon.hash_tree_root();
+        assert_eq!(store.checkpoint_root_for_epoch(3, 32), Some(root));
+        assert_eq!(store.checkpoint_root_for_epoch(2, 32), None);
+        assert_eq!(store.checkpoint_root_for_epoch(4, 32), None, "a later epoch may have a later block");
+        assert_eq!(store.checkpoint_root_for_epoch(0, 32), None);
+    }
+
+    #[test]
+    fn the_history_is_bounded() {
+        let mut store = LightClientStore::new_mainnet_preset();
+        for i in 1..=(FINALIZED_SEEN_MAX as u64 + 10) {
+            store.update_finalized(&header(i * 32, 1), i * 32);
+        }
+        assert_eq!(store.finalized_seen().len(), FINALIZED_SEEN_MAX);
+        assert_eq!(*store.finalized_seen().keys().next().unwrap(), 11 * 32);
     }
 }

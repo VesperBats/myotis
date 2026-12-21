@@ -26,10 +26,14 @@ const MAX_HEADER_CHAIN_GAP: i64 = 8192;
 /// `{"error": "..."}` — a transport / not-running / bad-input failure the Java
 /// side turns into an `EngineException` (distinct from a verification failure,
 /// which is a full result with `failReason` set).
-pub fn error_json(message: &str) -> String {
+pub fn error_json(message: impl AsRef<str>) -> String {
+    let message = message.as_ref();
     // The checkpoint table's alarm refuses for good (.claude/agent/data-sources.md,
-    // Trust): whichever read it reaches through, it is the permanent envelope.
-    if message.starts_with(myotis_net::el::deep::ALARM_PREFIX) {
+    // Trust), and so does the finality alarm (#968): whichever read it reaches
+    // through, it is the permanent envelope.
+    if message.starts_with(myotis_net::el::deep::ALARM_PREFIX)
+        || message.starts_with(myotis_net::el::anchor::FINALITY_ALARM_PREFIX)
+    {
         return invalid_params_json(message);
     }
     let mut obj = serde_json::Map::new();
@@ -1692,6 +1696,11 @@ mod tests {
         let alarm = format!("{} block 1 is not the top", myotis_net::el::deep::ALARM_PREFIX);
         let v: serde_json::Value = serde_json::from_str(&error_json(&alarm)).unwrap();
         assert_eq!(v["code"], INVALID_PARAMS);
+        // So is the finality alarm (#968), and it may come as an owned String.
+        let alarm = format!("{} two histories", myotis_net::el::anchor::FINALITY_ALARM_PREFIX);
+        let v: serde_json::Value = serde_json::from_str(&error_json(alarm.clone())).unwrap();
+        assert_eq!(v["code"], INVALID_PARAMS);
+        assert_eq!(v["error"], alarm);
     }
 
     #[test]
