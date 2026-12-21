@@ -498,6 +498,9 @@ pub async fn serve(
             lc_responder: Some(store.clone()),
             // A server follows its beacon node's schedule; nothing to warn about.
             cl_fork_watch: None,
+            // A server serves its beacon node's finality; the census is a wallet's
+            // cross-check (#968).
+            finality_census: None,
             // A server reports no data usage.
             traffic: None,
         },
