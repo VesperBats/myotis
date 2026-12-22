@@ -9,13 +9,16 @@ import android.content.Intent
 import com.jaeckel.ethp2p.android.cmp.AndroidSettings
 import com.jaeckel.ethp2p.android.log.LogBuffer
 import io.myotis.api.ChainHandle
+import io.myotis.api.NetworkMetering
 import io.myotis.ui.AccountResult
+import io.myotis.ui.ActivityWatchSync
 import io.myotis.ui.BalanceWatch
 import io.myotis.ui.BalanceWatcher
 import io.myotis.ui.EthCallResult
 import io.myotis.ui.WatchChange
 import io.myotis.ui.WatchReader
 import io.myotis.ui.ethCallArgs
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
@@ -107,6 +110,42 @@ object BalanceWatchRunner {
      *  leads the next check (least recently verified first). */
     private val CHECK_NOW_BUDGET = 3.minutes
 
+    /** The engine's address-activity list kept equal to the Watch tab's (#685). */
+    private val activityWatch = ActivityWatchSync()
+
+    /**
+     * Push [network]'s Watch-tab addresses to [handle]'s address-activity list
+     * (`setActivityWatch`) on an unmetered network, and empty it on a metered one: while the
+     * list holds anything the Rust engine fetches one block access list per block, and in
+     * return answers the watch's reads without a proof that names the address (#685). With
+     * no active network the list is kept: following costs nothing offline, and emptying it
+     * would drop the followed state, so every address would be proven again once the
+     * network is back. Off the caller's thread; a no-op on an engine without the follower.
+     * The idle tick, every connectivity change and every list edit call it, and each check
+     * syncs before its reads ([run]).
+     */
+    @JvmStatic
+    fun syncActivityWatch(c: Context, network: String, handle: ChainHandle) {
+        scope.launch { syncActivity(c, network, handle) }
+    }
+
+    private suspend fun syncActivity(c: Context, network: String, handle: ChainHandle) {
+        val metering = NodeService.meteringNow(c)
+        if (metering == NetworkMetering.UNKNOWN) return
+        try {
+            val addresses = BalanceWatch.parseList(NodeService.watchListJson(c, network)).map { it.address }
+            activityWatch.sync(
+                network, addresses, follow = metering == NetworkMetering.UNMETERED,
+                report = { runInterruptible(Dispatchers.IO) { handle.addressActivityJson(ActivityWatchSync.REPORT_LIST_ONLY) } },
+                push = { runInterruptible(Dispatchers.IO) { handle.setActivityWatch(it) } },
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            LogBuffer.w(TAG, "[$network] activity watch push failed: $t")
+        }
+    }
+
     /** The Watch tab edited [network]'s list: drop what was removed (BalanceWatcher.prune). */
     @JvmStatic
     fun listChanged(c: Context, network: String) {
@@ -125,6 +164,9 @@ object BalanceWatchRunner {
         why: String,
         tokenIntervalMs: Long,
     ): List<WatchChange>? {
+        // On the engine's list before the reads, so the proofs this check makes (a new
+        // address's baseline included) start following at once.
+        syncActivity(c, network, handle)
         val changes = watcher(c).check(
             network, HandleReader(handle), WatchPolicy.scanBlocks(unmetered), budget,
             maxTokenScanBlocks = WatchPolicy.tokenScanBlocks(unmetered), tokenIntervalMs = tokenIntervalMs,

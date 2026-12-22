@@ -83,6 +83,13 @@ comparing against it would announce a change and then its reversal.
 
 The first verified read of a balance is its baseline. A later one that differs is a change.
 
+On the Rust engine a native read can also be verified with no new proof. The app puts the
+watched addresses on the engine's address-activity list (`ActivityWatchSync`, #685). Where
+blocks commit to a block access list (Sepolia since Amsterdam), the engine then carries an
+address's last proven state through each verified BAL, and answers with `verifyMethod`
+`blockAccessList`. That answer passes the same check above, and no peer learns the address
+from it. See *The Myotis apps' Watch tab* in `address-activity.md`.
+
 A token balance is a verified `eth_call` to the token's `balanceOf`, run by the engine's
 local EVM against the verified head's state — the Query tab's read (#639). An empty reply
 is an error, never a zero balance: an address without contract code answers any call with
@@ -194,7 +201,8 @@ directly. The texts say so.
 - Seams: `Settings.supportsBalanceWatch`/`watchListJson`/`watchStateJson`, and `NodeController.checkWatched`/`watchSchedule`/`onWatchListChanged`/`watchNotificationsNote`. `NodeScreen(watchRequests = …)` brings the tab forward.
 - Android: `WatchPolicy` (when), `BalanceWatchRunner` (the watcher, the reader over `ChainHandle` — account, blocks, `eth_call`, receipts — and the notifications), and the hooks in `NodeService` (the idle tick, the pause thread, the catch-up pass).
 - Desktop: `DesktopNodeController.scheduledWatchChecks`/`checkWatched`, `watchBalances` in `DesktopAlerts.kt`, and the persistence in `DesktopSettings`.
-- Tests: `BalanceWatchTest`, `WatchTabTest`, `WatchPolicyTest`, `DesktopSettingsPersistenceTest`.
+- `ui/…/ActivityWatchSync.kt` (#685): keeps the engine's address-activity list equal to the Watch tab's, synced by both hosts.
+- Tests: `BalanceWatchTest`, `WatchTabTest`, `WatchPolicyTest`, `DesktopSettingsPersistenceTest`, `ActivityWatchSyncTest`.
 
 ## Limits and follow-ups
 
