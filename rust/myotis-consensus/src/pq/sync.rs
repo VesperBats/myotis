@@ -149,14 +149,14 @@ impl LightClientCoreStore {
             &update.randao_mix_branch,
             &header.beacon.state_root,
         )?;
+        // Before the delta: the sender chose every byte checked so far, and only the
+        // signatures cannot be made up. Rebuilding and hashing the whole core comes after.
+        self.validate(&update.confirmation, current_slot)?;
         let members = apply_delta(&self.core_members, &update.delta)?;
         ensure(
             core_members_root(&members) == update.attesting_set.core_root,
             Refusal::CoreRoot,
         )?;
-        // Last, because it is the expensive one: about 150 signatures.
-        self.validate(&update.confirmation, current_slot)?;
-
         self.seed = attester_seed(next, &update.randao_mix);
         self.attesting_set = update.attesting_set;
         self.core_members = members;

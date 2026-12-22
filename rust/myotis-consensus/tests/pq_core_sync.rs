@@ -505,19 +505,28 @@ fn head_confirmation() {
     // A second group repeating a vote counts it once: not at all.
     assert_eq!(refusal(&|c| c.attestations.push(c.attestations[0].clone())), Refusal::Signer);
     assert_eq!(refusal(&|c| c.attestations[0].signatures[2][100] ^= 1), Refusal::Signature);
+    // Fewer signatures than signers, which only a value built by hand can have.
+    assert_eq!(refusal(&|c| c.attestations[0].signatures.clear()), Refusal::Signer);
     // Signed data the rules do not read is still signed.
     assert_eq!(refusal(&|c| c.attestations[0].data.source.root[0] ^= 1), Refusal::Signature);
     assert_eq!(store.clone().process_head_confirmation(&good, slot - 1), Err(Refusal::VoteSlot));
 
     store.process_head_confirmation(&good, slot).unwrap();
     assert_eq!(store.head(), &header);
-    // An older block is confirmed, and does not move the head back.
-    let old = (81..slot).find(|s| !e.duty(*s).is_empty());
-    if let Some(old) = old {
-        let (older, _) = block(old, [1; 32], &[&e]);
-        store.process_head_confirmation(&confirm(&e, &older), NOW).unwrap();
-        assert_eq!(store.head(), &header);
-    }
+}
+
+#[test]
+fn an_older_confirmation_does_not_move_the_head_back() {
+    let e = epoch10();
+    let mut slots = (81..88).filter(|s| !e.duty(*s).is_empty());
+    let older = slots.next().expect("a slot with a core member on duty");
+    let newer = slots.next_back().expect("a second such slot");
+    let (older, _) = block(older, [1; 32], &[&e]);
+    let (newer, _) = block(newer, [1; 32], &[&e]);
+    let mut store = start(&e);
+    store.process_head_confirmation(&confirm(&e, &newer), NOW).unwrap();
+    store.process_head_confirmation(&confirm(&e, &older), NOW).unwrap();
+    assert_eq!(store.head(), &newer);
 }
 
 #[test]
@@ -534,6 +543,39 @@ fn two_thirds_of_the_weight_on_duty_confirm() {
     start(&e).process_head_confirmation(&split, slot).unwrap();
     let one = with(vec![vote(&e, slot, root, vec![duty[1]], 0)]);
     assert_eq!(start(&e).process_head_confirmation(&one, slot), Err(Refusal::Weight));
+}
+
+#[test]
+fn votes_count_by_balance_not_by_head() {
+    let equal = epoch10();
+    let slot = (81..88).find(|s| equal.duty(*s).len() == 3).expect("a slot with three core members on duty");
+    // The same members, so the same duty, with one of the three outweighing the others.
+    let duty = equal.duty(slot);
+    let heavy = equal.members[duty[0]].validator_index;
+    let core: Vec<(u64, u64)> =
+        equal.set.core.iter().map(|i| (*i, if *i == heavy { 2048 } else { 32 })).collect();
+    let e = Epoch::new(10, &core, &equal.set.orbit);
+    assert_eq!(e.duty(slot), duty);
+    let (header, _) = block(slot, [1; 32], &[&e]);
+    let root = header.beacon.hash_tree_root();
+    let by = |signers| LightClientHeadConfirmation {
+        attestations: vec![vote(&e, slot, root, signers, 0)],
+        ..confirm(&e, &header)
+    };
+    start(&e).process_head_confirmation(&by(vec![duty[0]]), slot).unwrap();
+    let light = by(vec![duty[1], duty[2]]);
+    assert_eq!(start(&e).process_head_confirmation(&light, slot), Err(Refusal::Weight));
+}
+
+#[test]
+fn a_slot_without_core_members_on_duty_confirms_nothing() {
+    let orbit: Vec<u64> = (1..32).collect();
+    let e = Epoch::new(10, &[(100, 2048)], &orbit);
+    let slot = (81..88).find(|s| e.duty(*s).is_empty()).expect("a slot without core members on duty");
+    let (header, _) = block(slot, [1; 32], &[&e]);
+    let empty = confirm(&e, &header);
+    assert!(empty.attestations[0].signers.is_empty());
+    assert_eq!(start(&e).process_head_confirmation(&empty, slot), Err(Refusal::Weight));
 }
 
 #[test]
@@ -608,6 +650,14 @@ fn a_refused_update_changes_nothing() {
     assert_eq!(refusal(&|u| u.delta.removed.push(1)), Refusal::Delta);
     assert_eq!(refusal(&|u| u.delta.upserted[0].pubkey[0] ^= 1), Refusal::CoreRoot);
     assert_eq!(refusal(&|u| u.confirmation.attestations[0].signatures[0][9] ^= 1), Refusal::Signature);
+    // The signatures are checked before the work a forged delta would cause.
+    assert_eq!(
+        refusal(&|u| {
+            u.delta.removed.push(1);
+            u.confirmation.attestations[0].signatures[0][9] ^= 1;
+        }),
+        Refusal::Signature
+    );
 }
 
 /// No truncation and no single changed offset byte decodes to the same object, and
