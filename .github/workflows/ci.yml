@@ -55,7 +55,7 @@ jobs:
       # the JitPack Besu fork — come from cache instead of being re-fetched
       # from flaky external repos on every run.
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c  # v6.4.1
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb  # v6.5.0
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
@@ -172,7 +172,7 @@ jobs:
           distribution: 'temurin'
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c  # v6.4.1
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb  # v6.5.0
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
@@ -233,7 +233,7 @@ jobs:
       # publisher created). The jars go up in the next step, through the script
       # every publisher uploads with (#734).
       - name: Release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60  # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5  # v3.0.6
         with:
           generate_release_notes: true
         env:
