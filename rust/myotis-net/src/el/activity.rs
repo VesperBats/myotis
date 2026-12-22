@@ -63,10 +63,10 @@ pub const FOLLOW_MAX_LAG: u64 = 2;
 pub const MAX_WATCHED: usize = 256;
 
 /// Upper bound on the storage slots followed for the EVM (#685): the slots a
-/// verified head call about a watched address read (a token's balance slot
-/// for that holder, a proxy's implementation slot, a pause flag), several per
-/// token for a wallet's few dozen tokens. Past it the least recently used
-/// slot is dropped, and its next read is proven again.
+/// verified head `eth_call` about a watched address proved (a token's balance
+/// slot for that holder, a proxy's implementation slot, a pause flag), several
+/// per token for a wallet's few dozen tokens. Past it the slot least recently
+/// seeded or read by a call is dropped, and its next read is proven again.
 pub const MAX_FOLLOWED_SLOTS: usize = 512;
 
 /// One verified block, as the follower keeps it.
@@ -131,8 +131,8 @@ struct FollowedSlot {
     number: u64,
     hash: [u8; 32],
     value: [u8; 32],
-    /// When it was last seeded or used ([`ActivityState::tick`]): the least
-    /// recently used slot goes first past [`MAX_FOLLOWED_SLOTS`].
+    /// When a call last seeded it or read it ([`ActivityState::tick`]): the
+    /// least recently used slot goes first past [`MAX_FOLLOWED_SLOTS`].
     used: u64,
 }
 
@@ -304,6 +304,8 @@ pub struct ActivityState {
     followed_slots: BTreeMap<([u8; 20], [u8; 32]), FollowedSlot>,
     /// A counter for [`FollowedSlot::used`].
     tick: u64,
+    /// Followed slots a call read since [`Self::take_slot_reads`] last ran.
+    slot_reads: u64,
 }
 
 impl ActivityState {
@@ -521,6 +523,27 @@ impl ActivityState {
         self.followed_slots.len()
     }
 
+    /// Whether `address` is on the watch list.
+    pub fn is_watched(&self, address: &[u8; 20]) -> bool {
+        self.watched.contains_key(address)
+    }
+
+    /// A call read followed slot `slot` of `contract` ([`Self::carried_to`]'s
+    /// value): it is used now, for the eviction past [`MAX_FOLLOWED_SLOTS`].
+    pub fn touch_slot(&mut self, contract: &[u8; 20], slot: &[u8; 32]) {
+        self.tick += 1;
+        let used = self.tick;
+        if let Some(f) = self.followed_slots.get_mut(&(*contract, *slot)) {
+            f.used = used;
+            self.slot_reads += 1;
+        }
+    }
+
+    /// The followed slots calls read since the last time this was asked.
+    pub fn take_slot_reads(&mut self) -> u64 {
+        std::mem::take(&mut self.slot_reads)
+    }
+
     /// The followed accounts and slots carried to exactly block `number`
     /// (`hash`), for a call run against its state root `state_root`: each one
     /// stored at or below it and carried through the verified BAL of every
@@ -530,11 +553,13 @@ impl ActivityState {
     /// BAL, and leads to the anchored head (`is_ancestor`, as in
     /// [`Self::report`]).
     ///
+    /// Marks nothing used: a call marks what it reads ([`Self::touch_slot`]).
+    ///
     /// Sound as [`Self::followed_answer`] is: the kept run is parent-linked,
     /// so the blocks between a proof's block and `number` are the ancestors
     /// of `hash`, each with a BAL that hashes to its header's commitment.
     pub fn carried_to(
-        &mut self,
+        &self,
         number: u64,
         hash: &[u8; 32],
         state_root: &[u8; 32],
@@ -565,9 +590,7 @@ impl ActivityState {
             }
             out.accounts.push((*address, values));
         }
-        self.tick += 1;
-        let used = self.tick;
-        'slots: for ((contract, slot), f) in &mut self.followed_slots {
+        'slots: for ((contract, slot), f) in &self.followed_slots {
             if !start_ok(f.number, &f.hash) {
                 continue;
             }
@@ -578,7 +601,6 @@ impl ActivityState {
                     continue 'slots;
                 }
             }
-            f.used = used;
             out.slots.push((*contract, *slot, value));
         }
         out
@@ -1558,12 +1580,18 @@ mod tests {
         for i in 0..MAX_FOLLOWED_SLOTS {
             s.seed_slot(TOKEN, key(i), 100, hash(100, 0), val(1));
         }
-        // Using slot 0 makes slot 1 the least recently used.
+        // Seeding slot 0 again and a call reading slot 1 make slot 2 the least
+        // recently used; carrying them all to a block marks none.
         s.seed_slot(TOKEN, key(0), 100, hash(100, 0), val(1));
+        s.touch_slot(&TOKEN, &key(1));
+        let _ = s.carried_to(100, &hash(100, 0), &[100; 32], every);
+        assert_eq!(s.take_slot_reads(), 1);
+        assert_eq!(s.take_slot_reads(), 0);
         s.seed_slot(TOKEN, key(MAX_FOLLOWED_SLOTS), 100, hash(100, 0), val(1));
         assert_eq!(s.followed_slot_count(), MAX_FOLLOWED_SLOTS);
         assert!(s.followed_slots.contains_key(&(TOKEN, key(0))));
-        assert!(!s.followed_slots.contains_key(&(TOKEN, key(1))));
+        assert!(s.followed_slots.contains_key(&(TOKEN, key(1))));
+        assert!(!s.followed_slots.contains_key(&(TOKEN, key(2))));
     }
 
     #[test]

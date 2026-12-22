@@ -208,33 +208,36 @@ A token balance is an `eth_call` to `balanceOf(holder)`, and its storage proof n
 holder's slot (`keccak256(pad32(holder) ‖ slot)`), which maps back to the holder as surely
 as an account proof does. The engine follows those slots too (#685):
 
-- **What starts it:** a verified `eth_call` (or `eth_estimateGas`) at the head about a
-  watched address: its sender, or else its one address argument (`balanceOf(holder)`; the
-  same address that picks the call's peer order). Every storage slot that call proves is
-  followed from then on: the holder's balance slot, and the others the token reads on the
-  way (a proxy's implementation slot, a pause flag). At most `MAX_FOLLOWED_SLOTS` (512);
-  past that the least recently used slot goes, and its next read is a proof again. All of
-  them are forgotten when the watch list empties.
+- **What starts it:** a verified `eth_call` at the head whose one address argument is
+  watched (`balanceOf(holder)`, the calldata a selector and one address word). The sender
+  does not count: a dapp's calls sent from a watched wallet touch many slots that say
+  nothing about it. Every storage slot that call proves is followed from then on: the
+  holder's balance slot, and the others the token reads on the way (a proxy's
+  implementation slot, a pause flag). At most `MAX_FOLLOWED_SLOTS` (512); past that the
+  slot a call least recently seeded or read goes, and its next read is a proof again. All
+  of them are forgotten when the watch list empties.
 - **What moves it:** each block's verified BAL. The BAL lists every slot the block wrote,
   with its value after the block, so a slot it does not list kept its value. The engine
   keeps a block's writes only for the slots it follows when that BAL arrives. So a slot of
   a contract the block wrote storage to cannot be carried through that block when it was
   followed only later: it is proven again. The stored values advance and survive reorgs
   exactly as the accounts' do.
-- **What a call gets:** before an EVM run at the head, the engine puts the followed slots
-  carried to exactly that block, and the followed watched accounts, into the EVM's proof
-  cache under the block's state root. The run reads them there and proves only the rest.
-  Unlike an account read, there is no lag: a call runs at the head's own state root, so a
-  slot whose head BAL is still on its way is proven. The block must lead to the head and
-  commit to a BAL. A finalized call never uses it.
+- **What a call gets:** an EVM run at the head gets the followed slots carried to exactly
+  that block, and the followed watched accounts, as a view its oracle answers from before
+  it asks a peer. Only what the run reads is used, and only that goes into the EVM's proof
+  cache, under the block's state root, as a proof's value would. Unlike an account read,
+  there is no lag: a call runs at the head's own state root, so a slot whose head BAL is
+  still on its way is proven. The block must lead to the head and commit to a BAL. A
+  finalized run gets no view; one at a root a head run cached reads the same values there
+  (they are that root's).
 - **What it does not do yet:** the token contract's own account is still proven at each
   call. Its storage root changes whenever its storage does, and a BAL does not carry
   storage roots. That proof names the token, never the holder. `get_storage` and
   `eth_getStorageAt` are still proven too.
 
 The once-a-minute BAL log line counts the EVM runs that got followed state
-(`calls_primed`), the slots put there (`slots_primed`), and the slots followed
-(`slots_followed`).
+(`calls_with_followed_state`), the followed slots they read (`followed_slots_read`), and
+the slots followed (`slots_followed`).
 
 ## What it costs
 

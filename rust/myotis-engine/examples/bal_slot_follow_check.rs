@@ -65,7 +65,7 @@ fn bal_lines(primed: &mut u64) {
     for line in ffi::drain_logs(10_000).lines() {
         if line.contains("block access lists in the last minute") {
             println!("engine: {line}");
-            if let Some(n) = line.split("calls_primed=").nth(1).and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()) {
+            if let Some(n) = line.split("followed_slots_read=").nth(1).and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()) {
                 *primed += n.parse::<u64>().unwrap_or(0);
             }
         }
@@ -182,7 +182,7 @@ fn main() {
     bal_lines(&mut primed);
     println!(
         "summary: {calls} calls, {compared} compared, {changed} saw a changed balance, \
-         {mismatches} mismatches, {no_proof} without a proof to compare, {primed} runs read followed state"
+         {mismatches} mismatches, {no_proof} without a proof to compare, {primed} followed slots read"
     );
     ffi::stop_handle(handle);
     let _ = std::fs::remove_dir_all(&dir);

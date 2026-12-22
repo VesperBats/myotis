@@ -723,21 +723,48 @@ pub struct PoolOracle {
     /// it may keep starting passes ([`DISCOVERY_TIME_BUDGET`]).
     discovery_started: Mutex<Option<std::time::Instant>>,
     discovery_budget: std::time::Duration,
-    /// Where this call's verified slot proofs go to be followed (#685): set
-    /// for a head call about a watched address ([`SlotSeed`]), `None`
-    /// otherwise.
-    slot_seed: Option<SlotSeed>,
+    /// This head call's link to the activity follower (#685): the followed
+    /// state it reads before asking a peer, and where its slot proofs go.
+    follow: Option<Follow>,
 }
 
-/// A head call's link to the activity follower: every storage slot the call
-/// proves at `state_root`, the root of block `number` (`hash`), is handed to
-/// [`ActivityState::seed_slot`](crate::el::activity::ActivityState::seed_slot),
-/// which carries it forward by each verified BAL from then on.
-pub struct SlotSeed {
+/// A head call's link to the activity follower (#685), for one block `number`
+/// (`hash`) and its `state_root`:
+///
+/// - **Reads:** the watched accounts and followed storage slots carried to
+///   exactly that block through verified BALs
+///   ([`ActivityState::carried_to`](crate::el::activity::ActivityState::carried_to)).
+///   The oracle answers them before asking any peer, and marks each slot it
+///   serves as used ([`ActivityState::touch_slot`](crate::el::activity::ActivityState::touch_slot)).
+/// - **Seeds,** when `seed` is set (an `eth_call` about a watched address):
+///   every storage slot the call proves at `state_root` is handed to
+///   [`ActivityState::seed_slot`](crate::el::activity::ActivityState::seed_slot),
+///   which carries it forward from then on.
+pub struct Follow {
     pub activity: Arc<Mutex<crate::el::activity::ActivityState>>,
     pub state_root: [u8; 32],
     pub number: u64,
     pub hash: [u8; 32],
+    /// `None` = proven absent at the root.
+    pub accounts: HashMap<[u8; 20], Option<OracleAccount>>,
+    pub slots: HashMap<([u8; 20], [u8; 32]), U256>,
+    pub seed: bool,
+}
+
+impl Follow {
+    /// The followed account at `state_root`, if this link holds it.
+    fn account(&self, state_root: &[u8; 32], address: &[u8; 20]) -> Option<Option<OracleAccount>> {
+        (&self.state_root == state_root).then(|| self.accounts.get(address).cloned()).flatten()
+    }
+
+    /// The followed slot at `state_root`, if this link holds it; marked used.
+    fn slot(&self, state_root: &[u8; 32], address: &[u8; 20], position: &[u8; 32]) -> Option<U256> {
+        let value = (&self.state_root == state_root).then(|| self.slots.get(&(*address, *position)).copied()).flatten()?;
+        if let Ok(mut activity) = self.activity.lock() {
+            activity.touch_slot(address, position);
+        }
+        Some(value)
+    }
 }
 
 /// The counters behind [`PoolOracle`]'s [`SnapStateOracle::wire_cost`]
@@ -868,14 +895,13 @@ impl PoolOracle {
             wire: WireCounters::default(),
             discovery_started: Mutex::new(None),
             discovery_budget: DISCOVERY_TIME_BUDGET,
-            slot_seed: None,
+            follow: None,
         }
     }
 
-    /// This oracle, with its verified slot proofs handed to `seed`
-    /// ([`SlotSeed`]).
-    pub fn with_slot_seed(mut self, seed: SlotSeed) -> PoolOracle {
-        self.slot_seed = Some(seed);
+    /// This oracle, linked to the activity follower by `follow` ([`Follow`]).
+    pub fn with_follow(mut self, follow: Option<Follow>) -> PoolOracle {
+        self.follow = follow;
         self
     }
 
@@ -912,9 +938,9 @@ impl PoolOracle {
         if self.finalized {
             return;
         }
-        if let Some(seed) = self.slot_seed.as_ref().filter(|s| &s.state_root == state_root) {
-            if let Ok(mut activity) = seed.activity.lock() {
-                activity.seed_slot(address, position, seed.number, seed.hash, value.to_be_bytes::<32>());
+        if let Some(f) = self.follow.as_ref().filter(|f| f.seed && &f.state_root == state_root) {
+            if let Ok(mut activity) = f.activity.lock() {
+                activity.seed_slot(address, position, f.number, f.hash, value.to_be_bytes::<32>());
             }
         }
         self.stats.observe_storage(
@@ -1114,6 +1140,9 @@ impl SnapStateOracle for PoolOracle {
         state_root: &[u8; 32],
         address: [u8; 20],
     ) -> Result<Option<OracleAccount>, OracleError> {
+        if let Some(followed) = self.follow.as_ref().and_then(|f| f.account(state_root, &address)) {
+            return Ok(followed);
+        }
         let _timer = self.wire.serial();
         match self.leaf(state_root, address)? {
             Some(leaf) => leaf_account(&leaf)
@@ -1157,6 +1186,25 @@ impl SnapStateOracle for PoolOracle {
         const MAX_ATTEMPTS: usize = 3; // Java DEFAULT_MAX_ATTEMPTS
         const WAVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+        // Followed state first (#685): into the sinks with no request, so the
+        // wave asks only for the rest (an account still comes for its other
+        // slots' storage root).
+        if let Some(f) = self.follow.as_ref().filter(|f| &f.state_root == state_root) {
+            for (addr, slots) in accounts {
+                if proof_sink.get_account(state_root, addr).is_none() {
+                    if let Some(account) = f.account(state_root, addr) {
+                        proof_sink.put_account(state_root, addr, account);
+                    }
+                }
+                for slot in slots {
+                    if proof_sink.get_storage(state_root, addr, slot).is_none() {
+                        if let Some(v) = f.slot(state_root, addr, &slot.to_be_bytes::<32>()) {
+                            proof_sink.put_storage(state_root, addr, slot, v);
+                        }
+                    }
+                }
+            }
+        }
         if self.peers.is_empty() || (accounts.is_empty() && code_hashes.is_empty()) {
             return;
         }
@@ -1451,6 +1499,9 @@ impl SnapStateOracle for PoolOracle {
         address: [u8; 20],
         slot: U256,
     ) -> Result<U256, OracleError> {
+        if let Some(v) = self.follow.as_ref().and_then(|f| f.slot(state_root, &address, &slot.to_be_bytes::<32>())) {
+            return Ok(v);
+        }
         let _timer = self.wire.serial();
         // An absent account (or one with an empty storage trie) has every slot
         // provably zero — no round trip.
@@ -1800,6 +1851,59 @@ mod tests {
         let cost = wire.snapshot();
         assert_eq!((cost.serial_reads, cost.waves, cost.wave_items), (2, 1, 5));
         assert!(cost.serial_wait >= std::time::Duration::from_millis(2), "{cost:?}");
+    }
+
+    /// The oracle's link to the activity follower (#685): followed state is
+    /// served with no peer and marked used; a verified slot proof seeds only
+    /// at the link's own root, only when seeding, and never on a finalized call.
+    #[test]
+    fn a_follow_link_serves_followed_state_and_seeds_only_its_own_root() {
+        use crate::el::activity::ActivityState;
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (holder, token, other) = ([0x9d; 20], [0x70; 20], [0x71; 20]);
+        let (root, elsewhere) = ([2u8; 32], [3u8; 32]);
+        let activity = Arc::new(Mutex::new(ActivityState::default()));
+        activity.lock().unwrap().apply(&[holder], &[]).unwrap();
+        let account = OracleAccount { nonce: 4, balance: U256::from(9), code_hash: [1; 32], storage_root: [2; 32] };
+        let link = |seed: bool| Follow {
+            activity: Arc::clone(&activity),
+            state_root: root,
+            number: 100,
+            hash: [4; 32],
+            accounts: HashMap::from([(holder, Some(account.clone()))]),
+            slots: HashMap::from([((token, [0x11; 32]), U256::from(7))]),
+            seed,
+        };
+        let oracle = |seed: bool, finalized: bool| {
+            PoolOracle::new(Vec::new(), runtime.handle().clone(), None, Arc::new(ReadStats::default()), finalized)
+                .with_follow(Some(link(seed)))
+        };
+        let o = oracle(true, false);
+        // Served with no peer at all; anything else would fail for want of one.
+        assert_eq!(o.fetch_account(&root, holder).unwrap(), Some(account.clone()));
+        assert_eq!(o.fetch_storage(&root, token, U256::from_be_bytes([0x11; 32])).unwrap(), U256::from(7));
+        assert!(o.fetch_storage(&elsewhere, token, U256::from_be_bytes([0x11; 32])).is_err());
+        assert!(o.fetch_account(&root, other).is_err());
+        assert_eq!(o.wire_cost().serial_reads, 2, "only the two misses count as reads");
+        assert_eq!(activity.lock().unwrap().take_slot_reads(), 0, "the slot was never seeded, so nothing to mark");
+        // A verified proof at the link's root seeds; at another root, it does not.
+        let started = std::time::Instant::now();
+        o.note_storage(token, [0x12; 32], &elsewhere, [9; 32], U256::from(1), started);
+        assert_eq!(activity.lock().unwrap().followed_slot_count(), 0);
+        o.note_storage(token, [0x12; 32], &root, [9; 32], U256::from(1), started);
+        assert_eq!(activity.lock().unwrap().followed_slot_count(), 1);
+        // No seeding without the flag, or on a finalized call.
+        for (seed, finalized) in [(false, false), (true, true)] {
+            oracle(seed, finalized).note_storage(token, [0x13; 32], &root, [9; 32], U256::from(1), started);
+            assert_eq!(activity.lock().unwrap().followed_slot_count(), 1, "seed {seed}, finalized {finalized}");
+        }
+        // A served slot that is followed is marked used.
+        let o = oracle(false, false);
+        let mut l = link(false);
+        l.slots.insert((token, [0x12; 32]), U256::from(1));
+        let o = o.with_follow(Some(l));
+        o.fetch_storage(&root, token, U256::from_be_bytes([0x12; 32])).unwrap();
+        assert_eq!(activity.lock().unwrap().take_slot_reads(), 1);
     }
 
     #[test]
