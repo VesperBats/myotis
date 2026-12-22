@@ -12,6 +12,8 @@ myotis-bls = { path = "../myotis-bls", default-features = false }
 # SSZ merkleization is SHA-256 only; the containers themselves are hand-decoded
 # (fork-polymorphic layouts — see src/ssz.rs for why not ssz_derive).
 sha2 = { version = "0.10", default-features = false }
+# Keccak-256 for leanXMSS verification only (src/pq); same pin as myotis-core.
+sha3 = { version = "=0.10.9", default-features = false }
 # Diagnostics only (debug-level rejection reasons in store.rs): the tracing
 # facade is I/O-free and wasm-safe, so the sans-I/O canary is unaffected.
 tracing = { version = "=0.1.44", default-features = false }
@@ -27,7 +29,7 @@ sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
 # it. `std` (default) keeps every existing consumer unchanged.
 [features]
 default = ["std"]
-std = ["sha2/std", "tracing/std", "myotis-bls/std"]
+std = ["sha2/std", "sha3/std", "tracing/std", "myotis-bls/std"]
 
 [dev-dependencies]
 # Signing side of BLS for the synthetic fork-boundary test (tests/fork_boundary.rs).
