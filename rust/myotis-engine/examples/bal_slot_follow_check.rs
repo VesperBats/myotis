@@ -18,9 +18,12 @@
 //! cargo run --release -p myotis-engine --example bal_slot_follow_check -- sepolia 10
 //! ```
 //!
-//! Arguments: the network (default `sepolia`), the minutes to run (default 10)
-//! and the WETH9 contract (default Sepolia's). It prints one line per compared
-//! read, the engine's once-a-minute BAL lines, and a summary.
+//! Arguments: the network (default `sepolia`), the minutes to run (default
+//! 10), the token (default Sepolia's WETH9) and the index of its `balanceOf`
+//! mapping (default 3, WETH9's; Sepolia's USDC, a FiatToken proxy, is
+//! `0x1c7d4b196cb0c7b01d743fbc6116a902379c7238 9`, its balance in the low 255
+//! bits of the slot). It prints one line per compared read, the engine's
+//! once-a-minute BAL lines, and a summary.
 
 use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
@@ -31,7 +34,7 @@ use serde_json::Value;
 
 const SEPOLIA_WETH: &str = "0xfff9976782d46cc05630d1f6ebab18b2324d6b14";
 /// WETH9 declares `name`, `symbol`, `decimals`, then `balanceOf`.
-const BALANCE_SLOT: u8 = 3;
+const WETH9_BALANCE_SLOT: u8 = 3;
 
 fn hex20(s: &str) -> [u8; 20] {
     let s = s.trim_start_matches("0x");
@@ -74,6 +77,7 @@ fn main() {
     let network = args.next().unwrap_or_else(|| "sepolia".to_string());
     let minutes: u64 = args.next().and_then(|m| m.parse().ok()).unwrap_or(10);
     let token = args.next().unwrap_or_else(|| SEPOLIA_WETH.to_string()).to_lowercase();
+    let balance_slot: u8 = args.next().and_then(|m| m.parse().ok()).unwrap_or(WETH9_BALANCE_SLOT);
     let dir = std::env::temp_dir().join(format!("myotis-bal-slot-follow-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("data dir");
     let handle = ffi::create_handle(network.clone(), dir.to_string_lossy().into_owned());
@@ -86,8 +90,13 @@ fn main() {
     let started = Instant::now();
     let mut holders = BTreeSet::new();
     let mut seen = BTreeSet::new();
+    let mut progress = Instant::now();
     while holders.len() < 6 {
         assert!(started.elapsed() < Duration::from_secs(1800), "fewer than 6 holders within 30 minutes: {holders:?}");
+        if progress.elapsed() >= Duration::from_secs(60) {
+            progress = Instant::now();
+            println!("{:?}: {} heads read, {} holders so far", started.elapsed(), seen.len(), holders.len());
+        }
         std::thread::sleep(Duration::from_secs(4));
         let block: Value = serde_json::from_str(&ffi::get_block_by_number_json(handle, "latest".into(), true))
             .unwrap_or(Value::Null);
@@ -135,7 +144,7 @@ fn main() {
             let Some(balance) = call["resultHex"].as_str().and_then(quantity) else { continue };
             let mut preimage = [0u8; 64];
             preimage[12..32].copy_from_slice(&hex20(holder));
-            preimage[63] = BALANCE_SLOT;
+            preimage[63] = balance_slot;
             let key = format!("0x{}", hex(&keccak256(&preimage)));
             let proof: Value = serde_json::from_str(&ffi::get_proof_json(
                 handle,
@@ -144,7 +153,13 @@ fn main() {
                 format!("0x{block:x}"),
             ))
             .unwrap_or(Value::Null);
-            let Some(want) = proof["storageProof"][0]["value"].as_str().and_then(quantity) else {
+            // FiatToken keeps its blacklist flag in the slot's top bit.
+            let low255 = |v: &str| {
+                let digits = format!("{:0>64}", v.trim_start_matches("0x"));
+                let top = u8::from_str_radix(&digits[..1], 16).ok()? & 0x7;
+                quantity(&format!("{top:x}{}", &digits[1..]))
+            };
+            let Some(want) = proof["storageProof"][0]["value"].as_str().and_then(low255) else {
                 no_proof += 1;
                 println!("{holder} @{block}: no proof to compare ({proof})");
                 continue;
