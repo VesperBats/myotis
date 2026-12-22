@@ -24,10 +24,15 @@ pushed before, that the tab no longer lists.
 
 - **Desktop:** every 30-second tick of its alert loop, and right after the list is
   edited. A desktop's network counts as unmetered, so it always follows.
-- **Android:** every 30-second idle tick of the node service, for each running stack.
+- **Android:** every 30-second idle tick of the node service and every connectivity
+  change, for each running stack, after a list edit, and before each check's reads.
   Following costs one BAL per block for as long as the list is non-empty, so on a
   metered network the app empties the list instead, and pushes it again once the
-  network is unmetered. A paused stack fetches nothing either way.
+  network is unmetered. With no active network the list is kept: following costs
+  nothing offline, and emptying it would drop the followed state. A paused stack
+  fetches nothing, but one woken on a metered network re-applies its stashed list and
+  follows until the next tick (at most 30 s, with a header window and a BAL per new
+  head) before the app empties it.
 - **iOS** has no Watch tab, and pushes nothing.
 
 ## The calls

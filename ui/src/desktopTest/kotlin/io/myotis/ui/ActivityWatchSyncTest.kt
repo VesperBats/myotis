@@ -64,8 +64,10 @@ class ActivityWatchSyncTest {
         engine = report()
         // A refused push (a paused chain) is not remembered as watched.
         assertFalse(sync.sync("sepolia", listOf(b), true, { engine }, { false }))
+        // With no list reported, the remembered set decides: only a, from the last
+        // accepted push; b was never accepted.
+        engine = """{"error":"no anchored head"}"""
         assertTrue(sync.sync("sepolia", emptyList(), true, { engine }, { pushes += it; true }))
-        // b was never accepted, so there is nothing to drop.
-        assertEquals(before, pushes.size)
+        assertEquals("""{"unwatch":["$a"]}""", pushes.last())
     }
 }

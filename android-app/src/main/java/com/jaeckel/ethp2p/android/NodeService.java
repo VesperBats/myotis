@@ -1463,14 +1463,15 @@ public final class NodeService extends Service {
 
     /** Every RUNNING stack's address-activity list made its Watch tab's, on an unmetered
      *  network, and emptied on a metered one ({@link BalanceWatchRunner#syncActivityWatch},
-     *  #685). Whatever the check interval: following runs between checks, and must stop as
-     *  soon as the network turns metered. */
+     *  #685). On every idle tick, whatever the check interval (following runs between
+     *  checks), and on every connectivity change, so it stops as soon as the network turns
+     *  metered. A stack woken on a metered network re-applies its stashed list itself and
+     *  follows until the next tick, at most {@link #IDLE_TICK_MS}. */
     private void syncActivityWatches(android.content.Context app) {
-        boolean unmetered = unmeteredNow(app);
         for (Map.Entry<String, ChainHandle> e : handles.entrySet()) {
             try {
                 if (e.getValue().lifecycle() != io.myotis.api.LifecycleState.RUNNING) continue;
-                BalanceWatchRunner.syncActivityWatch(app, e.getKey(), e.getValue(), unmetered);
+                BalanceWatchRunner.syncActivityWatch(app, e.getKey(), e.getValue());
             } catch (Throwable t) {
                 // the next tick tries again
             }
@@ -2041,6 +2042,7 @@ public final class NodeService extends Service {
             // Metering changes ride on capability callbacks that do NOT flip up↔down
             // (Wi-Fi → mobile data), so it is pushed before the gate below.
             pushNetworkMetering();
+            syncActivityWatches(getApplicationContext());
             boolean up = networkAvailable();
             synchronized (notifLock) {
                 Boolean prev = lastNetworkUp;

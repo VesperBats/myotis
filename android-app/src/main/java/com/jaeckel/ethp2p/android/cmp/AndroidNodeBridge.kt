@@ -318,6 +318,9 @@ class AndroidNodeController(
             "A change posts a notification."
 
     override fun onWatchListChanged(network: String, added: Boolean) {
+        // The engine's activity list follows the edit at once (#685); an add's baseline
+        // check syncs again before its reads.
+        serviceProvider()?.chainHandle(network)?.let { BalanceWatchRunner.syncActivityWatch(appContext, network, it) }
         if (added) requestNotifications() else BalanceWatchRunner.listChanged(appContext, network)
     }
 

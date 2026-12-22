@@ -772,13 +772,17 @@ class DesktopNodeController(
     private suspend fun syncActivityWatch(network: String) {
         val handle = engine.get(network) ?: return
         val addresses = BalanceWatch.parseList(settings.watchListJson(network)).map { it.address }
-        runCatching {
+        try {
             activityWatch.sync(
                 network, addresses, follow = true,
                 report = { withContext(Dispatchers.IO) { handle.addressActivityJson(ActivityWatchSync.REPORT_LIST_ONLY) } },
                 push = { withContext(Dispatchers.IO) { handle.setActivityWatch(it) } },
             )
-        }.onFailure { log.warn("[{}] activity watch push failed: {}", network, it.toString()) }
+        } catch (c: kotlinx.coroutines.CancellationException) {
+            throw c
+        } catch (t: Throwable) {
+            log.warn("[{}] activity watch push failed: {}", network, t.toString())
+        }
     }
 
     override val watchSchedule: String =
