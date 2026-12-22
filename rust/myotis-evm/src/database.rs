@@ -7,7 +7,8 @@
 //! 1. the per-call **view cache** (private here) — dedups repeated reads within
 //!    this one call;
 //! 2. the cross-call [`StateProofCache`] — a `stateRoot`-keyed verified fact from
-//!    an earlier call (this is what makes a MetaMask number-pinned retry cheap);
+//!    an earlier call, proven at that root or carried to it through verified
+//!    BALs (this is what makes a MetaMask number-pinned retry cheap);
 //! 3. the [`SnapStateOracle`] — a fresh, verified network fetch, whose result is
 //!    promoted into both caches.
 //!
