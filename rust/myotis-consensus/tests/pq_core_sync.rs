@@ -2,10 +2,8 @@
 //! state holding attesting sets and randao mixes at the specification's generalized
 //! indices, and real leanXMSS signatures.
 //!
-//! These are Myotis's own objects, not the specification's: consensus-specs pull
-//! request 6055 publishes no vectors yet. What pins the specification here is the
-//! independent duty computation ([`Epoch::duty`]), written the way its
-//! `get_beacon_committee` is, and the leanXMSS known answers in `pq_xmss.rs`.
+//! These are Myotis's own objects, for the refusals and corner cases. The
+//! specification's own are replayed in `pq_spec_vectors.rs`.
 
 use myotis_consensus::fork::ForkSchedule;
 use myotis_consensus::pq::sync::{LightClientCoreStore, Refusal};

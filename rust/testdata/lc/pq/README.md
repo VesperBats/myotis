@@ -1,6 +1,6 @@
-# leanXMSS known answers
+# Post-quantum light client (EIP-8566 draft)
 
-Verified by `myotis-consensus/tests/pq_xmss.rs`. Data only; nothing here is built.
+The leanXMSS known answers, verified by `myotis-consensus/tests/pq_xmss.rs`:
 
 | File | Source | Licence |
 |---|---|---|
@@ -11,5 +11,8 @@ Verified by `myotis-consensus/tests/pq_xmss.rs`. Data only; nothing here is buil
 little-endian. `xmss_reference.hex` gives the leaf index as a separate field; its first
 line describes the format.
 
-There are no vectors for the EIP-8566 containers yet: the pull request generates them
-from its tests and publishes none. `tests/pq_core_sync.rs` builds its objects itself.
+`spec/` holds the output of the executable specification, consensus-specs pull request
+6055 at the same commit, run through `make_spec_vectors.py`: a bootstrap, head
+confirmations, a core set update, the duties of an epoch, and the store the specification
+reached after each step (`expected.txt`). `myotis-consensus/tests/pq_spec_vectors.rs`
+replays it. These are Myotis's own runs: the pull request publishes no vectors yet.
