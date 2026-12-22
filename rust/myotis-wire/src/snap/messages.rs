@@ -454,6 +454,22 @@ pub struct BalAccountChange {
     /// The block wrote at least one of the account's storage slots: its
     /// storage root changed, to a value a BAL does not carry.
     pub storage_written: bool,
+    /// Every slot the block wrote, with its post-block value: `(slot, value)`,
+    /// both left-padded to 32 bytes (the BAL carries them as minimal
+    /// integers), strictly ascending by slot. Complete: a slot not listed
+    /// kept its value through the block. Empty unless `storage_written`.
+    pub storage: Vec<([u8; 32], [u8; 32])>,
+}
+
+/// `bytes` (a minimal big-endian integer of at most 32 bytes) left-padded to
+/// a 32-byte word; an error past 32 bytes.
+fn word(bytes: &[u8], what: &str) -> Result<[u8; 32], CoreError> {
+    if bytes.len() > 32 {
+        return Err(CoreError(format!("BAL: a {what} wider than 256 bits")));
+    }
+    let mut out = [0u8; 32];
+    out[32 - bytes.len()..].copy_from_slice(bytes);
+    Ok(out)
 }
 
 /// The accounts a block access list (EIP-7928) records a state change for,
@@ -493,19 +509,26 @@ pub fn bal_account_changes(raw: &[u8]) -> Result<Vec<BalAccountChange>, CoreErro
         if fields.next().is_some() {
             return Err(CoreError("BAL: an account with more than six fields".into()));
         }
-        let mut storage_written = false;
+        let mut storage = Vec::new();
         for slot in storage_changes.as_list()? {
             let mut slot = slot.as_list()?;
-            slot.next().ok_or_else(|| CoreError("BAL: a slot change without its slot".into()))?.as_bytes()?;
+            let key = slot.next().ok_or_else(|| CoreError("BAL: a slot change without its slot".into()))?.as_bytes()?;
+            let key = word(key, "slot")?;
             let changes = slot.next().ok_or_else(|| CoreError("BAL: a slot change without changes".into()))?;
             if slot.next().is_some() {
                 return Err(CoreError("BAL: a slot change with more than two fields".into()));
             }
-            if last_change(changes, "storage_changes")?.is_none() {
+            let Some(value) = last_change(changes, "storage_changes")? else {
                 return Err(CoreError("BAL: a slot change with no change".into()));
+            };
+            // Ascending and unique, as the spec orders them: a slot listed
+            // twice would leave which of its values holds open.
+            if storage.last().is_some_and(|(prev, _): &([u8; 32], [u8; 32])| *prev >= key) {
+                return Err(CoreError("BAL: storage changes out of slot order".into()));
             }
-            storage_written = true;
+            storage.push((key, word(value.as_bytes()?, "storage value")?));
         }
+        let storage_written = !storage.is_empty();
         storage_reads.as_list()?;
         let balance = match last_change(balance_changes, "balance_changes")? {
             Some(v) => {
@@ -523,7 +546,7 @@ pub fn bal_account_changes(raw: &[u8]) -> Result<Vec<BalAccountChange>, CoreErro
             .map(|v| v.as_bytes().map(myotis_core::keccak::keccak256))
             .transpose()?;
         if storage_written || balance.is_some() || nonce.is_some() || code_hash.is_some() {
-            out.push(BalAccountChange { address, balance, nonce, code_hash, storage_written });
+            out.push(BalAccountChange { address, balance, nonce, code_hash, storage_written, storage });
         }
     }
     Ok(out)
@@ -729,15 +752,30 @@ mod tests {
         assert_eq!(
             changes,
             vec![
-                BalAccountChange { address: [1; 20], balance: Some(vec![1, 0]), nonce: Some(8), code_hash: None, storage_written: false },
+                BalAccountChange {
+                    address: [1; 20],
+                    balance: Some(vec![1, 0]),
+                    nonce: Some(8),
+                    code_hash: None,
+                    storage_written: false,
+                    storage: vec![]
+                },
                 BalAccountChange {
                     address: [2; 20],
                     balance: None,
                     nonce: Some(1),
                     code_hash: Some(keccak256(&[0xef, 0x01, 0x00])),
-                    storage_written: false
+                    storage_written: false,
+                    storage: vec![]
                 },
-                BalAccountChange { address: [3; 20], balance: Some(vec![]), nonce: None, code_hash: None, storage_written: true },
+                BalAccountChange {
+                    address: [3; 20],
+                    balance: Some(vec![]),
+                    nonce: None,
+                    code_hash: None,
+                    storage_written: true,
+                    storage: vec![(word(&[9], "slot").unwrap(), word(&[4], "value").unwrap())]
+                },
             ]
         );
         assert_eq!(bal_changed_accounts(&bal).unwrap(), vec![[1; 20], [2; 20], [3; 20]]);
@@ -761,6 +799,64 @@ mod tests {
         assert!(bal_account_changes(&rlp::encode(&Item::List(vec![account(1, vec![empty_slot], vec![], vec![], vec![])]))).is_err());
         let wide = rlp::encode(&Item::List(vec![account(1, vec![], vec![idx_value(1, &[1; 33])], vec![], vec![])]));
         assert!(bal_account_changes(&wide).is_err());
+    }
+
+    #[test]
+    fn bal_account_changes_names_each_written_slot_post_block_value() {
+        let idx_value = |i: u8, v: &[u8]| Item::List(vec![Item::Bytes(rlp::u64_to_minimal_be(i.into())), Item::Bytes(v.to_vec())]);
+        let slot = |key: &[u8], changes: Vec<Item>| Item::List(vec![Item::Bytes(key.to_vec()), Item::List(changes)]);
+        let account = |storage: Vec<Item>| {
+            Item::List(vec![
+                Item::Bytes(vec![1; 20]),
+                Item::List(storage),
+                Item::List(vec![]),
+                Item::List(vec![]),
+                Item::List(vec![]),
+                Item::List(vec![]),
+            ])
+        };
+        let bal = rlp::encode(&Item::List(vec![account(vec![
+            // Written twice: the second transaction's value holds.
+            slot(&[0x0b], vec![idx_value(1, &[0x33]), idx_value(3, &[0xd3, 0x8a])]),
+            // A 32-byte key, set to zero.
+            slot(&[0xd3; 32], vec![idx_value(2, &[])]),
+        ])]));
+        let w = |b: &[u8]| word(b, "test").unwrap();
+        let changes = bal_account_changes(&bal).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert!(changes[0].storage_written);
+        assert_eq!(changes[0].storage, vec![(w(&[0x0b]), w(&[0xd3, 0x8a])), (w(&[0xd3; 32]), [0u8; 32])]);
+
+        // Slots out of order, listed twice, or wider than a word: never a partial answer.
+        for storage in [
+            vec![slot(&[0x0c], vec![idx_value(1, &[1])]), slot(&[0x0b], vec![idx_value(1, &[1])])],
+            vec![slot(&[0x0b], vec![idx_value(1, &[1])]), slot(&[0x0b], vec![idx_value(2, &[2])])],
+            // The same slot under two encodings (minimal and padded) is listed twice.
+            vec![slot(&[0x0b], vec![idx_value(1, &[1])]), slot(&w(&[0x0b]), vec![idx_value(2, &[2])])],
+            vec![slot(&[1; 33], vec![idx_value(1, &[1])])],
+            vec![slot(&[0x0b], vec![idx_value(1, &[1; 33])])],
+        ] {
+            let bad = rlp::encode(&Item::List(vec![account(storage)]));
+            assert!(bal_account_changes(&bad).is_err());
+            assert_eq!(bal_changed_accounts(&bad).unwrap(), vec![[1; 20]]);
+        }
+    }
+
+    /// The real Sepolia BAL's EIP-2935 history contract entry: every block
+    /// writes its parent's hash into slot `(number - 1) % 8191`, so the
+    /// decoded storage change names exactly that slot with the header's
+    /// `parentHash` as its post-block value.
+    #[test]
+    fn a_real_sepolia_bal_carries_the_parent_hash_into_the_history_contract() {
+        let header_raw = include_bytes!("../../../testdata/el/bal/sepolia-11960753.header.rlp");
+        let bal: &[u8] = include_bytes!("../../../testdata/el/bal/sepolia-11960753.bal.rlp");
+        let header = myotis_core::header::BlockHeader::decode(header_raw).unwrap();
+        let history = hex20("0000f90827f1c53a10cb7a02335b175320002935");
+        let changes = bal_account_changes(bal).unwrap();
+        let entry = changes.iter().find(|c| c.address == history).unwrap();
+        let mut slot = [0u8; 32];
+        slot[24..].copy_from_slice(&((header.number - 1) % 8191).to_be_bytes());
+        assert_eq!(entry.storage, vec![(slot, header.parent_hash)]);
     }
 
     /// The real Sepolia BAL's coinbase entry: a post-block balance, and the

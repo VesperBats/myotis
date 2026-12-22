@@ -1938,6 +1938,10 @@ struct ActivityBalStats {
     serving: std::collections::BTreeSet<String>,
     /// Account reads answered from the BALs, with no request to a peer.
     answered: u64,
+    /// EVM runs whose proof cache got followed state ([`ElReader::prime_followed`]),
+    /// and the storage slots put there.
+    primed_calls: u64,
+    primed_slots: u64,
 }
 
 /// The `verifyMethod` of an account read answered from the activity
@@ -2373,7 +2377,9 @@ pub struct ElReader {
     /// The address-activity watch list and the verified blocks kept for it
     /// (#691; [`crate::el::activity`]). In memory only: it dies with the
     /// reader, and the host's stash re-applies the list on resume.
-    activity: std::sync::Mutex<crate::el::activity::ActivityState>,
+    /// Shared with a head call's oracle, which hands the follower the slots
+    /// it proves ([`super::evm::SlotSeed`]).
+    activity: Arc<std::sync::Mutex<crate::el::activity::ActivityState>>,
     /// The activity follower (see [`Self::ensure_activity_follower`]).
     activity_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// The follower's BAL pass, when one runs (see [`Self::spawn_activity_bal_pass`]).
@@ -2637,7 +2643,7 @@ impl ElReader {
             fee_estimate_compute: Arc::new(tokio::sync::Mutex::new(())),
             fee_fill: tokio::sync::Mutex::new(()),
             fee_follow_task: std::sync::Mutex::new(None),
-            activity: std::sync::Mutex::new(crate::el::activity::ActivityState::default()),
+            activity: Arc::new(std::sync::Mutex::new(crate::el::activity::ActivityState::default())),
             activity_task: std::sync::Mutex::new(None),
             activity_bal_task: std::sync::Mutex::new(None),
             activity_bal_liars: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -6391,11 +6397,7 @@ impl ElReader {
     /// `not_below`: never an answer from a block below it (a pinned read).
     fn followed_account(&self, address: [u8; 20], max_lag: u64, not_below: Option<u64>) -> Option<VerifiedAccount> {
         let (head, head_hash) = self.anchored_head().ok()?;
-        let is_ancestor = |number: u64, hash: &[u8; 32]| {
-            (number == head && *hash == head_hash)
-                || (number < head
-                    && self.anchor.recent_head_at(number).is_some_and(|r| r.linked && r.hash == *hash))
-        };
+        let is_ancestor = |number: u64, hash: &[u8; 32]| self.leads_to_head(head, &head_hash, number, hash);
         let answer = self
             .activity
             .lock()
@@ -6437,6 +6439,52 @@ impl ElReader {
             optimistic_block_number: opt_num,
             finalized: false,
         })
+    }
+
+    /// Whether block `number` (`hash`) is the anchored head (`head`,
+    /// `head_hash`) or one of its ancestors the anchor links to it.
+    fn leads_to_head(&self, head: u64, head_hash: &[u8; 32], number: u64, hash: &[u8; 32]) -> bool {
+        (number == head && hash == head_hash)
+            || (number < head && self.anchor.recent_head_at(number).is_some_and(|r| r.linked && r.hash == *hash))
+    }
+
+    /// Put the follower's state carried to block `number` (`hash`, state
+    /// root `state_root`) into the EVM's proof cache at that root (#685), so
+    /// a call run against it reads the followed accounts and storage slots
+    /// without a proof. Nothing when the follower cannot carry them to
+    /// exactly that block ([`ActivityState::carried_to`](crate::el::activity::ActivityState::carried_to)).
+    fn prime_followed(&self, number: u64, hash: &[u8; 32], state_root: &[u8; 32]) {
+        use myotis_evm::cache::StateProofCache as _;
+        let Ok((head, head_hash)) = self.anchored_head() else { return };
+        let is_ancestor = |n: u64, h: &[u8; 32]| self.leads_to_head(head, &head_hash, n, h);
+        let carried = match self.activity.lock() {
+            Ok(mut state) => state.carried_to(number, hash, state_root, is_ancestor),
+            Err(_) => return,
+        };
+        if carried.accounts.is_empty() && carried.slots.is_empty() {
+            return;
+        }
+        for (address, v) in &carried.accounts {
+            let account = v.exists.then(|| myotis_evm::OracleAccount {
+                nonce: v.nonce,
+                balance: U256::from_be_slice(&v.balance),
+                code_hash: v.code_hash,
+                storage_root: v.storage_root,
+            });
+            self.evm_proof_cache.put_account(state_root, address, account);
+        }
+        for (contract, slot, value) in &carried.slots {
+            self.evm_proof_cache.put_storage(
+                state_root,
+                contract,
+                &U256::from_be_bytes(*slot),
+                U256::from_be_bytes(*value),
+            );
+        }
+        if let Ok(mut stats) = self.activity_bal_stats.lock() {
+            stats.primed_calls += 1;
+            stats.primed_slots += carried.slots.len() as u64;
+        }
     }
 
     /// Hand a verified head proof of a watched account to the activity
@@ -8146,6 +8194,9 @@ impl ElReader {
             ReadAnchor::Finalized => self.finalized_header(what).await?,
         };
         let ctx = block_context(&header, chain_id)?;
+        if anchor == ReadAnchor::Head {
+            self.prime_followed(header.number, &hash, &header.state_root);
+        }
         let (ctx, executor) = self.evm_executor_for(ctx, what, anchor == ReadAnchor::Finalized, None).await?;
         Ok((hash, header, ctx, executor))
     }
@@ -8222,9 +8273,31 @@ impl ElReader {
         what: &str,
         affinity: Option<[u8; 20]>,
     ) -> Result<(myotis_evm::BlockContext, EvmExecutor), String> {
-        let (_, header) = self.head_header(what).await?;
+        let (hash, header) = self.head_header(what).await?;
         let ctx = block_context(&header, chain_id)?;
-        self.evm_executor_for(ctx, what, false, affinity).await
+        self.prime_followed(header.number, &hash, &header.state_root);
+        let seed = self.slot_seed_for(affinity, header.number, hash, header.state_root);
+        let oracle = self.snap_oracle(what, false, affinity).await?;
+        let oracle = match seed {
+            Some(seed) => Arc::new(Arc::into_inner(oracle).ok_or("oracle shared before use")?.with_slot_seed(seed)),
+            None => oracle,
+        };
+        Ok((ctx, self.executor_over(oracle)))
+    }
+
+    /// The follower link for a head call about `affinity` ([`call_affinity`])
+    /// at block `number` (`hash`, `state_root`): set when that address is
+    /// watched, so the slots the call proves are followed from then on (#685).
+    fn slot_seed_for(
+        &self,
+        affinity: Option<[u8; 20]>,
+        number: u64,
+        hash: [u8; 32],
+        state_root: [u8; 32],
+    ) -> Option<super::evm::SlotSeed> {
+        let address = affinity?;
+        let watched = self.activity.lock().ok()?.watching().binary_search(&address).is_ok();
+        watched.then(|| super::evm::SlotSeed { activity: Arc::clone(&self.activity), state_root, number, hash })
     }
 
     /// The executor half of the EVM setup: a fresh snap-peer snapshot + the
@@ -8239,13 +8312,17 @@ impl ElReader {
         affinity: Option<[u8; 20]>,
     ) -> Result<(myotis_evm::BlockContext, EvmExecutor), String> {
         let oracle = self.snap_oracle(what, finalized, affinity).await?;
+        Ok((ctx, self.executor_over(oracle)))
+    }
+
+    /// An [`EvmExecutor`] over `oracle` and the reader's cross-call caches.
+    fn executor_over(&self, oracle: Arc<PoolOracle>) -> EvmExecutor {
         // Bind the concrete Arc types first, then let the unsizing coercion to the
         // trait objects happen at the constructor call (a coercion directly on
         // `Arc::clone` would instead infer `Arc<dyn Trait>` and fail to type-check).
         let proof_cache = Arc::clone(&self.evm_proof_cache);
         let bytecode_cache = Arc::clone(&self.evm_bytecode_cache);
-        let executor = EvmExecutor::new(oracle, proof_cache, bytecode_cache);
-        Ok((ctx, executor))
+        EvmExecutor::new(oracle, proof_cache, bytecode_cache)
     }
 
     /// A verified-state oracle over a fresh snap-peer snapshot: one consistent
@@ -9377,6 +9454,7 @@ impl ElReader {
                     account: None,
                     watched_changes: Box::new([]),
                     bal_undecodable: false,
+                    slots_kept: Box::new([]),
                 })
             })
             .collect();
@@ -9533,6 +9611,9 @@ impl ElReader {
                 bal_peers_max = done.bal_peers_max,
                 serving = ?done.serving,
                 answered_from_bals = done.answered,
+                calls_primed = done.primed_calls,
+                slots_primed = done.primed_slots,
+                slots_followed = self.activity.lock().map_or(0, |s| s.followed_slot_count()),
                 "activity: block access lists in the last minute"
             );
         }
@@ -20100,6 +20181,7 @@ mod pre_broadcast_tests {
             account: None,
             watched_changes: Box::new([]),
             bal_undecodable: false,
+            slots_kept: Box::new([]),
         }
     }
 
@@ -20138,7 +20220,7 @@ mod pre_broadcast_tests {
         // Only the lagging answer was served (and counted); the pinned read was not.
         assert_eq!(reader.activity_bal_stats.lock().unwrap().answered, 1);
         // 100 credits the account.
-        let credit = BalAccountChange { address: a, balance: Some(vec![9]), nonce: None, code_hash: None, storage_written: false };
+        let credit = BalAccountChange { address: a, balance: Some(vec![9]), nonce: None, code_hash: None, storage_written: false, storage: vec![] };
         reader.activity.lock().unwrap().set_account(100, &[4; 32], vec![a], vec![credit]);
         let at_head = reader.get_account(ReadAnchor::Head, a).await.expect("answered with no peer");
         assert_eq!((at_head.block_number, at_head.block_hash, at_head.peer_state_root), (100, Some([4; 32]), [2; 32]));
@@ -20150,6 +20232,51 @@ mod pre_broadcast_tests {
         // A follower record whose root the anchor does not attest answers nothing.
         reader.activity.lock().unwrap().install(vec![record(100, [4; 32], [5; 32], [7; 32])], 100);
         assert!(reader.followed_account(a, 0, None).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_head_call_about_a_watched_address_follows_its_slots_and_later_calls_read_them() {
+        use crate::el::snap::messages::BalAccountChange;
+        use myotis_evm::cache::StateProofCache as _;
+        // Head 100 (hash [4; 32], root [2; 32]) on top of 99 ([5; 32], root [6; 32]).
+        let reader = offline_reader(Some(now_unix())).await;
+        let (holder, stranger, token) = ([0x9d; 20], [0x9e; 20], [0x70; 20]);
+        let (slot, root_99, root_100) = ([0x11; 32], [6; 32], [2; 32]);
+        // Nothing watched: a call seeds nothing.
+        assert!(reader.slot_seed_for(Some(holder), 99, [5; 32], root_99).is_none());
+        {
+            let mut st = reader.activity.lock().unwrap();
+            st.apply(&[holder], &[]).unwrap();
+            st.install(vec![record(99, [5; 32], [0; 32], root_99), record(100, [4; 32], [5; 32], root_100)], 100);
+        }
+        // A call about an address not watched, or about nobody, seeds nothing.
+        assert!(reader.slot_seed_for(Some(stranger), 99, [5; 32], root_99).is_none());
+        assert!(reader.slot_seed_for(None, 99, [5; 32], root_99).is_none());
+        let seed = reader.slot_seed_for(Some(holder), 99, [5; 32], root_99).expect("a call about the holder");
+        assert_eq!((seed.number, seed.hash, seed.state_root), (99, [5; 32], root_99));
+        // What the call's oracle hands over for a verified slot proof at 99.
+        seed.activity.lock().unwrap().seed_slot(token, slot, 99, [5; 32], [0x07; 32]);
+        // 100's BAL is not in yet: a call at 100 reads the slot from a proof.
+        reader.prime_followed(100, &[4; 32], &root_100);
+        assert_eq!(reader.evm_proof_cache.get_storage(&root_100, &token, &U256::from_be_bytes(slot)), None);
+        // 100 writes the slot: a call at 100 reads the BAL's value, at 100's root only.
+        let write = BalAccountChange {
+            address: token,
+            balance: None,
+            nonce: None,
+            code_hash: None,
+            storage_written: true,
+            storage: vec![(slot, [0x08; 32]), ([0x12; 32], [1; 32])],
+        };
+        reader.activity.lock().unwrap().set_account(100, &[4; 32], vec![token], vec![write]);
+        reader.prime_followed(100, &[4; 32], &root_100);
+        assert_eq!(
+            reader.evm_proof_cache.get_storage(&root_100, &token, &U256::from_be_bytes(slot)),
+            Some(U256::from_be_bytes([0x08; 32]))
+        );
+        assert_eq!(reader.evm_proof_cache.get_storage(&root_100, &token, &U256::from_be_bytes([0x12; 32])), None);
+        let stats = reader.activity_bal_stats.lock().unwrap();
+        assert_eq!((stats.primed_calls, stats.primed_slots), (1, 1));
     }
 }
 

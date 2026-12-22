@@ -723,6 +723,21 @@ pub struct PoolOracle {
     /// it may keep starting passes ([`DISCOVERY_TIME_BUDGET`]).
     discovery_started: Mutex<Option<std::time::Instant>>,
     discovery_budget: std::time::Duration,
+    /// Where this call's verified slot proofs go to be followed (#685): set
+    /// for a head call about a watched address ([`SlotSeed`]), `None`
+    /// otherwise.
+    slot_seed: Option<SlotSeed>,
+}
+
+/// A head call's link to the activity follower: every storage slot the call
+/// proves at `state_root`, the root of block `number` (`hash`), is handed to
+/// [`ActivityState::seed_slot`](crate::el::activity::ActivityState::seed_slot),
+/// which carries it forward by each verified BAL from then on.
+pub struct SlotSeed {
+    pub activity: Arc<Mutex<crate::el::activity::ActivityState>>,
+    pub state_root: [u8; 32],
+    pub number: u64,
+    pub hash: [u8; 32],
 }
 
 /// The counters behind [`PoolOracle`]'s [`SnapStateOracle::wire_cost`]
@@ -853,7 +868,15 @@ impl PoolOracle {
             wire: WireCounters::default(),
             discovery_started: Mutex::new(None),
             discovery_budget: DISCOVERY_TIME_BUDGET,
+            slot_seed: None,
         }
+    }
+
+    /// This oracle, with its verified slot proofs handed to `seed`
+    /// ([`SlotSeed`]).
+    pub fn with_slot_seed(mut self, seed: SlotSeed) -> PoolOracle {
+        self.slot_seed = Some(seed);
+        self
     }
 
     /// Shadow-cache bookkeeping for one verified account fetch (`None` = a
@@ -888,6 +911,11 @@ impl PoolOracle {
     ) {
         if self.finalized {
             return;
+        }
+        if let Some(seed) = self.slot_seed.as_ref().filter(|s| &s.state_root == state_root) {
+            if let Ok(mut activity) = seed.activity.lock() {
+                activity.seed_slot(address, position, seed.number, seed.hash, value.to_be_bytes::<32>());
+            }
         }
         self.stats.observe_storage(
             address,

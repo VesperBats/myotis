@@ -62,6 +62,13 @@ pub const FOLLOW_MAX_LAG: u64 = 2;
 /// arbitrarily large. A push past it is refused.
 pub const MAX_WATCHED: usize = 256;
 
+/// Upper bound on the storage slots followed for the EVM (#685): the slots a
+/// verified head call about a watched address read (a token's balance slot
+/// for that holder, a proxy's implementation slot, a pause flag), several per
+/// token for a wallet's few dozen tokens. Past it the least recently used
+/// slot is dropped, and its next read is proven again.
+pub const MAX_FOLLOWED_SLOTS: usize = 512;
+
 /// One verified block, as the follower keeps it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockRecord {
@@ -86,6 +93,12 @@ pub struct BlockRecord {
     /// Its BAL verified but did not decode. The commitment pins the bytes, so
     /// no peer can serve one that does: never asked for again, an account gap.
     pub bal_undecodable: bool,
+    /// The followed storage slots `(contract, slot)` whose post-block value
+    /// `watched_changes` keeps for this block, ascending: those followed when
+    /// its BAL arrived, of the contracts it wrote storage of. A slot of such a
+    /// contract missing here cannot be followed through this block. Each kept
+    /// change's `storage` holds the written ones among them, and only those.
+    pub slots_kept: Box<[([u8; 20], [u8; 32])]>,
 }
 
 /// An account's state as a proof names it: what a followed account carries
@@ -108,6 +121,31 @@ struct Followed {
     number: u64,
     hash: [u8; 32],
     values: AccountValues,
+}
+
+/// A storage slot whose value is known at one kept block: proven there by a
+/// head call's oracle, or carried there from such a proof through the
+/// verified BAL of every block in between.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FollowedSlot {
+    number: u64,
+    hash: [u8; 32],
+    value: [u8; 32],
+    /// When it was last seeded or used ([`ActivityState::tick`]): the least
+    /// recently used slot goes first past [`MAX_FOLLOWED_SLOTS`].
+    used: u64,
+}
+
+/// The followed state carried to exactly one kept block
+/// ([`ActivityState::carried_to`]): what a call run against that block's
+/// state root may read without a proof.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CarriedState {
+    /// Watched accounts, with their storage root (a storage write sends one
+    /// back to a proof, so it is always known here).
+    pub accounts: Vec<([u8; 20], AccountValues)>,
+    /// `(contract, slot, value)`, 32-byte big-endian slot and value.
+    pub slots: Vec<([u8; 20], [u8; 32], [u8; 32])>,
 }
 
 /// A followed account's state at a block that leads to the head: the read
@@ -161,6 +199,32 @@ fn carry(values: &mut AccountValues, address: &[u8; 20], r: &BlockRecord) -> Res
         && values.balance.is_empty()
         && values.code_hash == EMPTY_CODE_HASH
         && values.storage_root == EMPTY_TRIE_ROOT);
+    Ok(())
+}
+
+/// Carry the value of `contract`'s storage `slot` through block `r`, by its
+/// verified BAL: the post-block value when the block wrote the slot,
+/// unchanged when it did not.
+fn carry_slot(value: &mut [u8; 32], contract: &[u8; 20], slot: &[u8; 32], r: &BlockRecord) -> Result<(), Carry> {
+    let Some(changed) = &r.account else {
+        return Err(if r.bal_undecodable || r.bal_hash.is_none() { Carry::Never } else { Carry::NotYet });
+    };
+    if changed.binary_search(contract).is_err() {
+        return Ok(());
+    }
+    let i = r.watched_changes.binary_search_by(|c| c.address.cmp(contract)).map_err(|_| Carry::Never)?;
+    let change = &r.watched_changes[i];
+    if !change.storage_written {
+        return Ok(());
+    }
+    // The block wrote the contract's storage: only a slot whose value was
+    // kept when the BAL arrived can say whether this slot was among them.
+    if r.slots_kept.binary_search(&(*contract, *slot)).is_err() {
+        return Err(Carry::Never);
+    }
+    if let Ok(j) = change.storage.binary_search_by(|(k, _)| k.cmp(slot)) {
+        *value = change.storage[j].1;
+    }
     Ok(())
 }
 
@@ -234,6 +298,12 @@ pub struct ActivityState {
     /// The watched accounts whose state is known at a kept block
     /// ([`Self::seed`]), carried forward by each verified BAL.
     followed: BTreeMap<[u8; 20], Followed>,
+    /// The storage slots followed for the EVM ([`Self::seed_slot`]), by
+    /// `(contract, slot)`, carried forward by each verified BAL like the
+    /// accounts.
+    followed_slots: BTreeMap<([u8; 20], [u8; 32]), FollowedSlot>,
+    /// A counter for [`FollowedSlot::used`].
+    tick: u64,
 }
 
 impl ActivityState {
@@ -262,6 +332,7 @@ impl ActivityState {
             // Nothing to follow: what is kept would go stale while nobody
             // follows, and a later list must not read it as coverage.
             self.records.clear();
+            self.followed_slots.clear();
         }
         Ok(())
     }
@@ -322,6 +393,7 @@ impl ActivityState {
                 if r.account.is_none() && old.account.is_some() {
                     r.account = old.account;
                     r.watched_changes = old.watched_changes;
+                    r.slots_kept = old.slots_kept;
                 }
                 r.bal_undecodable |= old.bal_undecodable;
             }
@@ -342,7 +414,8 @@ impl ActivityState {
     /// started over): carrying the account needs every BAL above it, and
     /// without them its next read would be proven again.
     pub fn bals_wanted(&self, max: usize) -> Vec<(u64, [u8; 32], [u8; 32])> {
-        let floor = self.followed.values().map(|f| f.number + 1).min().map_or(self.bal_floor, |f| f.min(self.bal_floor));
+        let lowest = self.followed.values().map(|f| f.number).chain(self.followed_slots.values().map(|f| f.number)).min();
+        let floor = lowest.map_or(self.bal_floor, |n| (n + 1).min(self.bal_floor));
         self.records
             .range(floor..)
             .map(|(_, r)| r)
@@ -355,9 +428,12 @@ impl ActivityState {
 
     /// Record what block `number` (`hash`) changed, from its verified BAL:
     /// the accounts (`changed`), and the post-block values (`changes`) of
-    /// those watched now. A changed account `changes` does not name cannot be
-    /// carried through the block. Ignored when that block is no longer kept
-    /// under that hash (a reorg or a trim while the BAL was fetched).
+    /// those watched now and of the contracts with followed slots, their
+    /// storage writes cut to the followed slots. A changed account `changes`
+    /// does not name cannot be carried through the block, nor can a slot not
+    /// followed now of a contract the block wrote storage of. Ignored when
+    /// that block is no longer kept under that hash (a reorg or a trim while
+    /// the BAL was fetched).
     pub fn set_account(
         &mut self,
         number: u64,
@@ -373,8 +449,20 @@ impl ActivityState {
         r.account = Some(changed.into_boxed_slice());
         changes.sort_unstable_by_key(|c| c.address);
         changes.dedup_by(|a, b| a.address == b.address);
-        changes.retain(|c| self.watched.contains_key(&c.address));
+        let slots = &self.followed_slots;
+        let slots_of = |a: &[u8; 20]| slots.range((*a, [0u8; 32])..=(*a, [0xff; 32])).map(|(k, _)| k.1);
+        changes.retain(|c| self.watched.contains_key(&c.address) || slots_of(&c.address).next().is_some());
+        let mut kept = Vec::new();
+        for c in &mut changes {
+            if !c.storage_written {
+                continue;
+            }
+            let followed: Vec<[u8; 32]> = slots_of(&c.address).collect();
+            c.storage.retain(|(slot, _)| followed.binary_search(slot).is_ok());
+            kept.extend(followed.into_iter().map(|slot| (c.address, slot)));
+        }
         r.watched_changes = changes.into_boxed_slice();
+        r.slots_kept = kept.into_boxed_slice();
         self.advance_followed();
     }
 
@@ -393,6 +481,107 @@ impl ActivityState {
         }
         self.followed.insert(address, Followed { number, hash, values });
         self.advance_followed();
+    }
+
+    /// Storage `slot` of `contract`, proven to hold `value` at block `number`
+    /// (`hash`) by a verified head call about a watched address: from now on
+    /// it is carried forward by the BAL of every block above it, and a call
+    /// run against a later kept block's state root reads it without a proof
+    /// ([`Self::carried_to`]). Ignored while nothing is watched, and for a
+    /// proof older than the one held. Past [`MAX_FOLLOWED_SLOTS`] the least
+    /// recently used slot is dropped.
+    ///
+    /// `hash` must be the block whose state root the proof was verified
+    /// against; as for [`Self::seed`], the block need not be kept yet.
+    pub fn seed_slot(&mut self, contract: [u8; 20], slot: [u8; 32], number: u64, hash: [u8; 32], value: [u8; 32]) {
+        if !self.is_active() {
+            return;
+        }
+        self.tick += 1;
+        let used = self.tick;
+        let key = (contract, slot);
+        if let Some(f) = self.followed_slots.get_mut(&key) {
+            f.used = used;
+            if f.number > number || (f.number == number && f.hash == hash) {
+                return;
+            }
+        }
+        self.followed_slots.insert(key, FollowedSlot { number, hash, value, used });
+        while self.followed_slots.len() > MAX_FOLLOWED_SLOTS {
+            let Some(oldest) = self.followed_slots.iter().min_by_key(|(_, f)| f.used).map(|(k, _)| *k) else {
+                break;
+            };
+            self.followed_slots.remove(&oldest);
+        }
+        self.advance_followed();
+    }
+
+    /// How many storage slots are followed.
+    pub fn followed_slot_count(&self) -> usize {
+        self.followed_slots.len()
+    }
+
+    /// The followed accounts and slots carried to exactly block `number`
+    /// (`hash`), for a call run against its state root `state_root`: each one
+    /// stored at or below it and carried through the verified BAL of every
+    /// block up to it. One that cannot be carried that far yet (a BAL still
+    /// on its way) or at all is left out, and the call proves it. Empty
+    /// unless the block is kept under that hash and state root, commits to a
+    /// BAL, and leads to the anchored head (`is_ancestor`, as in
+    /// [`Self::report`]).
+    ///
+    /// Sound as [`Self::followed_answer`] is: the kept run is parent-linked,
+    /// so the blocks between a proof's block and `number` are the ancestors
+    /// of `hash`, each with a BAL that hashes to its header's commitment.
+    pub fn carried_to(
+        &mut self,
+        number: u64,
+        hash: &[u8; 32],
+        state_root: &[u8; 32],
+        is_ancestor: impl Fn(u64, &[u8; 32]) -> bool,
+    ) -> CarriedState {
+        let mut out = CarriedState::default();
+        let target_ok = self
+            .records
+            .get(&number)
+            .is_some_and(|r| &r.hash == hash && &r.state_root == state_root && r.bal_hash.is_some());
+        if !target_ok || !is_ancestor(number, hash) {
+            return out;
+        }
+        let records = &self.records;
+        // The kept block `n` under `h`, below or at the target and committing
+        // to a BAL: where a stored state may start from.
+        let start_ok = |n: u64, h: &[u8; 32]| n <= number && records.get(&n).is_some_and(|r| &r.hash == h && r.bal_hash.is_some());
+        'accounts: for (address, f) in &self.followed {
+            if !start_ok(f.number, &f.hash) {
+                continue;
+            }
+            let mut values = f.values.clone();
+            // `start_ok` holds `f.number <= number`: never an inverted range.
+            for (_, r) in records.range(f.number + 1..number + 1) {
+                if carry(&mut values, address, r).is_err() {
+                    continue 'accounts;
+                }
+            }
+            out.accounts.push((*address, values));
+        }
+        self.tick += 1;
+        let used = self.tick;
+        'slots: for ((contract, slot), f) in &mut self.followed_slots {
+            if !start_ok(f.number, &f.hash) {
+                continue;
+            }
+            let mut value = f.value;
+            // `start_ok` holds `f.number <= number`: never an inverted range.
+            for (_, r) in records.range(f.number + 1..number + 1) {
+                if carry_slot(&mut value, contract, slot, r).is_err() {
+                    continue 'slots;
+                }
+            }
+            f.used = used;
+            out.slots.push((*contract, *slot, value));
+        }
+        out
     }
 
     /// Carry every followed account forward through the kept blocks whose
@@ -423,6 +612,27 @@ impl ActivityState {
                 match carry(&mut next, address, r) {
                     Ok(()) => {
                         *f = Followed { number: r.number, hash: r.hash, values: next };
+                    }
+                    Err(Carry::NotYet) => break,
+                    Err(Carry::Never) => return false,
+                }
+            }
+            true
+        });
+        self.followed_slots.retain(|(contract, slot), f| {
+            match records.get(&f.number) {
+                Some(r) if r.hash == f.hash => {}
+                None if f.number > top => return true,
+                _ => return false,
+            }
+            while f.number < target {
+                let Some(r) = records.get(&(f.number + 1)) else { break };
+                let mut next = f.value;
+                match carry_slot(&mut next, contract, slot, r) {
+                    Ok(()) => {
+                        f.number = r.number;
+                        f.hash = r.hash;
+                        f.value = next;
                     }
                     Err(Carry::NotYet) => break,
                     Err(Carry::Never) => return false,
@@ -504,6 +714,7 @@ impl ActivityState {
     pub fn clear_records(&mut self) {
         self.records.clear();
         self.followed.clear();
+        self.followed_slots.clear();
     }
 
     /// The activity of the watched addresses in `(after, head]`. No I/O.
@@ -641,6 +852,7 @@ mod tests {
                 account: None,
                 watched_changes: Box::new([]),
                 bal_undecodable: false,
+                slots_kept: Box::new([]),
             });
             parent_hash = h;
         }
@@ -657,7 +869,7 @@ mod tests {
     fn touched(addresses: &[[u8; 20]]) -> Vec<BalAccountChange> {
         addresses
             .iter()
-            .map(|a| BalAccountChange { address: *a, balance: Some(vec![1]), nonce: None, code_hash: None, storage_written: false })
+            .map(|a| BalAccountChange { address: *a, balance: Some(vec![1]), nonce: None, code_hash: None, storage_written: false, storage: vec![] })
             .collect()
     }
 
@@ -952,7 +1164,7 @@ mod tests {
     }
 
     fn change(address: [u8; 20], balance: Option<&[u8]>, nonce: Option<u64>) -> BalAccountChange {
-        BalAccountChange { address, balance: balance.map(<[u8]>::to_vec), nonce, code_hash: None, storage_written: false }
+        BalAccountChange { address, balance: balance.map(<[u8]>::to_vec), nonce, code_hash: None, storage_written: false, storage: vec![] }
     }
 
     /// Verify the BAL of every kept block `lo..=hi` on `fork`, with `at(n)`'s changes.
@@ -1218,5 +1430,158 @@ mod tests {
         s.apply(&[], &[B]).unwrap();
         assert!(!s.is_active());
         assert_eq!(s.top(), None);
+    }
+
+    const TOKEN: [u8; 20] = [0x70; 20];
+
+    fn slot(n: u8) -> [u8; 32] {
+        [n; 32]
+    }
+
+    fn val(n: u8) -> [u8; 32] {
+        let mut v = [0u8; 32];
+        v[31] = n;
+        v
+    }
+
+    /// A storage write of `TOKEN` (plus whatever `with` names).
+    fn writes(slots: &[([u8; 32], [u8; 32])]) -> BalAccountChange {
+        BalAccountChange {
+            address: TOKEN,
+            balance: None,
+            nonce: None,
+            code_hash: None,
+            storage_written: true,
+            storage: slots.to_vec(),
+        }
+    }
+
+    fn slot_at(s: &mut ActivityState, n: u64, fork: u8) -> Option<[u8; 32]> {
+        let carried = s.carried_to(n, &hash(n, fork), &[n as u8 ^ fork; 32], every);
+        carried.slots.iter().find(|(c, k, _)| *c == TOKEN && *k == slot(1)).map(|(_, _, v)| *v)
+    }
+
+    #[test]
+    fn a_followed_slot_is_carried_by_each_verified_bal_write() {
+        let mut s = watching(&[A]);
+        s.install(run(100, 110, 0, hash(99, 0)), 110);
+        s.seed_slot(TOKEN, slot(1), 100, hash(100, 0), val(5));
+        assert_eq!(slot_at(&mut s, 100, 0), Some(val(5)));
+        // 101 writes another slot of the token, 103 writes this one, 105 both.
+        bals(&mut s, 101, 106, 0, |n| match n {
+            101 => vec![writes(&[(slot(2), val(1))])],
+            103 => vec![writes(&[(slot(1), val(7))])],
+            105 => vec![writes(&[(slot(1), val(0)), (slot(2), val(3))])],
+            _ => Vec::new(),
+        });
+        assert_eq!(slot_at(&mut s, 102, 0), Some(val(5)));
+        assert_eq!(slot_at(&mut s, 104, 0), Some(val(7)));
+        assert_eq!(slot_at(&mut s, 106, 0), Some(val(0)));
+        // 107's BAL is still on its way: nothing at 107, no lag for a call.
+        assert_eq!(slot_at(&mut s, 107, 0), None);
+        // Only the followed slot's write is kept.
+        assert_eq!(s.records[&105].watched_changes[0].storage, vec![(slot(1), val(0))]);
+        assert_eq!(&s.records[&105].slots_kept[..], &[(TOKEN, slot(1))]);
+    }
+
+    #[test]
+    fn a_slot_not_kept_for_a_written_block_is_proven_again() {
+        let mut s = watching(&[A]);
+        s.install(run(100, 110, 0, hash(99, 0)), 110);
+        s.seed_slot(TOKEN, slot(1), 100, hash(100, 0), val(5));
+        // 102's BAL arrived before slot 2 was followed, and wrote the token.
+        bals(&mut s, 101, 102, 0, |n| if n == 102 { vec![writes(&[(slot(2), val(9))])] } else { Vec::new() });
+        s.seed_slot(TOKEN, slot(2), 101, hash(101, 0), val(8));
+        bals(&mut s, 103, 104, 0, none);
+        let carried = s.carried_to(104, &hash(104, 0), &[104; 32], every);
+        assert_eq!(carried.slots.iter().map(|(_, k, v)| (*k, *v)).collect::<Vec<_>>(), vec![(slot(1), val(5))]);
+        // A contract followed only after a BAL that wrote it: its values for
+        // that block were not kept, so it is not carried through it.
+        let other = [0x71; 20];
+        let mut o = watching(&[A]);
+        o.install(run(100, 110, 0, hash(99, 0)), 110);
+        let mut w = writes(&[(slot(1), val(2))]);
+        w.address = other;
+        set_bal(&mut o, 101, &hash(101, 0), vec![w]);
+        o.seed_slot(other, slot(1), 100, hash(100, 0), val(1));
+        assert_eq!(o.followed_slot_count(), 0);
+        // A block without a BAL commitment, or one that does not decode, carries nothing.
+        let mut t = watching(&[A]);
+        let mut pre = run(200, 203, 0, hash(199, 0));
+        pre[2].bal_hash = None;
+        t.install(pre, 203);
+        t.seed_slot(TOKEN, slot(1), 200, hash(200, 0), val(5));
+        bals(&mut t, 201, 201, 0, none);
+        assert_eq!(slot_at(&mut t, 201, 0), Some(val(5)));
+        assert_eq!(slot_at(&mut t, 203, 0), None);
+    }
+
+    #[test]
+    fn slots_follow_only_while_something_is_watched_and_reorgs_drop_them() {
+        let mut idle = ActivityState::default();
+        idle.seed_slot(TOKEN, slot(1), 100, hash(100, 0), val(5));
+        assert_eq!(idle.followed_slot_count(), 0);
+
+        let mut s = watching(&[A]);
+        s.install(run(100, 120, 0, hash(99, 0)), 120);
+        s.seed_slot(TOKEN, slot(1), 105, hash(105, 0), val(5));
+        bals(&mut s, 106, 120, 0, none);
+        // Stored state advances to FOLLOW_MARGIN below the top.
+        assert_eq!(s.followed_slots[&(TOKEN, slot(1))].number, 120 - FOLLOW_MARGIN);
+        // A shallow reorg above the stored block keeps the slot, carried on the new fork.
+        s.install(run(118, 121, 1, hash(117, 0)), 121);
+        bals(&mut s, 118, 121, 1, |n| if n == 120 { vec![writes(&[(slot(1), val(6))])] } else { Vec::new() });
+        assert_eq!(slot_at(&mut s, 121, 1), Some(val(6)));
+        assert_eq!(slot_at(&mut s, 119, 0), None, "a block no longer kept under that hash");
+        // A deep one drops it.
+        s.install(run(105, 122, 2, hash(104, 0)), 122);
+        assert_eq!(s.followed_slot_count(), 0);
+        // A seed on a sibling block is never carried.
+        s.seed_slot(TOKEN, slot(1), 110, hash(110, 9), val(1));
+        assert_eq!(s.followed_slot_count(), 0);
+        // Emptying the watch list forgets every slot.
+        s.seed_slot(TOKEN, slot(1), 110, hash(110, 2), val(1));
+        assert_eq!(s.followed_slot_count(), 1);
+        s.apply(&[], &[A]).unwrap();
+        assert_eq!(s.followed_slot_count(), 0);
+    }
+
+    #[test]
+    fn the_least_recently_used_slot_goes_first_past_the_cap() {
+        let mut s = watching(&[A]);
+        s.install(run(100, 101, 0, hash(99, 0)), 101);
+        let key = |i: usize| {
+            let mut k = [0u8; 32];
+            k[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            k
+        };
+        for i in 0..MAX_FOLLOWED_SLOTS {
+            s.seed_slot(TOKEN, key(i), 100, hash(100, 0), val(1));
+        }
+        // Using slot 0 makes slot 1 the least recently used.
+        s.seed_slot(TOKEN, key(0), 100, hash(100, 0), val(1));
+        s.seed_slot(TOKEN, key(MAX_FOLLOWED_SLOTS), 100, hash(100, 0), val(1));
+        assert_eq!(s.followed_slot_count(), MAX_FOLLOWED_SLOTS);
+        assert!(s.followed_slots.contains_key(&(TOKEN, key(0))));
+        assert!(!s.followed_slots.contains_key(&(TOKEN, key(1))));
+    }
+
+    #[test]
+    fn carried_to_holds_watched_accounts_at_exactly_that_block() {
+        let mut s = watching(&[A, B]);
+        s.install(run(100, 104, 0, hash(99, 0)), 104);
+        s.seed(A, 100, hash(100, 0), proven(1, &[5]));
+        s.seed(B, 100, hash(100, 0), proven(1, &[5]));
+        bals(&mut s, 101, 103, 0, |n| match n {
+            102 => vec![change(A, Some(&[3]), Some(2)), BalAccountChange { storage_written: true, storage: vec![(slot(1), val(1))], ..change(B, None, None) }],
+            _ => Vec::new(),
+        });
+        let carried = s.carried_to(103, &hash(103, 0), &[103; 32], every);
+        // B wrote its storage: its storage root is unknown, so it is proven.
+        assert_eq!(carried.accounts, vec![(A, proven(2, &[3]))]);
+        // Not at a block whose BAL is missing, nor one off the head's chain.
+        assert_eq!(s.carried_to(104, &hash(104, 0), &[104; 32], every), CarriedState::default());
+        assert_eq!(s.carried_to(103, &hash(103, 0), &[103; 32], |_, _| false), CarriedState::default());
+        assert_eq!(s.carried_to(103, &hash(103, 0), &[0xee; 32], every), CarriedState::default(), "another state root");
     }
 }
