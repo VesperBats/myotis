@@ -95,9 +95,8 @@ pub fn verify(
     // Walk each chain from its digit to its end; the ends hash to the leaf.
     let (chains, path) = signature[CHAINS_AT..].split_at(CHAINS * N);
     let mut ends = keyed(param, ADRS_WOTS_PK, [leaf, 0, 0]);
-    for (i, start) in chains.chunks_exact(N).enumerate() {
-        let mut value = [0u8; N];
-        value.copy_from_slice(start);
+    for (i, start) in chains.as_chunks::<N>().0.iter().enumerate() {
+        let mut value = *start;
         for step in digit(i)..CHAIN_LEN - 1 {
             let mut h = keyed(param, ADRS_CHAIN, [leaf, i as u32, step]);
             h.update(value);
@@ -107,7 +106,7 @@ pub fn verify(
     }
     let mut node = truncated(ends);
 
-    for (level, sibling) in path.chunks_exact(N).enumerate() {
+    for (level, sibling) in path.as_chunks::<N>().0.iter().enumerate() {
         // The address names the parent: its height and its index there. 64-bit,
         // because the shift reaches 32 at the root.
         let height = level as u32 + 1;

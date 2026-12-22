@@ -76,8 +76,8 @@ fn index_list_root(indices: &[u64]) -> Root {
         .chunks(4)
         .map(|four| {
             let mut chunk = [0u8; 32];
-            for (slot, index) in chunk.chunks_exact_mut(8).zip(four) {
-                slot.copy_from_slice(&index.to_le_bytes());
+            for (slot, index) in chunk.as_chunks_mut::<8>().0.iter_mut().zip(four) {
+                *slot = index.to_le_bytes();
             }
             chunk
         })
@@ -142,7 +142,7 @@ impl<'a> Reader<'a> {
 
 /// Splits a list of fixed-size elements, refusing a partial one or too many.
 fn elements(data: &[u8], size: usize, limit: usize) -> Result<core::slice::ChunksExact<'_, u8>, SszError> {
-    if data.len() % size != 0 {
+    if !data.len().is_multiple_of(size) {
         return err("list is not a whole number of elements");
     }
     if data.len() / size > limit {
@@ -408,7 +408,7 @@ fn attestations(data: &[u8]) -> Result<Vec<CompactCoreAttestation>, SszError> {
         return Ok(Vec::new());
     }
     let table = ssz::read_u32(data, 0).unwrap_or(0) as usize;
-    if table == 0 || table % 4 != 0 || table / 4 > MAX_CONFIRMATION_GROUPS {
+    if table == 0 || !table.is_multiple_of(4) || table / 4 > MAX_CONFIRMATION_GROUPS {
         return err("bad attestation list");
     }
     let mut r = Reader::new(data, table)?;
