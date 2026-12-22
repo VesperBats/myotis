@@ -456,7 +456,8 @@ pub struct BalAccountChange {
     pub storage_written: bool,
     /// Every slot the block wrote, with its post-block value: `(slot, value)`,
     /// both left-padded to 32 bytes (the BAL carries them as minimal
-    /// integers), strictly ascending by slot. Complete: a slot not listed
+    /// integers), ascending by slot (sorted here, whatever order the BAL
+    /// lists them in), each at most once. Complete: a slot not listed
     /// kept its value through the block. Empty unless `storage_written`.
     pub storage: Vec<([u8; 32], [u8; 32])>,
 }
@@ -521,12 +522,16 @@ pub fn bal_account_changes(raw: &[u8]) -> Result<Vec<BalAccountChange>, CoreErro
             let Some(value) = last_change(changes, "storage_changes")? else {
                 return Err(CoreError("BAL: a slot change with no change".into()));
             };
-            // Ascending and unique, as the spec orders them: a slot listed
-            // twice would leave which of its values holds open.
-            if storage.last().is_some_and(|(prev, _): &([u8; 32], [u8; 32])| *prev >= key) {
-                return Err(CoreError("BAL: storage changes out of slot order".into()));
-            }
             storage.push((key, word(value.as_bytes()?, "storage value")?));
+        }
+        // Sorted here rather than refused out of order: what a slot's value
+        // is does not depend on where the BAL lists it, and an order this
+        // decoder did not expect must not cost the block's accounts their
+        // values. A slot listed twice (under two encodings, say) would leave
+        // which value holds open, so that is refused.
+        storage.sort_unstable_by_key(|(k, _)| *k);
+        if storage.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err(CoreError("BAL: a slot listed twice in storage_changes".into()));
         }
         let storage_written = !storage.is_empty();
         storage_reads.as_list()?;
@@ -827,9 +832,14 @@ mod tests {
         assert!(changes[0].storage_written);
         assert_eq!(changes[0].storage, vec![(w(&[0x0b]), w(&[0xd3, 0x8a])), (w(&[0xd3; 32]), [0u8; 32])]);
 
-        // Slots out of order, listed twice, or wider than a word: never a partial answer.
+        // Listed out of order: sorted, not refused.
+        let unordered = rlp::encode(&Item::List(vec![account(vec![
+            slot(&[0x0c], vec![idx_value(1, &[1])]),
+            slot(&[0x0b], vec![idx_value(1, &[2])]),
+        ])]));
+        assert_eq!(bal_account_changes(&unordered).unwrap()[0].storage, vec![(w(&[0x0b]), w(&[2])), (w(&[0x0c]), w(&[1]))]);
+        // Listed twice, or wider than a word: never a partial answer.
         for storage in [
-            vec![slot(&[0x0c], vec![idx_value(1, &[1])]), slot(&[0x0b], vec![idx_value(1, &[1])])],
             vec![slot(&[0x0b], vec![idx_value(1, &[1])]), slot(&[0x0b], vec![idx_value(2, &[2])])],
             // The same slot under two encodings (minimal and padded) is listed twice.
             vec![slot(&[0x0b], vec![idx_value(1, &[1])]), slot(&w(&[0x0b]), vec![idx_value(2, &[2])])],
