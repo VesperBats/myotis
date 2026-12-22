@@ -17,8 +17,9 @@ import kotlinx.serialization.json.putJsonArray
  *
  * The list is what lets the Rust engine answer the Watch tab's reads from verified block
  * access lists instead of a snap proof that names the address: a watched account's balance
- * and nonce, and the token balance slots a `balanceOf` about it proved. That costs one block
- * access list per block while the list is non-empty, so a host passes `follow = false` where
+ * and nonce (and, with the engine's token-slot following, #973, the slots a `balanceOf` about
+ * it proved). Where blocks commit to a BAL that costs one block access list per block while
+ * the list is non-empty (and, everywhere, a header window per new head), so a host passes `follow = false` where
  * it must not pay that (Android on a metered network), and the list is emptied.
  *
  * The engine's list is additive, so a sync names what to drop as well: whatever the engine

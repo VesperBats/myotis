@@ -35,6 +35,11 @@ pushed before, that the tab no longer lists.
   head) before the app empties it.
 - **iOS** has no Watch tab, and pushes nothing.
 
+On a chain whose blocks commit to no BAL yet (mainnet and Gnosis until their Amsterdam
+forks), the push buys nothing: every read stays a proof. The follower still runs while
+the list is non-empty, at one header-window request per new head and a full window after
+each start, resume or re-push. Whether the apps should push there at all is open (#974).
+
 ## The calls
 
 On `ChainHandle` (`io.myotis.api`), in the style of the log index config:
