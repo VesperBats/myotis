@@ -10,6 +10,7 @@ import com.jaeckel.ethp2p.android.cmp.AndroidSettings
 import com.jaeckel.ethp2p.android.log.LogBuffer
 import io.myotis.api.ChainHandle
 import io.myotis.ui.AccountResult
+import io.myotis.ui.ActivityWatchSync
 import io.myotis.ui.BalanceWatch
 import io.myotis.ui.BalanceWatcher
 import io.myotis.ui.EthCallResult
@@ -106,6 +107,32 @@ object BalanceWatchRunner {
      *  the watcher's slot — and so the idle pause — for tens of minutes. What it leaves unread
      *  leads the next check (least recently verified first). */
     private val CHECK_NOW_BUDGET = 3.minutes
+
+    /** The engine's address-activity list kept equal to the Watch tab's (#685). */
+    private val activityWatch = ActivityWatchSync()
+
+    /**
+     * Push [network]'s Watch-tab addresses to [handle]'s address-activity list
+     * (`setActivityWatch`) on an [unmetered] network, and empty it on a metered one: while
+     * the list holds anything the Rust engine fetches one block access list per block, and
+     * in return answers the watch's reads without a proof that names the address (#685).
+     * Off the caller's thread; a no-op on an engine without the follower. The idle tick
+     * calls it for every running network, so a refused push (a paused chain), a network
+     * that turned metered and an edited list are all caught up within a tick.
+     */
+    @JvmStatic
+    fun syncActivityWatch(c: Context, network: String, handle: ChainHandle, unmetered: Boolean) {
+        scope.launch {
+            runCatching {
+                val addresses = BalanceWatch.parseList(NodeService.watchListJson(c, network)).map { it.address }
+                activityWatch.sync(
+                    network, addresses, follow = unmetered,
+                    report = { runInterruptible(Dispatchers.IO) { handle.addressActivityJson(ActivityWatchSync.REPORT_LIST_ONLY) } },
+                    push = { runInterruptible(Dispatchers.IO) { handle.setActivityWatch(it) } },
+                )
+            }.onFailure { LogBuffer.w(TAG, "[$network] activity watch push failed: $it") }
+        }
+    }
 
     /** The Watch tab edited [network]'s list: drop what was removed (BalanceWatcher.prune). */
     @JvmStatic

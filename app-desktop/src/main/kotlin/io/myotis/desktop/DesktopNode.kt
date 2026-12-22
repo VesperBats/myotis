@@ -29,6 +29,7 @@ import io.myotis.ui.BalanceWatch
 import io.myotis.ui.BlockLookupResult
 import io.myotis.ui.blockLookupFromRpcJson
 import io.myotis.ui.isOperatorQueryRefusal
+import io.myotis.ui.ActivityWatchSync
 import io.myotis.ui.BalanceWatcher
 import io.myotis.ui.CacheFileStats
 import io.myotis.ui.DataUsageRow
@@ -726,6 +727,9 @@ class DesktopNodeController(
 
     private val balanceWatcher = BalanceWatcher(settings)
 
+    /** The engine's address-activity list kept equal to the Watch tab's (#685). */
+    private val activityWatch = ActivityWatchSync()
+
     /** Where Check now and list edits run: off the UI thread (a cause scan parses up to 64
      *  full blocks), and outliving the Watch tab's composition, so leaving the tab mid-check
      *  stops the tab's wait, not the check. */
@@ -749,11 +753,32 @@ class DesktopNodeController(
         watchScope.async { runWatchCheck(network, "check now", WATCH_BUDGET_MS.milliseconds) }.await()
 
     override fun onWatchListChanged(network: String, added: Boolean) {
+        watchScope.launch { syncActivityWatch(engine.canonicalNetworkName(network)) }
         if (added) return // an add removes nothing to prune; the tab's baseline check follows
         watchScope.launch {
             runCatching { balanceWatcher.prune(engine.canonicalNetworkName(network)) }
                 .onFailure { log.warn("[{}] balance watch prune failed: {}", network, it.toString()) }
         }
+    }
+
+    /**
+     * Push [network]'s Watch-tab addresses to its engine's address-activity list
+     * (`setActivityWatch`), so the Rust engine follows them through verified block access
+     * lists and answers the watch's reads without a proof that names them (#685). A desktop
+     * always follows: its network is taken as unmetered. No-op on an engine without the
+     * follower or a network not running; a refused push (a paused chain) is retried by the
+     * next scheduler tick.
+     */
+    private suspend fun syncActivityWatch(network: String) {
+        val handle = engine.get(network) ?: return
+        val addresses = BalanceWatch.parseList(settings.watchListJson(network)).map { it.address }
+        runCatching {
+            activityWatch.sync(
+                network, addresses, follow = true,
+                report = { withContext(Dispatchers.IO) { handle.addressActivityJson(ActivityWatchSync.REPORT_LIST_ONLY) } },
+                push = { withContext(Dispatchers.IO) { handle.setActivityWatch(it) } },
+            )
+        }.onFailure { log.warn("[{}] activity watch push failed: {}", network, it.toString()) }
     }
 
     override val watchSchedule: String =
@@ -771,6 +796,7 @@ class DesktopNodeController(
     internal suspend fun scheduledWatchChecks() {
         for (network in engine.hostedNetworks()) {
             val handle = engine.get(network) ?: continue
+            if (handle.isRunning) syncActivityWatch(network)
             val due = BalanceWatch.parseList(settings.watchListJson(network)).isNotEmpty() &&
                 BalanceWatch.isDue(
                     BalanceWatch.parseState(settings.watchStateJson(network)),

@@ -1425,9 +1425,10 @@ public final class NodeService extends Service {
     /** The idle tick's scheduled balance checks ({@link WatchPolicy#scheduledIntervalMs}):
      *  each RUNNING, synced stack whose watch list is due gets one, queued off the ticker. */
     private void scheduleWatchChecks(boolean stayAwake) {
+        android.content.Context app = getApplicationContext();
+        syncActivityWatches(app);
         long interval = WatchPolicy.scheduledIntervalMs(appForeground, stayAwake);
         if (interval <= 0) return;
-        android.content.Context app = getApplicationContext();
         for (Map.Entry<String, ChainHandle> e : handles.entrySet()) {
             String n = e.getKey();
             ChainHandle h = e.getValue();
@@ -1457,6 +1458,22 @@ public final class NodeService extends Service {
                     watchQueued.remove(n);
                 }
             });
+        }
+    }
+
+    /** Every RUNNING stack's address-activity list made its Watch tab's, on an unmetered
+     *  network, and emptied on a metered one ({@link BalanceWatchRunner#syncActivityWatch},
+     *  #685). Whatever the check interval: following runs between checks, and must stop as
+     *  soon as the network turns metered. */
+    private void syncActivityWatches(android.content.Context app) {
+        boolean unmetered = unmeteredNow(app);
+        for (Map.Entry<String, ChainHandle> e : handles.entrySet()) {
+            try {
+                if (e.getValue().lifecycle() != io.myotis.api.LifecycleState.RUNNING) continue;
+                BalanceWatchRunner.syncActivityWatch(app, e.getKey(), e.getValue(), unmetered);
+            } catch (Throwable t) {
+                // the next tick tries again
+            }
         }
     }
 

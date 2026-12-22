@@ -12,6 +12,24 @@ last proof through each verified BAL (*Answering from block access lists*).
 Rust engine only. The Java engine keeps the contract's defaults (`false` and
 `null`).
 
+## The Myotis apps' Watch tab
+
+The desktop and Android apps push their Watch tab's addresses for each running
+network (`io.myotis.ui.ActivityWatchSync`, #685). They do not read the report: the
+Watch tab's checks keep reading every balance at their own interval, and the engine
+answers those reads from the followed state where it can (see *Answering from block
+access lists*). The push makes the engine's list equal to the tab's: it names the
+addresses to `watch`, and to `unwatch` whatever the engine reports watching, or the app
+pushed before, that the tab no longer lists.
+
+- **Desktop:** every 30-second tick of its alert loop, and right after the list is
+  edited. A desktop's network counts as unmetered, so it always follows.
+- **Android:** every 30-second idle tick of the node service, for each running stack.
+  Following costs one BAL per block for as long as the list is non-empty, so on a
+  metered network the app empties the list instead, and pushes it again once the
+  network is unmetered. A paused stack fetches nothing either way.
+- **iOS** has no Watch tab, and pushes nothing.
+
 ## The calls
 
 On `ChainHandle` (`io.myotis.api`), in the style of the log index config:
