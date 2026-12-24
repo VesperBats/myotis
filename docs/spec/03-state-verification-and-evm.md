@@ -321,6 +321,15 @@ names only and refuses reverse lookups (`EnsResolver.refusal` / `myotis_evm::ens
 checked before any state is read). The factory keys on chain id and throws for any other
 chain — `NetworkConfig.hasEns()` gates the UI. Keep ENS off `NetworkConfig` so the ENS module doesn't depend on the networking stack.
 
+**`.wei` and `.gwei`** are name services outside ENS (Java `NameNft`, Rust `ens::name_nft`), picked
+by the name's last label before the chain's tree: WNS on mainnet, GNS on mainnet and Sepolia. One
+immutable contract each is registry, registrar and resolver; the node is the zero-root namehash
+with only ASCII lowercased, labels up to 255 bytes. `addr`, multi-coin `addr`, `text` and
+`contenthash` are called on it directly; `pubkey`, `ABI`, `dnsRecord` and `interfaceImplementer`
+are refused, as is a name on an ENS chain without its service. Ownership believes `ownerOf` only
+while `addr(node)` is non-zero, since it keeps naming the last holder after the expiry. Reverse
+lookups stay ENS's, and an ENS reverse record that claims such a name is no primary name.
+
 ---
 
 ## 8. Dependency mapping for this layer

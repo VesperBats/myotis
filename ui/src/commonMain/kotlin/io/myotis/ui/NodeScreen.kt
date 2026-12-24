@@ -1842,6 +1842,11 @@ private fun QueryTab(
             } else {
                 null
             },
+            supportingText = when {
+                ensCapable && network == "mainnet" -> { { Text("Also .wei and .gwei names") } }
+                ensCapable && network == "sepolia" -> { { Text("Also .gwei names") } }
+                else -> null
+            },
             singleLine = true,
             enabled = !loading,
             // The keyboard's search key runs the lookup, like the button below.
@@ -2660,6 +2665,9 @@ private fun EnsResultView(
             }
         }
         StatusRow("Name", e.name)
+        lookAlikeCaution(e.name)?.let {
+            Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        }
         StatusRow("Address", e.addressHex ?: "—")
         // The block's age next to its number, from the verified header the resolution ran against.
         val age = rememberBlockAge(e.blockTimestamp)
@@ -2700,7 +2708,8 @@ private fun EnsResultView(
                         "${nameServiceTitle(e.name)} records",
                         "Reads who holds the name (registrant, manager, resolver, expiry and grace " +
                             "period — the registry and the name's registrar: the .eth registrar seen " +
-                            "through the NameWrapper, or Genome's .gno registrar on Gnosis), " +
+                            "through the NameWrapper, Genome's .gno registrar on Gnosis, or the " +
+                            "one contract behind .wei and .gwei names), " +
                             "the name's contenthash (ENSIP-7 — an IPFS, IPNS or Swarm pointer) and its " +
                             "common text records (avatar, description, url, email, com.twitter, " +
                             "com.github, org.telegram, com.discord), each verified against finalized " +
@@ -2731,7 +2740,13 @@ private fun EnsResultView(
                         o.managerHex?.let { Text("Manager: $it" + if (o.wrapped) " (wrapped)" else "", style = style) }
                         o.resolverHex?.let { Text("Resolver: $it", style = style) }
                         if (o.expiresAt >= 0) {
-                            Text(ensExpiryLine(o.expiresAt, o.gracePeriodSeconds, nowSeconds(), tz), style = style)
+                            Text(
+                                ensExpiryLine(
+                                    o.expiresAt, o.gracePeriodSeconds, nowSeconds(), tz,
+                                    anyoneRenews = isWeiName(e.name) || isGweiName(e.name),
+                                ),
+                                style = style,
+                            )
                         }
                         if (!o.verified) Text("Ownership read from the peer head.", style = style)
                     }

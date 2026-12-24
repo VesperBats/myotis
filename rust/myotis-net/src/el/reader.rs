@@ -7963,7 +7963,7 @@ impl ElReader {
         // Refuse a query outside this chain's name tree (a non-.gno name, or a
         // reverse lookup, on Gnosis) up front: no EVM setup, and no AUTO retry of
         // an answer that cannot change with the root.
-        if let Some(refused) = myotis_evm::ens_refusal(chain_id, ens_query_name(&query)) {
+        if let Some(refused) = ens_query_refusal(&query, chain_id) {
             return Err(refused.to_string());
         }
         // One registered whole-query scope; AUTO's second attempt gets only
@@ -12460,6 +12460,19 @@ fn ens_query_name(query: &EnsQuery) -> Option<&str> {
     }
 }
 
+/// Why `query` is refused on `chain_id` before any state is read, if it is.
+fn ens_query_refusal(query: &EnsQuery, chain_id: u64) -> Option<EnsError> {
+    match query {
+        EnsQuery::Pubkey { name }
+        | EnsQuery::Abi { name, .. }
+        | EnsQuery::DnsRecord { name, .. }
+        | EnsQuery::Interface { name, .. } => {
+            myotis_evm::ens::ens_only_record_refusal(chain_id, name)
+        }
+        _ => myotis_evm::ens_refusal(chain_id, ens_query_name(query)),
+    }
+}
+
 /// Dispatch one [`EnsQuery`] to its `myotis_evm::ens` resolver function,
 /// folding each typed answer into [`EnsRecordValue`]. Runs on a blocking
 /// thread (every step's oracle fetch bridges via `block_on`).
@@ -12508,8 +12521,12 @@ fn run_ens_query(
 /// holds for its continuation too: a round the engine never offered must not be
 /// answered. And a claim belongs to a reverse query's forward check only.
 fn ccip_callback_refusal(query: &EnsQuery, chain_id: u64, reverse_claim: Option<&str>) -> Option<String> {
-    if let Some(refused) = myotis_evm::ens_refusal(chain_id, ens_query_name(query)) {
+    if let Some(refused) = ens_query_refusal(query, chain_id) {
         return Some(refused.to_string());
+    }
+    // A .wei or .gwei name is answered by its own contract, never off chain.
+    if ens_query_name(query).or(reverse_claim).is_some_and(myotis_evm::ens::is_name_nft) {
+        return Some(".wei and .gwei names have no off-chain round".to_string());
     }
     if reverse_claim.is_some() && !matches!(query, EnsQuery::Reverse { .. }) {
         return Some("reverseClaim is only valid for a reverse query".to_string());
@@ -14373,6 +14390,14 @@ mod tests {
             Some(myotis_evm::ens::ONLY_GNO_NAMES)
         );
         assert_eq!(ccip_callback_refusal(&addr("levvv.gno"), 100, None), None);
+        // A .wei or .gwei name never goes off chain, asked about or claimed.
+        assert!(ccip_callback_refusal(&addr("a.gwei"), 1, None).is_some());
+        assert!(ccip_callback_refusal(&reverse, 1, Some("a.wei")).is_some());
+        let pubkey = EnsQuery::Pubkey { name: "a.wei".into() };
+        assert_eq!(
+            ens_query_refusal(&pubkey, 1).map(|e| e.to_string()).as_deref(),
+            Some(myotis_evm::ens::NO_SUCH_RECORD_KIND)
+        );
         // A claim belongs to a reverse query's forward check only.
         assert_eq!(
             ccip_callback_refusal(&addr("x.cb.id"), 1, Some("x.cb.id")).as_deref(),
