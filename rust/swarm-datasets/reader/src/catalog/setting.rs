@@ -21,7 +21,7 @@ impl Source {
     /// What could not be applied in full is refused, never left out: a field named twice or
     /// not known, and in a given catalog a `movedTo`, an entry of a dataset, a status or a
     /// record kind this crate does not know, and one that contradicts itself: a last
-    /// block against its status, or versions against its kinds; and a chain with no live head
+    /// block against its status, or versions whose own record its kinds lack; and a chain with no live head
     /// among its heads.
     pub fn parse(setting: &str) -> Result<Self> {
         let Strict(v) =
@@ -76,9 +76,11 @@ fn given(v: &Value) -> Result<super::Catalog> {
             .map(|e| e.chain)
             .collect::<std::collections::BTreeSet<_>>()
     };
+    let (all, live) = (heads(false), heads(true));
+    let without: Vec<_> = all.difference(&live).collect();
     ensure!(
-        heads(false) == heads(true),
-        "a chain whose head is not live"
+        without.is_empty(),
+        "no live head for the chains {without:?}"
     );
     Ok(c)
 }
@@ -125,15 +127,22 @@ fn entry(v: &Value, e: &Entry) -> Result<()> {
                 has(e, Part::Storage) && has(e, Part::Code),
                 "storage versions, but not both storage and code in its kinds"
             );
-        } else {
-            ensure!(
-                !slots,
-                "no storage versions, but a record of one in its kinds"
-            );
-            ensure!(
-                accounts == any(&[KIND_VERSION]),
-                "account versions and their record in its kinds do not go together"
-            );
+        }
+        // Not the other way round: a kind may be listed before its first record.
+        ensure!(
+            !accounts || slots || any(&[KIND_VERSION]),
+            "account versions, but no record of one in its kinds"
+        );
+        if let (
+            false,
+            Coverage::State {
+                base,
+                last: Some(l),
+                ..
+            },
+        ) = (accounts, &e.coverage)
+        {
+            ensure!(l == base, "no versions, but a last block after its base");
         }
     }
     let unknown = unknown_kinds(e);

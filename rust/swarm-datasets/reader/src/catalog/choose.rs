@@ -97,7 +97,7 @@ impl<'a> View<'a> {
     /// The state1 entry for `part` of the state at block `n`: the one with the newest base at
     /// or below `n` that has it. A live entry may not have reached `n` yet: only its version
     /// record says. One that is not live and does not say where it ended comes after all others,
-    /// but for its base itself.
+    /// except at its base, where it ranks like them.
     pub fn state(&self, n: u64, part: Part) -> Option<&'a Entry> {
         let after = |e: &Entry, last: Option<u64>| last.is_none_or(|l| n <= l) && follows(e, part);
         let fits = |e: &Entry| match e.coverage {
