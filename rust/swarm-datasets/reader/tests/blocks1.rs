@@ -284,22 +284,31 @@ fn a_group_nobody_asked_for_is_refused() {
     let rec = GroupRecord::decode(rec, g).unwrap();
     let e = error(trusted.feed_group(g - 1, &rec, file));
     assert!(e.contains("ends at block"), "{e}");
+    // The right group, cut short of its boundary (`GroupRecord::decode` refuses it too).
+    let one = file.len() / GROUP_BLOCKS as usize;
+    let cut = GroupRecord {
+        count: rec.count - 1,
+        ..rec
+    };
+    let e = error(trusted.feed_group(g, &cut, &file[..file.len() - one]));
+    assert!(e.contains("ends at block"), "{e}");
 }
 
 #[test]
-fn a_walk_is_never_longer_than_a_period() {
-    // A record far below the trusted block whose timestamp claims the trusted block's period.
+fn a_record_with_too_few_slots_above_it_is_refused() {
+    // The trusted block is COUNT - 1 slots into its period.
     let store = Store::new();
-    let eras = BeaconEras::mainnet();
-    let first = TOP - 2 * SLOTS_PER_PERIOD;
-    let top = &store.headers[&TOP];
-    let trusted = Trusted::new(eras, (TOP, store.hash(TOP)), top, false, first).unwrap();
-    let route = |n: u64| {
-        let rec = HeaderRecord::decode(&record(&header(n, SLOT0, B256::ZERO)), n).unwrap();
+    let trusted = store.trusted(TOP, false);
+    let route = |n: u64, slot: u64| {
+        let rec = HeaderRecord::decode(&record(&header(n, slot, B256::ZERO)), n).unwrap();
         trusted.route(n, &rec)
     };
-    assert_eq!(route(TOP - SLOTS_PER_PERIOD + 1).unwrap(), Route::Walk);
-    assert!(error(route(TOP - SLOTS_PER_PERIOD)).contains("too far above"));
+    assert_eq!(route(FIRST + 10, SLOT0 + 10).unwrap(), Route::Walk);
+    // Skipped slots leave more slots than blocks, never fewer.
+    assert_eq!(route(FIRST + 10, SLOT0 + 3).unwrap(), Route::Walk);
+    for slot in [SLOT0 + 11, SLOT0 + COUNT] {
+        assert!(error(route(FIRST + 10, slot)).contains("the trusted block"));
+    }
 }
 
 #[test]

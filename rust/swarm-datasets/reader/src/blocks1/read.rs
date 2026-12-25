@@ -165,6 +165,8 @@ pub enum Need {
 pub struct Trusted {
     eras: BeaconEras,
     finalized: (u64, B256),
+    /// The trusted block's slot.
+    slot: u64,
     /// `block_summary_root` of every `historical_summaries` entry, from Capella's period on.
     block_summary_roots: Vec<B256>,
     /// Every period up to this one has its record out (`None`: none known yet).
@@ -202,13 +204,15 @@ impl Trusted {
         // A period's record is put before the header record of the next period's first block,
         // and before the end record: every period before the trusted block's has its record,
         // and the trusted block's own once the dataset has ended.
-        let at = eras.slot_of(rec.header.timestamp)? / SLOTS_PER_PERIOD;
+        let slot = eras.slot_of(rec.header.timestamp)?;
+        let at = slot / SLOTS_PER_PERIOD;
         let periods_known = if ended { Some(at) } else { at.checked_sub(1) };
         let mut verified = BTreeMap::new();
         verified.insert(finalized.0, (hash, rec.header.parent_hash));
         Ok(Self {
             eras,
             finalized,
+            slot,
             block_summary_roots: Vec::new(),
             periods_known,
             first_block,
@@ -289,13 +293,18 @@ impl Trusted {
                 });
             }
         }
-        // Every period before the trusted block's has its record out, so only blocks of its own
-        // period are walked, and a slot holds at most one block. A record further down whose
-        // timestamp says otherwise is refused here, not after a walk down to it.
+        // A slot holds at most one block, so a record whose timestamp leaves too few slots
+        // for the blocks between it and the trusted one is false: refused here, not after a
+        // walk down to it. An honest one is of the trusted block's period, as every period
+        // before it has its record out, so a walk stays within a period.
+        let slot = self.eras.slot_of(rec.header.timestamp)?;
         ensure!(
-            self.finalized.0 - n < SLOTS_PER_PERIOD,
-            "block {n}'s record puts it in the period of block {}, which is too far above it",
-            self.finalized.0
+            self.slot
+                .checked_sub(slot)
+                .is_some_and(|slots| self.finalized.0 - n <= slots),
+            "block {n}'s record is of slot {slot}, the trusted block {} of slot {}",
+            self.finalized.0,
+            self.slot
         );
         Ok(Route::Walk)
     }
@@ -327,9 +336,10 @@ impl Trusted {
     /// The next step of the walk that verifies the block of header record `rec`, from the
     /// nearest verified header above it: [`Need::Done`] once the block is tied to the trusted
     /// one (and kept), else the record to read next. It takes the record, not a hash and a
-    /// parent, so that the parent hash kept is the one the verified hash covers.
+    /// parent, so that the parent hash kept is the one the verified hash covers. Only for a
+    /// record [`Trusted::route`] answered [`Route::Walk`] for: that bounds the walk.
     pub fn walk(&mut self, rec: &HeaderRecord) -> Result<Need> {
-        let (n, want) = (rec.header.number, rec.hash());
+        let n = rec.header.number;
         let top = self.finalized.0;
         ensure!(
             (self.first_block..=top).contains(&n),
@@ -353,6 +363,7 @@ impl Trusted {
         } else {
             return Ok(Need::Header(at - 1));
         };
+        let want = rec.hash();
         ensure!(
             chain == want,
             "block {n}: header record hashes to {want}, the chain from the finalized block \
