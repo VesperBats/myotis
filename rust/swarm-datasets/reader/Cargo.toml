@@ -1,11 +1,12 @@
 [package]
 name = "myotis-swarm-reader"
-# Not released on its own, like ../../swarm: no version to keep in step.
+# Not released on its own, like ../../swarm: this version stays. ../Cargo.lock does hold the
+# workspace's version, through myotis-consensus, and moves with it at a release.
 version = "0.0.0"
 publish = false
 edition = "2024"
 rust-version = "1.99"
-description = "Readers of the eth2swarm datasets blocks1, tx1 and addr1, without I/O: which record to fetch next, and what a fetched one proves"
+description = "Readers of the eth2swarm datasets, without I/O: which record to fetch next, and what a fetched one proves"
 license = "Apache-2.0"
 
 [dependencies]
@@ -16,9 +17,19 @@ license = "Apache-2.0"
 # merge commit: one that no branch holds any more cannot be fetched. The link to the
 # specification in src/lib.rs moves with it.
 # The alloy crates come from it too (its re-exports), so that there is one copy of each.
-ethswarm-format = { git = "https://github.com/VesperBats/eth2swarm", rev = "7d8f4ee058d7c32a9f3c1ba4b5c68d23c3b47965" }
+ethswarm-format = { git = "https://github.com/VesperBats/eth2swarm", rev = "8a47e7222f4fbdfc6b89010b6a23e7845ed1f64d" }
+# lc1's light client.
+myotis-consensus = { path = "../../myotis-consensus" }
 anyhow = "1.0.104"
 
 [features]
 # serde for the addr1 head record, for a caller that saves it.
 serde = ["ethswarm-format/serde"]
+
+[dev-dependencies]
+# state1's synthetic bases; the same `rev` as above.
+ethswarm-format = { git = "https://github.com/VesperBats/eth2swarm", rev = "8a47e7222f4fbdfc6b89010b6a23e7845ed1f64d", features = ["testkit"] }
+# The reference trie for state1's synthetic bases (src/state1/synthetic.rs).
+alloy-trie = { version = "0.9.9", default-features = false }
+# The fixtures of the state1 and postage tests.
+serde_json = "1.0.154"

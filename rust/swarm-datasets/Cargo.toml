@@ -5,3 +5,12 @@
 [workspace]
 resolver = "3"
 members = ["reader"]
+
+# The tests hash and rebuild tries, which takes many minutes without optimization.
+[profile.dev.package]
+keccak = { opt-level = 3 }
+sha3 = { opt-level = 3 }
+sha2 = { opt-level = 3 }
+alloy-primitives = { opt-level = 3 }
+ethswarm-format = { opt-level = 1 }
+myotis-swarm-reader = { opt-level = 1 }
