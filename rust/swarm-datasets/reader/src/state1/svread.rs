@@ -235,8 +235,9 @@ impl OpenVersion {
     }
 
     /// The code `code_hash` in section 8 of slice `i` of the cover, newest first: `None` when
-    /// the slice does not have it, or has no section 8 ([`Self::code_slices`]). The caller checks a
-    /// code against its hash as it is found by it ([`super::codes::find`]).
+    /// the slice does not have it, or has no section 8 ([`Self::code_slices`]). A code
+    /// returned is checked: the leaf's decoder computes each code's hash, and
+    /// [`super::codes::find`] matches on it.
     pub fn small_code(
         &self,
         i: usize,

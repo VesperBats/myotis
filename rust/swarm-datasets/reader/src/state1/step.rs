@@ -500,7 +500,7 @@ pub struct CodeRead {
     /// The slices of the cover searched to their end without the code: not searched again,
     /// since every run hashes each code of the leaves it reads. And those given up
     /// ([`Self::skip`]).
-    without: BTreeSet<usize>,
+    pub(super) without: BTreeSet<usize>,
     fed: Fed,
 }
 
@@ -616,7 +616,7 @@ impl CodeRead {
     }
 
     /// Gives up the slices whose search needs record `id`, which `next` asked for and the
-    /// caller cannot get: the code may be in another, or have a record of its own, as every
+    /// caller cannot get, or got only as `feed` refused it without ending the step: the code may be in another, or have a record of its own, as every
     /// code of more than 255 bytes has. Whatever is found is checked by its hash. `false`,
     /// with nothing given up, for the code record, after which there is nowhere to look. If
     /// that one is not to be had either, the code may have been in a slice given up.
@@ -639,6 +639,9 @@ impl CodeRead {
         self.without.extend(lost);
         // The read goes on at another record.
         self.fed.want = None;
+        if let Need::Record(id) = self.next()? {
+            self.fed.want = Some(id);
+        }
         Ok(any)
     }
 

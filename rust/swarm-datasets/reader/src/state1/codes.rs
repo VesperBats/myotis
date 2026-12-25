@@ -287,6 +287,48 @@ mod tests {
         assert_eq!(read(h, code(&h)), Err(code(&h)));
     }
 
+    /// A slice searched to its end, or given up, is not searched again.
+    #[test]
+    fn a_step_leaves_out_the_slices_it_is_done_with() {
+        // Three roots that are leaves; the code is in none.
+        let (v, recs) = version(&[codes(100, 23), codes(50, 45), codes(0, 23)]);
+        let roots = v.code_wave();
+        let mut r = CodeRead::at_version(v, holder(B256::ZERO));
+        r.feed(roots[0], recs[&roots[0]].clone()).unwrap();
+        assert_eq!(r.without, BTreeSet::from([0]));
+        assert!(r.skip(roots[1]).unwrap());
+        assert_eq!(r.without, BTreeSet::from([0, 1]));
+        r.feed(roots[2], recs[&roots[2]].clone()).unwrap();
+        assert_eq!(r.without, BTreeSet::from([0, 1, 2]));
+        let code = storage::id::code(1, &B256::ZERO);
+        assert_eq!(r.next().unwrap(), Need::Record(code));
+    }
+
+    /// A record refused alone may be given up like one that is not to be had.
+    #[test]
+    fn a_step_goes_on_after_a_refused_record_is_given_up() {
+        let slices = [codes(100, 23), codes(50, 45)];
+        let (v, recs) = version(&slices);
+        let roots = v.code_wave();
+        let refused = |r: &mut CodeRead, id: B256| {
+            let e = r.feed(id, vec![1, 2, 3]).unwrap_err();
+            assert!(!read_over(&e), "{e:#}");
+            assert_eq!(r.next().unwrap(), Need::Record(id));
+            assert!(r.skip(id).unwrap());
+        };
+        // The first record.
+        let (h, c) = slices[1].iter().nth(20).unwrap();
+        let mut r = CodeRead::at_version(v.clone(), holder(*h));
+        refused(&mut r, roots[0]);
+        r.feed(roots[1], recs[&roots[1]].clone()).unwrap();
+        assert_eq!(r.next().unwrap(), Need::Done(Code::Inline(c.clone())));
+        // After another one was fed.
+        let mut r = CodeRead::at_version(v, holder(*h));
+        r.feed(roots[0], recs[&roots[0]].clone()).unwrap();
+        refused(&mut r, roots[1]);
+        assert_eq!(r.next().unwrap(), Need::Record(storage::id::code(1, h)));
+    }
+
     /// The version record says from which block on the slices have small codes.
     #[test]
     fn a_version_record_leads_to_its_small_codes() {
