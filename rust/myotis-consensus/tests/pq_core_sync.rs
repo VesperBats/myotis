@@ -1,4 +1,4 @@
-//! The EIP-8566 store (`pq::sync`) over objects this file builds: a synthetic beacon
+//! The EIP-8576 store (`pq::sync`) over objects this file builds: a synthetic beacon
 //! state holding attesting sets and randao mixes at the specification's generalized
 //! indices, and real leanXMSS signatures.
 //!
@@ -171,13 +171,13 @@ fn filler(gindex: u64) -> Root {
 
 #[derive(Clone)]
 struct Epoch {
-    set: AttestingSet,
+    set: AttestingSetSummary,
     members: Vec<CoreMember>,
     mix: Root,
 }
 
 impl Epoch {
-    /// `core` in rank order with balances in ETH; the orbit is disjoint from it.
+    /// `core` with balances in ETH; the orbit is disjoint from it.
     fn new(epoch: u64, core: &[(u64, u64)], orbit: &[u64]) -> Self {
         let mut members: Vec<CoreMember> = core
             .iter()
@@ -188,9 +188,9 @@ impl Epoch {
             })
             .collect();
         members.sort_by_key(|m| m.validator_index);
-        let set = AttestingSet {
+        let set = AttestingSetSummary {
             epoch,
-            core: core.iter().map(|c| c.0).collect(),
+            core_list_root: sha(&[b"core list", &epoch.to_le_bytes()]),
             orbit: orbit.to_vec(),
             orbit_candidate_count: 500,
             core_root: core_members_root(&members),
@@ -198,11 +198,16 @@ impl Epoch {
         Self { set, members, mix: sha(&[b"mix", &epoch.to_le_bytes()]) }
     }
 
+    fn core_indices(&self) -> Vec<u64> {
+        self.members.iter().map(|m| m.validator_index).collect()
+    }
+
     /// `get_beacon_committee` for each committee of the slot, one index at a time, and
     /// the positions of the core members in them.
     fn duty(&self, slot: u64) -> Vec<usize> {
         let seed = sha(&[&[1, 0, 0, 0], &self.set.epoch.to_le_bytes(), &self.mix]);
-        let mut indices = [&self.set.core[..], &self.set.orbit].concat();
+        let mut indices = self.core_indices();
+        indices.extend(&self.set.orbit);
         indices.sort();
         let n = indices.len() as u64;
         // Two committees a slot, where the specification would have one here: how the
@@ -235,11 +240,21 @@ fn shuffled_index(mut index: u64, count: u64, seed: &Root) -> u64 {
 
 /// A block whose state holds `sets`, and that state's tree.
 fn block(slot: u64, parent_root: Root, sets: &[&Epoch]) -> (LightClientCoreHeader, Tree) {
+    block_recording(slot, parent_root, sets, [0; 32])
+}
+
+/// The same with `finalized` as the root of the state's finalized checkpoint.
+fn block_recording(
+    slot: u64,
+    parent_root: Root,
+    sets: &[&Epoch],
+    finalized: Root,
+) -> (LightClientCoreHeader, Tree) {
     let hash = sha(&[b"execution", &slot.to_le_bytes()]);
     let body = Tree::new(&[(EXECUTION_BLOCK_HASH_GINDEX, hash)]);
-    let mut leaves = Vec::new();
+    let mut leaves = vec![(FINALIZED_ROOT_GINDEX, finalized)];
     for e in sets {
-        leaves.push((attesting_set_gindex(e.set.epoch), e.set.hash_tree_root()));
+        leaves.push((attesting_set_gindex(e.set.epoch), e.set.attesting_set_root()));
         leaves.push((randao_mix_gindex(e.set.epoch), e.mix));
     }
     let state = Tree::new(&leaves);
@@ -287,7 +302,7 @@ fn confirm(e: &Epoch, header: &LightClientCoreHeader) -> LightClientHeadConfirma
 fn bootstrap_for(e: &Epoch, header: &LightClientCoreHeader, state: &Tree) -> LightClientCoreBootstrap {
     LightClientCoreBootstrap {
         header: header.clone(),
-        snapshot: CoreSetSnapshot {
+        snapshot: CoreSnapshot {
             attesting_set: e.set.clone(),
             attesting_set_branch: state.branch(attesting_set_gindex(e.set.epoch)),
             core_members: e.members.clone(),
@@ -312,7 +327,7 @@ fn epoch10() -> Epoch {
 
 /// The next set: one member leaves, one joins, one gains balance, the orbit is redrawn.
 fn epoch11(e: &Epoch) -> Epoch {
-    let mut core: Vec<(u64, u64)> = e.set.core.iter().map(|i| (*i, 2048)).filter(|c| c.0 != 106).collect();
+    let mut core: Vec<(u64, u64)> = e.core_indices().iter().map(|i| (*i, 2048)).filter(|c| c.0 != 106).collect();
     core.push((104, 2048));
     core[0].1 = 1900;
     Epoch::new(11, &core, &[1, 3, 4, 6, 7, 9, 10, 12])
@@ -323,22 +338,33 @@ fn slot_with(e: &Epoch, n: usize) -> u64 {
     (1..SLOTS).map(|s| e.set.epoch * SLOTS + s).find(|s| e.duty(*s).len() >= n).unwrap()
 }
 
-fn update_to(e: &Epoch, next: &Epoch) -> LightClientCoreSetUpdate {
+fn update_to(e: &Epoch, next: &Epoch) -> LightClientCoreUpdate {
     let (header, state) = block(slot_with(e, 3), [2; 32], &[e, next]);
+    update_from(e, next, &header, &state)
+}
+
+/// The update from a given block, without finality.
+fn update_from(
+    e: &Epoch,
+    next: &Epoch,
+    header: &LightClientCoreHeader,
+    state: &Tree,
+) -> LightClientCoreUpdate {
     let before: BTreeMap<u64, &CoreMember> = e.members.iter().map(|m| (m.validator_index, m)).collect();
     let after: BTreeMap<u64, &CoreMember> = next.members.iter().map(|m| (m.validator_index, m)).collect();
-    LightClientCoreSetUpdate {
-        confirmation: confirm(e, &header),
-        attested_header: header,
+    LightClientCoreUpdate {
+        confirmation: confirm(e, header),
         attesting_set: next.set.clone(),
         attesting_set_branch: state.branch(attesting_set_gindex(next.set.epoch)),
         randao_mix: next.mix,
         randao_mix_branch: state.branch(randao_mix_gindex(next.set.epoch)),
-        delta: CoreSetDelta {
+        delta: CoreDelta {
             base_root: e.set.core_root,
             removed: before.keys().filter(|i| !after.contains_key(i)).copied().collect(),
             upserted: after.iter().filter(|(i, m)| before.get(i) != Some(m)).map(|(_, m)| (*m).clone()).collect(),
         },
+        finalized_header: LightClientCoreHeader::default(),
+        finality_branch: [[0; 32]; FINALITY_BRANCH_LEN],
     }
 }
 
@@ -384,10 +410,10 @@ mod enc {
         [&h.beacon.encode()[..], &h.execution_block_hash, h.execution_branch.as_flattened()].concat()
     }
 
-    fn set(s: &AttestingSet) -> Vec<u8> {
+    fn set(s: &AttestingSetSummary) -> Vec<u8> {
         container(vec![
             Fixed(u64s(&[s.epoch])),
-            Variable(u64s(&s.core)),
+            Fixed(s.core_list_root.to_vec()),
             Variable(u64s(&s.orbit)),
             Fixed(u64s(&[s.orbit_candidate_count])),
             Fixed(s.core_root.to_vec()),
@@ -431,20 +457,21 @@ mod enc {
         container(vec![Fixed(header(&b.header)), Variable(snapshot)])
     }
 
-    pub fn update(u: &LightClientCoreSetUpdate, core: usize) -> Vec<u8> {
+    pub fn update(u: &LightClientCoreUpdate, core: usize) -> Vec<u8> {
         let delta = container(vec![
             Fixed(u.delta.base_root.to_vec()),
             Variable(u64s(&u.delta.removed)),
             Variable(members(&u.delta.upserted)),
         ]);
         container(vec![
-            Fixed(header(&u.attested_header)),
             Variable(confirmation(&u.confirmation, core)),
             Variable(set(&u.attesting_set)),
             Fixed(u.attesting_set_branch.concat()),
             Fixed(u.randao_mix.to_vec()),
             Fixed(u.randao_mix_branch.concat()),
             Variable(delta),
+            Fixed(header(&u.finalized_header)),
+            Fixed(u.finality_branch.concat()),
         ])
     }
 }
@@ -553,7 +580,7 @@ fn votes_count_by_balance_not_by_head() {
     let duty = equal.duty(slot);
     let heavy = equal.members[duty[0]].validator_index;
     let core: Vec<(u64, u64)> =
-        equal.set.core.iter().map(|i| (*i, if *i == heavy { 2048 } else { 32 })).collect();
+        equal.core_indices().iter().map(|i| (*i, if *i == heavy { 2048 } else { 32 })).collect();
     let e = Epoch::new(10, &core, &equal.set.orbit);
     assert_eq!(e.duty(slot), duty);
     let (header, _) = block(slot, [1; 32], &[&e]);
@@ -605,25 +632,25 @@ fn votes_for_a_descendant_confirm_its_ancestor() {
 
 /// Epoch 11 also changes the fork version, so its votes verify only under its own domain.
 #[test]
-fn core_set_updates_carry_the_store_across_epochs() {
+fn core_updates_carry_the_store_across_epochs() {
     let e = epoch10();
     let next = epoch11(&e);
     let update = update_to(&e, &next);
     let bytes = enc::update(&update, 24);
-    assert_eq!(LightClientCoreSetUpdate::decode(&bytes).unwrap(), update);
+    assert_eq!(LightClientCoreUpdate::decode(&bytes).unwrap(), update);
 
     let mut store = start(&e);
-    store.process_core_set_update(LightClientCoreSetUpdate::decode(&bytes).unwrap(), NOW).unwrap();
+    store.process_core_update(LightClientCoreUpdate::decode(&bytes).unwrap(), NOW).unwrap();
     assert_eq!((store.epoch(), store.core_members()), (11, &next.members[..]));
-    assert_eq!((store.head(), store.header()), (&update.attested_header, &update.attested_header));
-    assert_eq!(store.process_core_set_update(update, NOW), Err(Refusal::WrongEpoch));
+    assert_eq!((store.head(), store.header()), (&update.confirmation.attested_header, &update.confirmation.attested_header));
+    assert_eq!(store.process_core_update(update, NOW), Err(Refusal::WrongEpoch));
 
     let (header, _) = block(slot_with(&next, 3), [3; 32], &[&next]);
     store.process_head_confirmation(&confirm(&next, &header), NOW).unwrap();
     assert_eq!(store.head(), &header);
 
-    let after = Epoch { set: AttestingSet { epoch: 12, ..next.set.clone() }, ..next.clone() };
-    store.process_core_set_update(update_to(&next, &after), NOW).unwrap();
+    let after = Epoch { set: AttestingSetSummary { epoch: 12, ..next.set.clone() }, ..next.clone() };
+    store.process_core_update(update_to(&next, &after), NOW).unwrap();
     assert_eq!(store.epoch(), 12);
 }
 
@@ -633,23 +660,28 @@ fn a_refused_update_changes_nothing() {
     let next = epoch11(&e);
     let good = update_to(&e, &next);
     let store = start(&e);
-    let refusal = |change: &dyn Fn(&mut LightClientCoreSetUpdate)| {
+    let refusal = |change: &dyn Fn(&mut LightClientCoreUpdate)| {
         let mut u = good.clone();
         change(&mut u);
         let mut s = store.clone();
-        let refusal = s.process_core_set_update(u, NOW).unwrap_err();
+        let refusal = s.process_core_update(u, NOW).unwrap_err();
         assert_eq!((s.epoch(), s.core_members(), s.head()), (10, &e.members[..], store.head()));
+        assert_eq!((s.header(), s.finalized_header()), (store.header(), store.finalized_header()));
         refusal
     };
-    assert_eq!(refusal(&|u| u.attested_header.beacon.slot += SLOTS), Refusal::WrongEpoch);
+    assert_eq!(refusal(&|u| u.confirmation.attested_header.beacon.slot += SLOTS), Refusal::WrongEpoch);
     assert_eq!(refusal(&|u| u.attesting_set.epoch += 1), Refusal::WrongEpoch);
-    assert_eq!(refusal(&|u| u.confirmation.attested_header.beacon.slot -= 1), Refusal::OtherHeader);
+    assert_eq!(refusal(&|u| u.confirmation.attested_header.beacon.proposer_index += 1), Refusal::VoteData);
+    assert_eq!(refusal(&|u| u.confirmation.attestations.clear()), Refusal::Weight);
     assert_eq!(refusal(&|u| u.delta.base_root[0] ^= 1), Refusal::OtherCore);
-    assert_eq!(refusal(&|u| u.attesting_set.core.swap(0, 1)), Refusal::AttestingSetBranch);
+    assert_eq!(refusal(&|u| u.attesting_set.core_list_root[0] ^= 1), Refusal::AttestingSetBranch);
     assert_eq!(refusal(&|u| u.randao_mix_branch[23][0] ^= 1), Refusal::RandaoMixBranch);
     assert_eq!(refusal(&|u| u.delta.removed.push(1)), Refusal::Delta);
     assert_eq!(refusal(&|u| u.delta.upserted[0].pubkey[0] ^= 1), Refusal::CoreRoot);
     assert_eq!(refusal(&|u| u.confirmation.attestations[0].signatures[0][9] ^= 1), Refusal::Signature);
+    // A header without a branch, and a branch that proves another root.
+    assert_eq!(refusal(&|u| u.finalized_header = u.confirmation.attested_header.clone()), Refusal::FinalityBranch);
+    assert_eq!(refusal(&|u| u.finality_branch[8][0] ^= 1), Refusal::FinalityBranch);
     // The signatures are checked before the work a forged delta would cause.
     assert_eq!(
         refusal(&|u| {
@@ -660,6 +692,72 @@ fn a_refused_update_changes_nothing() {
     );
 }
 
+/// The store accepted the state of its bootstrap block and of its head, so an update from
+/// either needs no votes. From any other block it does.
+#[test]
+fn an_accepted_header_needs_no_votes_to_update_the_core() {
+    let e = epoch10();
+    let next = epoch11(&e);
+    let (first, first_state) = block(80, [1; 32], &[&e, &next]);
+    let root = first.beacon.hash_tree_root();
+    let bootstrap = bootstrap_for(&e, &first, &first_state);
+    let mut store = LightClientCoreStore::bootstrap(schedule(), GVR, &root, bootstrap).unwrap();
+    let voteless = |header: &LightClientCoreHeader, state: &Tree| {
+        let mut update = update_from(&e, &next, header, state);
+        update.confirmation.attestations.clear();
+        LightClientCoreUpdate::decode(&enc::update(&update, 24)).unwrap()
+    };
+
+    let mut from_bootstrap = store.clone();
+    from_bootstrap.process_core_update(voteless(&first, &first_state), NOW).unwrap();
+    assert_eq!((from_bootstrap.epoch(), from_bootstrap.core_members()), (11, &next.members[..]));
+    assert_eq!(from_bootstrap.head(), &first);
+
+    let (head, head_state) = block(slot_with(&e, 3), [2; 32], &[&e, &next]);
+    let from_head = voteless(&head, &head_state);
+    assert_eq!(store.process_core_update(from_head.clone(), NOW), Err(Refusal::Weight));
+    store.process_head_confirmation(&confirm(&e, &head), NOW).unwrap();
+    // The same beacon block with a header the store did not accept is another header.
+    let mut other = from_head.clone();
+    other.confirmation.attested_header.execution_block_hash[0] ^= 1;
+    assert_eq!(store.process_core_update(other, NOW), Err(Refusal::ExecutionBranch));
+    store.process_core_update(from_head, NOW).unwrap();
+    assert_eq!((store.epoch(), store.header()), (11, &head));
+}
+
+#[test]
+fn updates_carry_the_recorded_finalized_header() {
+    let e = epoch10();
+    let next = epoch11(&e);
+    let slot = slot_with(&e, 3);
+    let run = |recorded: Root, finalized: &LightClientCoreHeader| {
+        let (header, state) = block_recording(slot, [2; 32], &[&e, &next], recorded);
+        let mut update = update_from(&e, &next, &header, &state);
+        update.finalized_header = finalized.clone();
+        update.finality_branch = state.branch(FINALIZED_ROOT_GINDEX);
+        let update = LightClientCoreUpdate::decode(&enc::update(&update, 24)).unwrap();
+        let mut store = start(&e);
+        store.process_core_update(update, NOW).map(|()| store.finalized_header().clone())
+    };
+    let bootstrap = start(&e).header().clone();
+    let of = |slot| block(slot, [4; 32], &[&e]).0;
+    let (older, newer) = (of(72), of(81));
+
+    // A recorded checkpoint newer than the bootstrap block moves the header, no other does.
+    assert_eq!(run(newer.beacon.hash_tree_root(), &newer).unwrap(), newer);
+    assert_eq!(run(older.beacon.hash_tree_root(), &older).unwrap(), bootstrap);
+    // Before the first finalized checkpoint the state records the zero root.
+    let empty = LightClientCoreHeader::default();
+    assert_eq!(run([0; 32], &empty).unwrap(), bootstrap);
+
+    assert_eq!(run(newer.beacon.hash_tree_root(), &empty), Err(Refusal::FinalityBranch));
+    assert_eq!(run([0; 32], &newer), Err(Refusal::FinalityBranch));
+    assert_eq!(run(newer.beacon.hash_tree_root(), &older), Err(Refusal::FinalityBranch));
+    let mut unproven = newer.clone();
+    unproven.execution_block_hash[0] ^= 1;
+    assert_eq!(run(newer.beacon.hash_tree_root(), &unproven), Err(Refusal::ExecutionBranch));
+}
+
 /// No truncation and no single changed offset byte decodes to the same object, and
 /// nothing panics.
 #[test]
@@ -667,7 +765,7 @@ fn malformed_bytes_are_refused() {
     let e = epoch10();
     let update = update_to(&e, &epoch11(&e));
     let bytes = enc::update(&update, 24);
-    let decode = LightClientCoreSetUpdate::decode;
+    let decode = LightClientCoreUpdate::decode;
     for len in (0..bytes.len()).step_by(7) {
         assert_ne!(decode(&bytes[..len]).ok().as_ref(), Some(&update), "length {len}");
     }

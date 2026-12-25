@@ -1,15 +1,17 @@
 """
-Generates `spec/` beside this file from the executable EIP-8566 specification.
+Generates `spec/` beside this file from the executable EIP-8576 specification.
 
 A test of consensus-specs, not a script: copy it to
 `tests/core/pyspec/eth_consensus_specs/test/pq/light_client/test_myotis_vectors.py` in a
-checkout of consensus-specs at 20d16ad3f497659eea08e2bbdc651d4ff443c6a2 (pull request
+checkout of consensus-specs at 0df9f5f41f02c4d12be1f6f90df56508424a44cf (pull request
 6055), generate the specs with `uv run python -m pysetup.generate_specs --all-forks`, then
 
     MYOTIS_OUT=<directory> uv run pytest --preset=mainnet --fork=pq <this file>
 
 256 validators of mixed balances, 192 in the core and 48 in the orbit: the mainnet preset
-otherwise, with real leanXMSS signatures.
+otherwise, with real leanXMSS signatures. The finalized checkpoint is written into the
+state instead of being voted for, which would take epochs of signatures; the light client
+only reads what a state records.
 """
 
 import os
@@ -79,6 +81,19 @@ def test_myotis_vectors(spec, state):
     store = spec.initialize_light_client_core_store(root, boot)
     out("bootstrap", boot)
 
+    def update_from(block, confirmation, finalized):
+        return spec.create_light_client_core_update(
+            state, block, confirmation, known[e], known[e + 1], finalized)
+
+    # Leaves the epoch from the bootstrap block: no votes, and the zero root of genesis.
+    voteless = update_from(
+        b, spec.create_empty_head_confirmation(store.header, store.attesting_set),
+        spec.SignedBeaconBlock())
+    other = spec.initialize_light_client_core_store(root, boot)
+    spec.process_core_update(other, voteless, state.slot, gvr)
+    assert spec.has_finalized_header(voteless)
+    out("update_from_bootstrap", voteless)
+
     b = apply_block(spec, state)
     good = confirm(store, b)
     on_duty = spec.get_slot_core_positions(store, b.message.slot)
@@ -96,27 +111,33 @@ def test_myotis_vectors(spec, state):
     line("fork_version", bytes(spec.compute_fork_version(spec.Epoch(e))).hex())
     line("trusted_block_root", bytes(root).hex())
 
-    def state_line(tag):
+    def state_line(tag, store):
         line(tag, int(store.attesting_set.epoch), bytes(store.attesting_set.core_root).hex(),
-             bytes(spec.hash_tree_root(store.head.beacon)).hex(), int(state.slot))
+             bytes(spec.hash_tree_root(store.head.beacon)).hex(), int(state.slot),
+             bytes(spec.hash_tree_root(store.finalized_header.beacon)).hex())
         for s in range(int(store.attesting_set.epoch) * 32, int(store.attesting_set.epoch) * 32 + 32):
             if tag == "after_bootstrap":
                 line("duty", s, ",".join(str(int(p)) for p in spec.get_slot_core_positions(store, spec.Slot(s))))
 
-    state_line("after_bootstrap")
+    state_line("after_bootstrap", store)
+    state_line("after_update_from_bootstrap", other)
+    # Epoch e - 1, because rewards need a finalized epoch that is not after the previous one.
+    state.finalized_checkpoint = spec.Checkpoint(epoch=e - 1, root=spec.hash_tree_root(b.message))
+    finalized = b
     b = apply_block(spec, state)
-    up = spec.create_light_client_core_set_update(state, b, confirm(store, b), known[e], known[e + 1])
-    spec.process_core_set_update(store, up, state.slot, gvr)
+    up = update_from(b, confirm(store, b), finalized)
+    spec.process_core_update(store, up, state.slot, gvr)
+    assert store.finalized_header == spec.block_to_light_client_core_header(finalized)
     out("update", up)
     line("delta", len(up.delta.removed), len(up.delta.upserted))
-    line("orbit", len(up.attesting_set.orbit), "core", len(up.attesting_set.core))
-    state_line("after_update")
+    line("orbit", len(up.attesting_set.orbit), "core", len(store.core_members))
+    state_line("after_update", store)
 
     next_epoch(spec, state)
     b = apply_block(spec, state)
     c = confirm(store, b)
     spec.process_head_confirmation(store, c, state.slot, gvr)
     out("confirmation_next", c)
-    state_line("after_next")
+    state_line("after_next", store)
     (OUT / "expected.txt").write_text("\n".join(lines) + "\n")
     yield "done", "meta", 1

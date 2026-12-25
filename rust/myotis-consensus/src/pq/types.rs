@@ -1,4 +1,4 @@
-//! The EIP-8566 containers a light client receives, with SSZ decoding of untrusted
+//! The EIP-8576 containers a light client receives, with SSZ decoding of untrusted
 //! bytes and the hash tree roots the checks need. Names and field orders are the
 //! specification's; see the module documentation for the exact commit.
 //!
@@ -27,10 +27,13 @@ const MIN_SEED_LOOKAHEAD: u64 = 1;
 
 const ATTESTING_SETS_GINDEX: u64 = 11_892;
 const RANDAO_MIXES_GINDEX: u64 = 360;
+/// `finalized_checkpoint.root` in the beacon state.
+pub const FINALIZED_ROOT_GINDEX: u64 = 735;
 /// The bid's `parent_block_hash` in the block body, the same node as in Gloas.
 pub const EXECUTION_BLOCK_HASH_GINDEX: u64 = 2_856;
 
 pub const EXECUTION_BRANCH_LEN: usize = gindex_depth(EXECUTION_BLOCK_HASH_GINDEX);
+pub const FINALITY_BRANCH_LEN: usize = gindex_depth(FINALIZED_ROOT_GINDEX);
 pub const ATTESTING_SET_BRANCH_LEN: usize = gindex_depth(ATTESTING_SETS_GINDEX);
 pub const RANDAO_MIX_BRANCH_LEN: usize =
     gindex_depth(RANDAO_MIXES_GINDEX) + gindex_depth(EPOCHS_PER_HISTORICAL_VECTOR);
@@ -201,35 +204,36 @@ impl CoreMember {
     }
 }
 
+/// An `AttestingSet` with its core list replaced by that list's root: the core members
+/// carry the same indices.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AttestingSet {
+pub struct AttestingSetSummary {
     pub epoch: u64,
-    /// In core rank order, not sorted.
-    pub core: Vec<u64>,
+    pub core_list_root: Root,
     pub orbit: Vec<u64>,
     pub orbit_candidate_count: u64,
     /// [`core_members_root`] of the core.
     pub core_root: Root,
 }
 
-impl AttestingSet {
+impl AttestingSetSummary {
     fn decode(data: &[u8]) -> Result<Self, SszError> {
-        let mut r = Reader::new(data, 56)?;
-        let epoch = r.u64();
-        let (core, orbit) = (r.offset()?, r.offset()?);
+        let mut r = Reader::new(data, 84)?;
         Ok(Self {
-            epoch,
-            core: index_list(&data[core..orbit])?,
-            orbit: index_list(&data[orbit..])?,
+            epoch: r.u64(),
+            core_list_root: r.root(),
+            orbit: index_list(&data[r.offset()?..])?,
             orbit_candidate_count: r.u64(),
             core_root: r.root(),
         })
     }
 
-    pub fn hash_tree_root(&self) -> Root {
+    /// `compute_attesting_set_root`: the hash tree root of the `AttestingSet` this stands
+    /// for, which is the one a state commits to.
+    pub fn attesting_set_root(&self) -> Root {
         ssz::container_root(&[
             ssz::uint64_root(self.epoch),
-            index_list_root(&self.core),
+            self.core_list_root,
             index_list_root(&self.orbit),
             ssz::uint64_root(self.orbit_candidate_count),
             self.core_root,
@@ -237,7 +241,7 @@ impl AttestingSet {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LightClientCoreHeader {
     pub beacon: BeaconBlockHeader,
     /// The `parent_block_hash` of the block's payload bid: the newest execution block
@@ -336,15 +340,15 @@ impl CompactCoreAttestation {
 /// An attesting set with its members and the randao mix that seeds its committees,
 /// proven under the state root of a block whose state holds them.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CoreSetSnapshot {
-    pub attesting_set: AttestingSet,
+pub struct CoreSnapshot {
+    pub attesting_set: AttestingSetSummary,
     pub attesting_set_branch: [Root; ATTESTING_SET_BRANCH_LEN],
     pub core_members: Vec<CoreMember>,
     pub randao_mix: Root,
     pub randao_mix_branch: [Root; RANDAO_MIX_BRANCH_LEN],
 }
 
-impl CoreSetSnapshot {
+impl CoreSnapshot {
     const FIXED_SIZE: usize = 8 + 32 * (ATTESTING_SET_BRANCH_LEN + 1 + RANDAO_MIX_BRANCH_LEN);
 
     fn decode(data: &[u8]) -> Result<Self, SszError> {
@@ -353,7 +357,7 @@ impl CoreSetSnapshot {
         let attesting_set_branch = r.branch();
         let members = r.offset()?;
         Ok(Self {
-            attesting_set: AttestingSet::decode(&data[set..members])?,
+            attesting_set: AttestingSetSummary::decode(&data[set..members])?,
             attesting_set_branch,
             core_members: core_members(&data[members..])?,
             randao_mix: r.root(),
@@ -365,7 +369,7 @@ impl CoreSetSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LightClientCoreBootstrap {
     pub header: LightClientCoreHeader,
-    pub snapshot: CoreSetSnapshot,
+    pub snapshot: CoreSnapshot,
 }
 
 impl LightClientCoreBootstrap {
@@ -373,7 +377,7 @@ impl LightClientCoreBootstrap {
         let mut r = Reader::new(data, LightClientCoreHeader::ENCODED_SIZE + 4)?;
         let header = LightClientCoreHeader::read(&mut r)?;
         let snapshot = r.offset()?;
-        Ok(Self { header, snapshot: CoreSetSnapshot::decode(&data[snapshot..])? })
+        Ok(Self { header, snapshot: CoreSnapshot::decode(&data[snapshot..])? })
     }
 }
 
@@ -425,14 +429,14 @@ fn attestations(data: &[u8]) -> Result<Vec<CompactCoreAttestation>, SszError> {
 
 /// The change from the core members with root `base_root` to the next epoch's.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CoreSetDelta {
+pub struct CoreDelta {
     pub base_root: Root,
     pub removed: Vec<u64>,
     /// Members that join, and members whose key or balance changes.
     pub upserted: Vec<CoreMember>,
 }
 
-impl CoreSetDelta {
+impl CoreDelta {
     fn decode(data: &[u8]) -> Result<Self, SszError> {
         let mut r = Reader::new(data, 40)?;
         let base_root = r.root();
@@ -445,39 +449,45 @@ impl CoreSetDelta {
     }
 }
 
-/// A confirmed block of epoch `e` whose state commits to the attesting set of `e + 1`.
+/// The attesting set of `e + 1`, proven under the state of `confirmation.attested_header`,
+/// a block of epoch `e`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LightClientCoreSetUpdate {
-    pub attested_header: LightClientCoreHeader,
+pub struct LightClientCoreUpdate {
+    /// May carry no votes when the store has accepted its header before.
     pub confirmation: LightClientHeadConfirmation,
-    pub attesting_set: AttestingSet,
+    pub attesting_set: AttestingSetSummary,
     pub attesting_set_branch: [Root; ATTESTING_SET_BRANCH_LEN],
     pub randao_mix: Root,
     pub randao_mix_branch: [Root; RANDAO_MIX_BRANCH_LEN],
-    pub delta: CoreSetDelta,
+    pub delta: CoreDelta,
+    /// The block of the finalized checkpoint the same state records. Empty without
+    /// finality, and while the recorded root is the zero root of genesis.
+    pub finalized_header: LightClientCoreHeader,
+    /// All zero when the update carries no finality.
+    pub finality_branch: [Root; FINALITY_BRANCH_LEN],
 }
 
-impl LightClientCoreSetUpdate {
+impl LightClientCoreUpdate {
     const FIXED_SIZE: usize = LightClientCoreHeader::ENCODED_SIZE
         + 12
-        + 32 * (ATTESTING_SET_BRANCH_LEN + 1 + RANDAO_MIX_BRANCH_LEN);
+        + 32 * (ATTESTING_SET_BRANCH_LEN + 1 + RANDAO_MIX_BRANCH_LEN + FINALITY_BRANCH_LEN);
 
     pub fn decode(data: &[u8]) -> Result<Self, SszError> {
         let mut r = Reader::new(data, Self::FIXED_SIZE)?;
-        let attested_header = LightClientCoreHeader::read(&mut r)?;
         let (confirmation, set) = (r.offset()?, r.offset()?);
         let attesting_set_branch = r.branch();
         let randao_mix = r.root();
         let randao_mix_branch = r.branch();
         let delta = r.offset()?;
         Ok(Self {
-            attested_header,
             confirmation: LightClientHeadConfirmation::decode(&data[confirmation..set])?,
-            attesting_set: AttestingSet::decode(&data[set..delta])?,
+            attesting_set: AttestingSetSummary::decode(&data[set..delta])?,
             attesting_set_branch,
             randao_mix,
             randao_mix_branch,
-            delta: CoreSetDelta::decode(&data[delta..])?,
+            delta: CoreDelta::decode(&data[delta..])?,
+            finalized_header: LightClientCoreHeader::read(&mut r)?,
+            finality_branch: r.branch(),
         })
     }
 }
@@ -504,7 +514,8 @@ mod tests {
 
     #[test]
     fn generalized_indices() {
-        assert_eq!((EXECUTION_BRANCH_LEN, ATTESTING_SET_BRANCH_LEN, RANDAO_MIX_BRANCH_LEN), (11, 13, 24));
+        assert_eq!((EXECUTION_BRANCH_LEN, FINALITY_BRANCH_LEN), (11, 9));
+        assert_eq!((ATTESTING_SET_BRANCH_LEN, RANDAO_MIX_BRANCH_LEN), (13, 24));
         assert_eq!(attesting_set_gindex(7), 11_893);
         // The mix that seeds epoch e is that of e - 2, and it wraps.
         let first = 360 << 16;

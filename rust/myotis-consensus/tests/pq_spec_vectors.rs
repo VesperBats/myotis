@@ -1,4 +1,4 @@
-//! Replays objects the executable EIP-8566 specification built, and compares the store
+//! Replays objects the executable EIP-8576 specification built, and compares the store
 //! with the one it reached (`rust/testdata/lc/pq/spec`, see the README there).
 
 use myotis_consensus::fork::ForkSchedule;
@@ -28,12 +28,13 @@ fn expected(tag: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// Compares the store with a line of epoch, core root, head root and slot; returns the slot.
+/// Compares the store with a line of epoch, core root, head root, slot and finalized root; returns the slot.
 fn check(store: &LightClientCoreStore, tag: &str) -> u64 {
     let line = &expected(tag)[0];
     assert_eq!(store.epoch(), line[0].parse::<u64>().unwrap(), "{tag}");
     assert_eq!(core_members_root(store.core_members()), unhex::<32>(&line[1]), "{tag}");
     assert_eq!(store.head().beacon.hash_tree_root(), unhex::<32>(&line[2]), "{tag}");
+    assert_eq!(store.finalized_header().beacon.hash_tree_root(), unhex::<32>(&line[4]), "{tag}");
     line[3].parse().unwrap()
 }
 
@@ -57,16 +58,29 @@ fn replay() {
     store.process_head_confirmation(&confirmation("confirmation.ssz"), u64::MAX).unwrap();
     check(&store, "after_bootstrap");
 
-    let update = LightClientCoreSetUpdate::decode(&read("update.ssz")).unwrap();
+    let update = LightClientCoreUpdate::decode(&read("update.ssz")).unwrap();
     let delta: Vec<usize> = expected("delta")[0].iter().map(|n| n.parse().unwrap()).collect();
     assert_eq!([update.delta.removed.len(), update.delta.upserted.len()], delta[..]);
     assert!(delta.iter().sum::<usize>() > 0, "an empty delta would test nothing");
-    store.process_core_set_update(update, u64::MAX).unwrap();
+    store.process_core_update(update, u64::MAX).unwrap();
     check(&store, "after_update");
 
     store.process_head_confirmation(&confirmation("confirmation_next.ssz"), u64::MAX).unwrap();
     let slot = check(&store, "after_next");
     assert_eq!(store.head().beacon.slot, slot);
+}
+
+/// The update that leaves the epoch of the trusted block: no votes, and a branch to the
+/// zero root that genesis records as its finalized checkpoint.
+#[test]
+fn update_from_the_bootstrap_block() {
+    let update = LightClientCoreUpdate::decode(&read("update_from_bootstrap.ssz")).unwrap();
+    assert!(update.confirmation.attestations.is_empty());
+    assert_eq!(update.finalized_header, LightClientCoreHeader::default());
+    assert_ne!(update.finality_branch, [[0; 32]; FINALITY_BRANCH_LEN]);
+    let mut store = start();
+    store.process_core_update(update, u64::MAX).unwrap();
+    check(&store, "after_update_from_bootstrap");
 }
 
 /// The members on duty in each slot are the specification's. Asked through votes with

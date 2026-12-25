@@ -1,4 +1,4 @@
-# Post-quantum light client (EIP-8566 draft)
+# Post-quantum light client (EIP-8576 draft)
 
 The leanXMSS known answers, verified by `myotis-consensus/tests/pq_xmss.rs`:
 
@@ -12,7 +12,8 @@ little-endian. `xmss_reference.hex` gives the leaf index as a separate field; it
 line describes the format.
 
 `spec/` holds the output of the executable specification, consensus-specs pull request
-6055 at the same commit, run through `make_spec_vectors.py`: a bootstrap, head
-confirmations, a core set update, the duties of an epoch, and the store the specification
+6055 at `0df9f5f41f02c4d12be1f6f90df56508424a44cf`, run through `make_spec_vectors.py`: a
+bootstrap, head confirmations, two core updates (one without votes from the bootstrap
+block, one with a finalized header), the duties of an epoch, and the store the specification
 reached after each step (`expected.txt`). `myotis-consensus/tests/pq_spec_vectors.rs`
 replays it. These are Myotis's own runs: the pull request publishes no vectors yet.

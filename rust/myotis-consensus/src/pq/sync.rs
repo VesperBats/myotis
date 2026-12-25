@@ -1,6 +1,6 @@
-//! The store of an EIP-8566 light client and its transitions, after `sync-protocol.md`
+//! The store of an EIP-8576 light client and its transitions, after `sync-protocol.md`
 //! (`initialize_light_client_core_store`, `process_head_confirmation`,
-//! `process_core_set_update`). A refused object leaves the store as it was.
+//! `process_core_update`). A refused object leaves the store as it was.
 
 use super::types::*;
 use super::xmss;
@@ -42,23 +42,25 @@ pub enum Refusal {
     /// The signers hold less than two thirds of the core weight on duty.
     Weight,
     Signature,
-    /// The update's confirmation confirms another block than the update's header.
-    OtherHeader,
+    /// The finalized header is not the block the state records, or comes without a branch.
+    FinalityBranch,
     /// A delta with a duplicate index, an index in both lists, or a removed non-member.
     Delta,
 }
 
-/// What a light client keeps. `head` and the attesting set are CONFIRMED, never final.
+/// What a light client keeps. `head` and the attesting set are CONFIRMED, never final;
+/// `finalized_header` is final only according to the state of a confirmed block.
 #[derive(Debug, Clone)]
 pub struct LightClientCoreStore {
     schedule: ForkSchedule,
     genesis_validators_root: Root,
     header: LightClientCoreHeader,
-    attesting_set: AttestingSet,
+    attesting_set: AttestingSetSummary,
     core_members: Vec<CoreMember>,
     /// Seed of the attestation committees of the attesting set's epoch.
     seed: Root,
     head: LightClientCoreHeader,
+    finalized_header: LightClientCoreHeader,
 }
 
 impl LightClientCoreStore {
@@ -92,6 +94,7 @@ impl LightClientCoreStore {
             attesting_set: snapshot.attesting_set,
             core_members: snapshot.core_members,
             head: header.clone(),
+            finalized_header: header.clone(),
             header,
         })
     }
@@ -111,6 +114,12 @@ impl LightClientCoreStore {
         &self.header
     }
 
+    /// The block of the newest finalized checkpoint that the state of an accepted block
+    /// records, and the bootstrap block before there is one.
+    pub fn finalized_header(&self) -> &LightClientCoreHeader {
+        &self.finalized_header
+    }
+
     pub fn core_members(&self) -> &[CoreMember] {
         &self.core_members
     }
@@ -122,23 +131,28 @@ impl LightClientCoreStore {
         current_slot: u64,
     ) -> Result<(), Refusal> {
         self.validate(confirmation, current_slot)?;
-        self.advance_head(&confirmation.attested_header);
+        let header = &confirmation.attested_header;
+        if header.beacon.slot > self.head.beacon.slot {
+            self.head = header.clone();
+        }
         Ok(())
     }
 
     /// Move the store from epoch `e` to `e + 1`. A client that missed `n` epochs
     /// applies `n` updates in order.
-    pub fn process_core_set_update(
+    ///
+    /// A header the store accepted before, the bootstrap block or the head, needs no
+    /// votes: its state was accepted with it.
+    pub fn process_core_update(
         &mut self,
-        update: LightClientCoreSetUpdate,
+        update: LightClientCoreUpdate,
         current_slot: u64,
     ) -> Result<(), Refusal> {
-        let header = &update.attested_header;
+        let header = &update.confirmation.attested_header;
         ensure(
             header.beacon.slot / self.schedule.slots_per_epoch() == self.epoch(),
             Refusal::WrongEpoch,
         )?;
-        ensure(update.confirmation.attested_header == *header, Refusal::OtherHeader)?;
         let next = self.epoch() + 1;
         ensure(update.attesting_set.epoch == next, Refusal::WrongEpoch)?;
         ensure(update.delta.base_root == self.attesting_set.core_root, Refusal::OtherCore)?;
@@ -149,9 +163,14 @@ impl LightClientCoreStore {
             &update.randao_mix_branch,
             &header.beacon.state_root,
         )?;
-        // Before the delta: the sender chose every byte checked so far, and only the
-        // signatures cannot be made up. Rebuilding and hashing the whole core comes after.
-        self.validate(&update.confirmation, current_slot)?;
+        check_finality(&update, &header.beacon.state_root)?;
+        // Before the delta: for a new header the sender chose every byte checked so far,
+        // and only the signatures cannot be made up. Rebuilding and hashing the whole
+        // core comes after. For an accepted header no signature stands before that work,
+        // so a caller must limit how often one peer can cause it with refused updates.
+        if *header != self.header && *header != self.head {
+            self.validate(&update.confirmation, current_slot)?;
+        }
         let members = apply_delta(&self.core_members, &update.delta)?;
         ensure(
             core_members_root(&members) == update.attesting_set.core_root,
@@ -160,15 +179,15 @@ impl LightClientCoreStore {
         self.seed = attester_seed(next, &update.randao_mix);
         self.attesting_set = update.attesting_set;
         self.core_members = members;
-        self.advance_head(&update.attested_header);
-        self.header = update.attested_header;
-        Ok(())
-    }
-
-    fn advance_head(&mut self, header: &LightClientCoreHeader) {
-        if header.beacon.slot > self.head.beacon.slot {
-            self.head = header.clone();
+        self.header = update.confirmation.attested_header;
+        if self.header.beacon.slot > self.head.beacon.slot {
+            self.head = self.header.clone();
         }
+        // An update without finality has an empty header here, at slot 0.
+        if update.finalized_header.beacon.slot > self.finalized_header.beacon.slot {
+            self.finalized_header = update.finalized_header;
+        }
+        Ok(())
     }
 
     /// `validate_head_confirmation`. The signatures come after every other check, the
@@ -237,8 +256,8 @@ impl LightClientCoreStore {
     /// shuffled attesting set, so their union is one range, whose bounds do not depend
     /// on how many committees it is cut into.
     fn on_duty(&self, slot: u64) -> Vec<bool> {
-        let set = &self.attesting_set;
-        let mut indices: Vec<u64> = set.core.iter().chain(&set.orbit).copied().collect();
+        let core = self.core_members.iter().map(|m| m.validator_index);
+        let mut indices: Vec<u64> = core.chain(self.attesting_set.orbit.iter().copied()).collect();
         indices.sort_unstable();
         let per_epoch = self.schedule.slots_per_epoch() as usize;
         let slot = (slot % self.schedule.slots_per_epoch()) as usize;
@@ -282,7 +301,7 @@ fn check_execution_branch(header: &LightClientCoreHeader) -> Result<(), Refusal>
 }
 
 fn check_set_branches(
-    set: &AttestingSet,
+    set: &AttestingSetSummary,
     set_branch: &[Root],
     randao_mix: &Root,
     randao_mix_branch: &[Root],
@@ -293,7 +312,7 @@ fn check_set_branches(
     };
     let gindex = attesting_set_gindex(set.epoch);
     ensure(
-        proven(&set.hash_tree_root(), set_branch, ATTESTING_SET_BRANCH_LEN, gindex),
+        proven(&set.attesting_set_root(), set_branch, ATTESTING_SET_BRANCH_LEN, gindex),
         Refusal::AttestingSetBranch,
     )?;
     let gindex = randao_mix_gindex(set.epoch);
@@ -301,6 +320,31 @@ fn check_set_branches(
         proven(randao_mix, randao_mix_branch, RANDAO_MIX_BRANCH_LEN, gindex),
         Refusal::RandaoMixBranch,
     )
+}
+
+/// The update's finalized header is the block of the checkpoint the attested state
+/// records, or empty. An empty header with a branch proves the zero root, recorded until
+/// the first checkpoint after genesis is final; without one it says nothing.
+fn check_finality(update: &LightClientCoreUpdate, state_root: &Root) -> Result<(), Refusal> {
+    let header = &update.finalized_header;
+    let empty = *header == LightClientCoreHeader::default();
+    if update.finality_branch == [[0; 32]; FINALITY_BRANCH_LEN] {
+        return ensure(empty, Refusal::FinalityBranch);
+    }
+    let root = if empty {
+        [0; 32]
+    } else {
+        check_execution_branch(header)?;
+        header.beacon.hash_tree_root()
+    };
+    let proven = ssz::verify_merkle_branch(
+        &root,
+        &update.finality_branch,
+        FINALITY_BRANCH_LEN,
+        FINALIZED_ROOT_GINDEX,
+        state_root,
+    );
+    ensure(proven, Refusal::FinalityBranch)
 }
 
 /// The root and slot of the voted block: the last of `chain`, or `attested` itself.
@@ -314,8 +358,8 @@ fn follow_chain(
     })
 }
 
-/// `apply_core_set_delta`: the members sorted by validator index.
-fn apply_delta(members: &[CoreMember], delta: &CoreSetDelta) -> Result<Vec<CoreMember>, Refusal> {
+/// `apply_core_delta`: the members sorted by validator index.
+fn apply_delta(members: &[CoreMember], delta: &CoreDelta) -> Result<Vec<CoreMember>, Refusal> {
     let mut current: BTreeMap<u64, &CoreMember> =
         members.iter().map(|m| (m.validator_index, m)).collect();
     // A second removal of one index finds it gone, so this refuses duplicates too.
@@ -405,7 +449,7 @@ mod tests {
         };
         let members = [member(1, 32), member(5, 32), member(9, 32)];
         let apply = |removed: &[u64], upserted: &[CoreMember]| {
-            let delta = CoreSetDelta {
+            let delta = CoreDelta {
                 base_root: [0; 32],
                 removed: removed.to_vec(),
                 upserted: upserted.to_vec(),
