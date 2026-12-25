@@ -15,12 +15,20 @@ on:
     branches: ["main"]
     paths:
       - "rust/swarm-datasets/**"
+      # The light client lc1's reader verifies with, by path.
+      - "rust/myotis-consensus/**"
+      - "rust/myotis-bls/**"
+      - "rust/Cargo.toml"
       - ".github/workflows/swarm-datasets.yml"
       - ".github/actions/rust-toolchain/**"
       - "rust/rust-toolchain.toml"
   pull_request:
     paths:
       - "rust/swarm-datasets/**"
+      # The light client lc1's reader verifies with, by path.
+      - "rust/myotis-consensus/**"
+      - "rust/myotis-bls/**"
+      - "rust/Cargo.toml"
       - ".github/workflows/swarm-datasets.yml"
       - ".github/actions/rust-toolchain/**"
       - "rust/rust-toolchain.toml"
@@ -46,7 +54,9 @@ jobs:
         with:
           workspaces: rust/swarm-datasets
       - name: Format
-        run: cargo fmt --manifest-path rust/swarm-datasets/Cargo.toml --all --check
+        # By package: `--all` would take in the engine's workspace, a path dependency,
+        # which is not formatted with rustfmt.
+        run: cargo fmt --manifest-path rust/swarm-datasets/Cargo.toml -p myotis-swarm-reader --check
       - name: Tests
         run: cargo test --locked --manifest-path rust/swarm-datasets/Cargo.toml --workspace --all-features
       - name: Clippy
@@ -55,5 +65,10 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --locked --no-deps --manifest-path rust/swarm-datasets/Cargo.toml --workspace --all-features
+      # blst's C code is compiled for wasm32, which needs clang.
+      - name: clang
+        run: |
+          command -v clang || { sudo apt-get update && sudo apt-get install -y clang; }
+          clang --version | head -1
       - name: Builds for wasm32-unknown-unknown
         run: cargo build --locked --manifest-path rust/swarm-datasets/Cargo.toml -p myotis-swarm-reader --target wasm32-unknown-unknown
