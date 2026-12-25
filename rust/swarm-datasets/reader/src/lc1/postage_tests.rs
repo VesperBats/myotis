@@ -104,7 +104,8 @@ fn a_postage_record_is_refused_under_a_later_interval_or_before_its_time() {
         .unwrap_err();
     assert!(err.is::<NotNewEnough>());
     // A clock before the attested slot.
-    assert!(v.check_postage(key, attested - 1, &proof).is_err());
+    let err = v.check_postage(key, attested - 1, &proof).unwrap_err();
+    assert!(err.is::<AfterClock>(), "{err:#}");
     // A clock at the attested slot, before the signature.
     let err = v.check_postage(key, attested, &proof).unwrap_err();
     assert!(err.is::<AfterClock>(), "{err:#}");

@@ -203,6 +203,14 @@ impl OpenVersion {
             }
         }
 
+        // The decoders read exactly this many top nodes; checked before they are indexed.
+        if let Rep::Nodes(sources) = &rep {
+            let n = if cut == Cut::Mainnet { 2 } else { 1 };
+            ensure!(
+                sources.iter().all(|(_, tops)| tops.len() == n),
+                "state1: a split bucket without its {n} top nodes"
+            );
+        }
         // The root.
         let tops: Vec<B256> = match &rep {
             Rep::Leaves(accounts) => halves(cut, b, accounts)

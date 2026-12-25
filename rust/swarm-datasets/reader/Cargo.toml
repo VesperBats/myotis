@@ -1,6 +1,7 @@
 [package]
 name = "myotis-swarm-reader"
-# Not released on its own, like ../../swarm: no version to keep in step.
+# Not released on its own, like ../../swarm: this version stays. ../Cargo.lock does hold the
+# workspace's version, through myotis-consensus, and moves with it at a release.
 version = "0.0.0"
 publish = false
 edition = "2024"

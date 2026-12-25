@@ -38,12 +38,13 @@ impl std::fmt::Display for NotNewEnough {
 
 impl std::error::Error for NotNewEnough {}
 
-/// An update signed after the reader's clock: the clock is behind (an honest update can be
-/// a slot ahead of a slow one), or the signature slot was moved. Nothing says which, so it
-/// is no proof against the source.
+/// An update attested or signed after the reader's clock: the clock is behind, or the update
+/// is forged (its signature slot is not signed). Nothing says which, so it is no proof
+/// against the source.
 #[derive(Debug)]
 pub struct AfterClock {
-    pub signature_slot: u64,
+    /// The attested or the signature slot, whichever was compared.
+    pub slot: u64,
     pub now: u64,
 }
 
@@ -51,13 +52,21 @@ impl std::fmt::Display for AfterClock {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "an update signed at slot {}, after the clock's {}",
-            self.signature_slot, self.now
+            "an update of slot {}, after the clock's {}",
+            self.slot, self.now
         )
     }
 }
 
 impl std::error::Error for AfterClock {}
+
+/// Refuses a slot after the clock's `now` ([`AfterClock`]).
+fn not_after(slot: u64, now: u64) -> Result<()> {
+    if slot > now {
+        return Err(anyhow::Error::new(AfterClock { slot, now }));
+    }
+    Ok(())
+}
 
 /// Myotis's fork schedule for `spec`.
 pub fn fork_schedule(spec: &ChainSpec) -> ForkSchedule {
@@ -219,6 +228,12 @@ pub struct Verifier {
 
 impl Verifier {
     /// Starts from `bootstrap` (SSZ), which must be the bootstrap of the block `root`.
+    ///
+    /// The caller trusts `root`, and bounds its age: a verifier walks any number of periods
+    /// from it, and the keys of a sync committee long past prove nothing once its members
+    /// have withdrawn. The engine's bound is `ws_anchor_stale` (`myotis-net`); a reader that
+    /// starts from a release's anchor needs the same. A walk that ends at a block trusted
+    /// for itself ([`Verifier::check_committee`]) does not.
     pub fn from_bootstrap(spec: &ChainSpec, root: &B256, bootstrap: &[u8]) -> Result<Self> {
         let schedule = fork_schedule(spec);
         let b = decode_bootstrap(&schedule, bootstrap)?;
@@ -518,18 +533,14 @@ impl Verifier {
 
     /// Whether a finality update attested at `attested` may be the record of epoch `e` at
     /// the clock slot `now`: attested in `e` or later ([`NotNewEnough`] if not), and not
-    /// after `now`. [`Verifier::apply_finality_of`] checks this first.
+    /// after `now` ([`AfterClock`]). [`Verifier::apply_finality_of`] checks this first.
     pub fn finality_window(&self, e: u64, now: u64, attested: u64) -> Result<()> {
         if self.spec.epoch_of(attested) < e {
             return Err(anyhow::Error::new(NotNewEnough(format!(
                 "the finality update is attested at slot {attested}, before epoch {e}"
             ))));
         }
-        ensure!(
-            attested <= now,
-            "the finality update is attested at slot {attested}, after the clock's {now}"
-        );
-        Ok(())
+        not_after(attested, now)
     }
 
     /// The attested and the signature slot a finality update names, unverified: for a
@@ -571,10 +582,7 @@ impl Verifier {
             "the optimistic record of slot {s} holds an update signed at slot {}",
             u.signature_slot
         );
-        ensure!(
-            s <= now,
-            "an optimistic update signed at slot {s}, after the clock's {now}"
-        );
+        not_after(s, now)?;
         let attested = u.attested_header.beacon.clone();
         // `signature_slot` is not signed: an old update relabelled with a newer slot would
         // pass the signature check. An honest update attests the block before `s`, more
@@ -697,13 +705,7 @@ fn signed_in_time(attested: u64, signature: u64, now: u64) -> Result<()> {
         attested < signature,
         "an update signed at slot {signature} attests slot {attested}, not an earlier one"
     );
-    if signature > now {
-        return Err(anyhow::Error::new(AfterClock {
-            signature_slot: signature,
-            now,
-        }));
-    }
-    Ok(())
+    not_after(signature, now)
 }
 
 fn decode_bootstrap(schedule: &ForkSchedule, ssz: &[u8]) -> Result<LightClientBootstrap> {
@@ -798,7 +800,10 @@ mod tests {
         assert!(o.participants * 3 >= 512 * 2);
         // Another slot's record, a clock before the signature, and a changed byte.
         assert!(v.check_optimistic(15_805_533, 15_805_540, &ssz).is_err());
-        assert!(v.check_optimistic(15_805_532, 15_805_531, &ssz).is_err());
+        let e = v
+            .check_optimistic(15_805_532, 15_805_531, &ssz)
+            .unwrap_err();
+        assert!(e.is::<AfterClock>(), "{e:#}");
         let mut bad = ssz.clone();
         bad[100] ^= 1;
         assert!(v.check_optimistic(15_805_532, 15_805_540, &bad).is_err());
