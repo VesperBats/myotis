@@ -5,9 +5,9 @@
 
 use super::account::{Account, EMPTY_CODE, EMPTY_ROOT};
 use super::build::{Entry, bucket, ref_bytes};
-use super::records::{Crown, Cut, crown_nibbles};
+use super::records::{self, Body, Bucket, Crown, Cut, crown_nibbles};
 use super::slice::{self, BucketChange, Built, HashChange};
-use super::step::{Need, VersionRead};
+use super::step::{Need, VersionRead, read_over};
 use super::testkit::{self, Synthetic, Upper, keys_under, upper};
 use super::versions::{self, CoverEntry, Version};
 use super::vread::OpenVersion;
@@ -690,4 +690,49 @@ fn a_dense_spot_reads_through_chunk_parts() {
         "no chunk in parts"
     );
     assert!(h.records.len() < 10_000, "{} records", h.records.len());
+}
+
+/// A base bucket that leaves out an account makes the honest slice that removes it fail: the
+/// read ends, instead of asking for the honest slice again and again.
+#[test]
+fn an_honest_record_refused_after_a_forged_one_ends_the_read() {
+    let keys = keys_under(&keccak256(b"forged"), 23, 8, 1);
+    let s0: State = keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (*k, account(i as u64)))
+        .collect();
+    let s1 = with(&s0, &[(keys[2], None)]);
+    let mut h = History::new(Cut::Flat, vec![s0.clone(), s1]);
+    let root = h.version(S + 1, &[(0, S + 1)]);
+    assert_eq!(
+        h.read(root, &keys[1]).unwrap().as_ref(),
+        s0.get(&keys[1]),
+        "the honest records"
+    );
+    let bucket = records::id::bucket(CHAIN, S, 0);
+    let forged = Bucket {
+        prefix: 0,
+        body: Body::Leaves(s0.into_iter().filter(|(k, _)| *k != keys[2]).collect()),
+    };
+    h.records.insert(bucket, forged.encode(Cut::Flat).unwrap());
+    let mut step = VersionRead::new(CHAIN, root, keys[1]);
+    let e = loop {
+        let Need::Record(id) = step.next().unwrap() else {
+            panic!("answered from a forged bucket");
+        };
+        if let Err(e) = step.feed(id, h.records[&id].clone()) {
+            assert_ne!(id, bucket, "the forged bucket passes its own checks");
+            break e;
+        }
+    };
+    assert!(read_over(&e), "{e:#}");
+    assert!(format!("{e:#}").contains("which is not there"), "{e:#}");
+    assert!(read_over(&step.next().unwrap_err()));
+
+    // A version record refused for itself does not end the read.
+    let mut step = VersionRead::new(CHAIN, root, keys[1]);
+    let id = versions::id::version(CHAIN, &root);
+    assert!(!read_over(&step.feed(id, vec![0; 40]).unwrap_err()));
+    step.feed(id, h.records[&id].clone()).unwrap();
 }

@@ -36,6 +36,9 @@
 //!   record from the bucket up was wrong, nor whether it was the base's crown.
 //! - In [`OpenBase`], the origin is not proved until its header is verified, so a head or a
 //!   crown part refused against it may be the origin's fault.
+//! - In a [`VersionRead`], the version record is not proved until the root is rebuilt, and
+//!   what the slices hold is proved only with it, so any record refused after the version
+//!   record may be another's fault.
 //! - In a [`SlotRead`] at a version, what the companion and the slices' section 7 say of the
 //!   contract is hashed into nothing either, so every refusal that rests on more than the
 //!   record just fed ends the step.
@@ -49,8 +52,8 @@
 //! suspect). Any other refusal concerns the record just fed, which is not kept: the caller
 //! may fetch it again elsewhere and feed that copy.
 //!
-//! Each step runs the read from its first record, so a read of n records runs it about 3n
-//! times with the caller's own `next` calls. Most reads are short (an open is two to five
+//! Each `feed` runs the read from its first record, so a read of n records runs it about n
+//! times; `next` answers from the last run until the read is done. Most reads are short (an open is two to five
 //! records, a mainnet-cut read two and up, about ten at most), so this is kept simple. The
 //! exception is a slot of a large contract at a version: a section-7 chunk and up to `D + 1`
 //! of the contract's own for each slice of the cover, so its work grows with their square.
@@ -113,10 +116,20 @@ pub fn read_over(e: &anyhow::Error) -> bool {
 #[derive(Debug, Clone, Default)]
 struct Fed {
     records: HashMap<B256, Vec<u8>>,
+    /// The record the last run stopped at, so that asking for it again needs no run.
+    want: Option<B256>,
     ended: Option<Ended>,
 }
 
 impl Fed {
+    /// What the read needs next: the record its last run stopped at, else a run.
+    fn next<T>(&self, run: impl FnOnce(&Self) -> Result<Need<T>>) -> Result<Need<T>> {
+        match self.want {
+            Some(id) => Ok(Need::Record(id)),
+            None => run(self),
+        }
+    }
+
     fn run<T>(&self, read: impl FnOnce(&mut super::read::Fetch) -> Result<T>) -> Result<Need<T>> {
         if let Some(e) = &self.ended {
             return Err(e.clone().into());
@@ -151,21 +164,26 @@ impl Fed {
             "state1: a record of {} bytes",
             payload.len()
         );
-        match next(self)? {
+        match self.next(&next)? {
             Need::Record(want) if want == id => {}
             Need::Record(want) => bail!("state1: fed record {id}, the read needs {want}"),
             Need::Done(_) => bail!("state1: fed record {id} to a finished read"),
         }
         self.records.insert(id, payload);
-        if let Err(e) = next(self) {
-            if ends(&e) {
+        match next(self) {
+            Ok(Need::Record(want)) => self.want = Some(want),
+            Ok(Need::Done(_)) => self.want = None,
+            Err(e) if ends(&e) => {
                 let ended = Ended(format!("{e:#}"));
                 self.records.clear();
+                self.want = None;
                 self.ended = Some(ended.clone());
                 return Err(ended.into());
             }
-            self.records.remove(&id);
-            return Err(e);
+            Err(e) => {
+                self.records.remove(&id);
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -188,7 +206,8 @@ impl OpenBase {
 
     /// The next record to fetch, or the opened base.
     pub fn next(&self) -> Result<Need<Base>> {
-        self.fed.run(|fetch| Base::open(self.chain, fetch))
+        self.fed
+            .next(|fed| fed.run(|fetch| Base::open(self.chain, fetch)))
     }
 
     /// The origin record, once it is fed: the block and hash whose header the caller
@@ -255,7 +274,8 @@ impl StateRead {
 
     /// The next record to fetch, or the account (`None`: proved absent).
     pub fn next(&self) -> Result<Need<Option<Account>>> {
-        read(&self.base, self.state_root, &self.key, &self.fed)
+        self.fed
+            .next(|fed| read(&self.base, self.state_root, &self.key, fed))
     }
 
     /// Hands over the payload of the record `next` asked for. Fails if it is not that
@@ -299,7 +319,8 @@ impl VersionRead {
 
     /// The next record to fetch, or the account (`None`: proved absent).
     pub fn next(&self) -> Result<Need<Option<Account>>> {
-        vread(self.chain, self.state_root, &self.key, &self.fed)
+        self.fed
+            .next(|fed| vread(self.chain, self.state_root, &self.key, fed))
     }
 
     /// The records the read will ask for whatever they hold, once the version record is
@@ -329,14 +350,18 @@ impl VersionRead {
         self.key
     }
 
-    /// Hands over the payload of the record `next` asked for, as [`StateRead::feed`] does.
+    /// Hands over the payload of the record `next` asked for. Fails if it is not that
+    /// record, or if the read refuses it. A refusal of any record after the version record
+    /// ends the step ([`read_over`]): the version record is proved only by the root check, so
+    /// its cover, its cut or its chunk counts may be at fault, or a record fed before.
     pub fn feed(&mut self, id: B256, payload: Vec<u8>) -> Result<()> {
         let (chain, root, key) = (self.chain, self.state_root, self.key);
+        let version = super::versions::id::version(chain, &root);
         self.fed.feed(
             id,
             payload,
             |fed| vread(chain, root, &key, fed),
-            |e| e.is::<RootMismatch>(),
+            |_| id != version,
         )
     }
 }
@@ -427,7 +452,8 @@ impl SlotRead {
     /// The next record to fetch, or the slot's value (zero when it holds none).
     pub fn next(&self) -> Result<Need<U256>> {
         let (at, key, account, slot) = (&self.at, &self.key, &self.account, &self.slot);
-        self.fed.run(|fetch| at.slot(key, account, slot, fetch))
+        self.fed
+            .next(|fed| fed.run(|fetch| at.slot(key, account, slot, fetch)))
     }
 
     /// Hands over the payload of the record `next` asked for. Records that do not fit
@@ -481,7 +507,7 @@ impl CodeRead {
     /// starts again with a new `CodeRead` from another source.
     pub fn next(&self) -> Result<Need<Code>> {
         self.fed
-            .run(|fetch| sread::code(self.chain, &self.account, fetch))
+            .next(|fed| fed.run(|fetch| sread::code(self.chain, &self.account, fetch)))
     }
 
     /// Hands over the payload of the code record `next` asked for. A refusal concerns that
