@@ -306,6 +306,7 @@ fn a_record_with_too_few_slots_above_it_is_refused() {
     assert_eq!(route(FIRST + 10, SLOT0 + 10).unwrap(), Route::Walk);
     // Skipped slots leave more slots than blocks, never fewer.
     assert_eq!(route(FIRST + 10, SLOT0 + 3).unwrap(), Route::Walk);
+    // One slot too few, and a slot after the trusted block's.
     for slot in [SLOT0 + 11, SLOT0 + COUNT] {
         assert!(error(route(FIRST + 10, slot)).contains("the trusted block"));
     }
@@ -328,6 +329,7 @@ fn a_closed_period_proves_its_blocks_without_a_walk() {
     let stale = Route::StaleSummaries { period: PERIOD };
     assert_eq!(trusted.route(n, &rec).unwrap(), stale);
     assert!(trusted.check_period(&rec, &period, &file).is_err());
+    assert!(error(trusted.walk(&rec)).contains("not verified by a walk"));
 
     trusted.set_summaries(summaries(root));
     let route = trusted.route(n, &rec).unwrap();

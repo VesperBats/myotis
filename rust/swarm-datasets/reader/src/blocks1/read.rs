@@ -293,15 +293,17 @@ impl Trusted {
                 });
             }
         }
-        // A slot holds at most one block, so a record whose timestamp leaves too few slots
-        // for the blocks between it and the trusted one is false: refused here, not after a
-        // walk down to it. An honest one is of the trusted block's period, as every period
-        // before it has its record out, so a walk stays within a period.
+        // Every period before the trusted block's has its record out, so only blocks of its own
+        // period are walked. A slot holds at most one block, so a record whose timestamp
+        // leaves too few slots for the blocks between it and the trusted one is false:
+        // refused here, not after a walk down to it.
         let slot = self.eras.slot_of(rec.header.timestamp)?;
         ensure!(
-            self.slot
-                .checked_sub(slot)
-                .is_some_and(|slots| self.finalized.0 - n <= slots),
+            slot / SLOTS_PER_PERIOD == self.slot / SLOTS_PER_PERIOD
+                && self
+                    .slot
+                    .checked_sub(slot)
+                    .is_some_and(|slots| self.finalized.0 - n <= slots),
             "block {n}'s record is of slot {slot}, the trusted block {} of slot {}",
             self.finalized.0,
             self.slot
@@ -336,10 +338,15 @@ impl Trusted {
     /// The next step of the walk that verifies the block of header record `rec`, from the
     /// nearest verified header above it: [`Need::Done`] once the block is tied to the trusted
     /// one (and kept), else the record to read next. It takes the record, not a hash and a
-    /// parent, so that the parent hash kept is the one the verified hash covers. Only for a
-    /// record [`Trusted::route`] answered [`Route::Walk`] for: that bounds the walk.
+    /// parent, so that the parent hash kept is the one the verified hash covers. Refused
+    /// unless [`Trusted::route`] says [`Route::Walk`] for it, which bounds the walk.
     pub fn walk(&mut self, rec: &HeaderRecord) -> Result<Need> {
         let n = rec.header.number;
+        let route = self.route(n, rec)?;
+        ensure!(
+            route == Route::Walk,
+            "block {n} is not verified by a walk: {route:?}"
+        );
         let top = self.finalized.0;
         ensure!(
             (self.first_block..=top).contains(&n),
