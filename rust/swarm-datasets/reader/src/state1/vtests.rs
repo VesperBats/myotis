@@ -6,7 +6,7 @@
 use super::account::{Account, EMPTY_CODE, EMPTY_ROOT};
 use super::build::{Entry, bucket, ref_bytes};
 use super::records::{self, Body, Bucket, Crown, Cut, crown_nibbles};
-use super::slice::{self, BucketChange, Built, HashChange};
+use super::slice::{self, BucketChange, Built, HashChange, Rules};
 use super::step::{Need, VersionRead, read_over};
 use super::testkit::{self, Synthetic, Upper, keys_under, upper};
 use super::versions::{self, CoverEntry, Version};
@@ -61,6 +61,8 @@ struct History {
     slices: BTreeMap<(u8, u64), Built>,
     /// The trie above the buckets of each state, computed once.
     uppers: Vec<Upper>,
+    /// The first block whose slices are written by the rule of issue 228.
+    reuse_from: Option<u64>,
 }
 
 impl History {
@@ -98,6 +100,7 @@ impl History {
             records,
             slices: BTreeMap::new(),
             uppers: vec![],
+            reuse_from: Some(0),
         };
         h.uppers = (0..h.states.len()).map(|n| h.compute_upper(n)).collect();
         assert_eq!(h.upper(0).root, h.base.root, "the base's root");
@@ -179,8 +182,16 @@ impl History {
                     }
                 }
             }
-            let built =
-                slice::build(CHAIN, self.cut, level, &block_hash(last), &changes, &hashes).unwrap();
+            let built = slice::build(
+                CHAIN,
+                self.cut,
+                level,
+                &block_hash(last),
+                Rules::at(last, Some(0), self.reuse_from),
+                &changes,
+                &hashes,
+            )
+            .unwrap();
             for (id, rec) in &built.records {
                 assert!(rec.len() <= 4096);
                 // Slices of one range from one start are the same bytes, whoever built them.
@@ -356,7 +367,11 @@ fn run(cut: Cut, states: Vec<State>) -> History {
 }
 
 fn run_at(cut: Cut, s: u64, states: Vec<State>) -> History {
-    let mut h = History::at(cut, s, states);
+    run_on(History::at(cut, s, states))
+}
+
+fn run_on(mut h: History) -> History {
+    let s = h.s;
     let n_max = s + h.states.len() as u64 - 1;
     // The base block's own version: an empty cover.
     let root = h.version(s, &[]);
@@ -610,6 +625,97 @@ fn an_empty_half_of_a_split_bucket_fills_up() {
     run(Cut::Mainnet, vec![s0, s1, s2]);
 }
 
+/// Issue 228: a key that comes and goes above a large subtree splits and joins the extension
+/// over it. The subtree is the same node at the same path, so a slice writes the nodes on
+/// the key's path and nothing below them.
+#[test]
+fn a_split_extension_does_not_rewrite_what_lies_below_it() {
+    // 300 accounts below one extension of 4 nibbles (depth 6 to 10) under a top node, and a
+    // key that parts from them at nibble 8.
+    let at = keccak256(b"below an extension");
+    let ground = keys_under(&at, 40, 300, 1);
+    let mut near = at;
+    near.0[4] ^= 0x80;
+    let toggled = keys_under(&near, 40, 1, 2)[0];
+    let s0: State = ground
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (*k, account(i as u64)))
+        .collect();
+    let on = with(&s0, &[(toggled, Some(account(4000)))]);
+    // Below the split while it lasts: the new parents' nodes are written, the rest is not.
+    let on_changed = with(&on, &[(ground[7], Some(account(4001)))]);
+    let off_changed = with(&s0, &[(ground[7], Some(account(4001)))]);
+    let states = vec![
+        s0.clone(),
+        on.clone(),
+        s0.clone(),
+        on,
+        on_changed,
+        off_changed,
+        s0,
+    ];
+    let h = run(Cut::Mainnet, states);
+    let below = |h: &History, last: u64| {
+        h.slices[&(0, last)]
+            .records
+            .iter()
+            .filter(|(_, r)| r[4] == versions::KIND_SLICE_NODE)
+            .count()
+    };
+    let base = h
+        .base
+        .records
+        .values()
+        .filter(|r| r[4] == super::records::KIND_NODE)
+        .count();
+    assert!(base > 16, "{base} records below the top");
+    let counts: Vec<usize> = (S + 1..=S + 6).map(|n| below(&h, n)).collect();
+    assert_eq!(counts, [3, 0, 3, 4, 0, 2], "of {base} in the base");
+
+    // The rule before wrote the subtree each time.
+    let mut old = History::new(Cut::Mainnet, h.states.clone());
+    old.reuse_from = None;
+    let counts: Vec<usize> = (S + 1..=S + 6)
+        .map(|n| {
+            old.slice(0, n);
+            below(&old, n)
+        })
+        .collect();
+    assert_eq!(counts, [20, 17, 20, 4, 17, 2]);
+}
+
+/// Random changes to a split bucket of clustered keys, whose extensions split and join at
+/// every depth: every state reads through every tiling, also where the older slices of a
+/// cover are written by the rule before issue 228.
+#[test]
+fn a_bucket_of_clustered_keys_reads_through_every_tiling() {
+    for seed in 0..3u64 {
+        let pool = testkit::clustered_keys(seed, 130);
+        let mut states: Vec<State> = vec![
+            pool[..110]
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (*k, account(i as u64)))
+                .collect(),
+        ];
+        for n in 0..6u64 {
+            let mut s = states.last().unwrap().clone();
+            for j in 0..1 + n % 3 {
+                let r = keccak256([seed, n, j].map(u64::to_be_bytes).concat());
+                let k = pool[r[0] as usize % pool.len()];
+                if r[2] % 4 == 0 || s.remove(&k).is_none() {
+                    s.insert(k, account(500 + n));
+                }
+            }
+            states.push(s);
+        }
+        let mut h = History::new(Cut::Flat, states);
+        h.reuse_from = Some(S + 3 * seed + 1);
+        run_on(h);
+    }
+}
+
 #[test]
 fn a_kind_43_version_reads_accounts_as_kind_35_does() {
     // docs/state1-storage.md: the account reader accepts kind 43 before any follower writes
@@ -629,6 +735,7 @@ fn a_kind_43_version_reads_accounts_as_kind_35_does() {
     let v43 = crate::state1::storage::StorageVersion {
         version: v35,
         m7: vec![3],
+        codes_from: None,
     }
     .encode()
     .unwrap();

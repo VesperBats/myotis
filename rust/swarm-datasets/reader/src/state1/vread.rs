@@ -67,24 +67,27 @@ pub struct OpenVersion {
     pub state_root: B256,
     pub version: Version,
     /// Section 7's chunk count of each cover entry, for a version that publishes storage
-    /// (kind 43); `None` for kind 35.
+    /// (kinds 43 and 49); `None` for kind 35.
     pub m7: Option<Vec<u32>>,
+    /// The first block whose small codes are in the slices (kind 49): each slice that ends at
+    /// it or later has section 8. A code of an earlier block has a code record, and every code
+    /// where this is `None`.
+    pub codes_from: Option<u64>,
 }
 
 impl OpenVersion {
     /// Fetches the version record of `state_root`, the root of a verified header.
     pub fn open(chain: u64, state_root: B256, fetch: &mut Fetch) -> Result<Self> {
-        // Kind 35, or kind 43 with storage, whose section-7 counts an account read ignores
+        // Kind 35, or kinds 43 and 49 with storage, whose section-7 counts an account read ignores
         // (docs/state1-storage.md, *`VersionRecord` (kind 43)*).
-        let (version, m7) = super::versions::decode_any_version(&fetch(versions::id::version(
-            chain,
-            &state_root,
-        ))?)?;
+        let rec = fetch(versions::id::version(chain, &state_root))?;
+        let (version, m7, codes_from) = super::versions::decode_any_version(&rec)?;
         Ok(Self {
             chain,
             state_root,
             version,
             m7,
+            codes_from,
         })
     }
 

@@ -1,7 +1,9 @@
 //! state1: the account state at a block, on Swarm. The reader, over the records, tries and
 //! proofs of `ethswarm-format`: accounts (`read`, at a version `vread`), storage slots and
-//! code (`sread`, at a version `svread`), step by step for a caller that fetches (`step`).
+//! code (`sread`, at a version `svread`, its small codes `codes`), step by step for a caller
+//! that fetches (`step`).
 
+pub mod codes;
 pub mod read;
 pub mod sread;
 pub mod step;
