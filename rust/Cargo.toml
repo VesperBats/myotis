@@ -98,6 +98,11 @@ exclude = ["tor-poc", "roost", "swarm", "vendor"]
 version = "0.1.25"
 rust-version = "1.99"
 
+# Debug builds only: signing in myotis-consensus's tests/pq_core_sync.rs takes about
+# 100,000 Keccak permutations a signature, half a minute of tests without this.
+[profile.dev.package.keccak]
+opt-level = 3
+
 # Release profile is workspace-owned (crate-level [profile.*] is ignored in a
 # workspace): same tuning myotis-bls always shipped with.
 [profile.release]
