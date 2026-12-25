@@ -15,7 +15,8 @@
 # path dependency, and never fetches it. Cargo decides whether a path crate is
 # fresh by file mtime, which a new checkout always moves, so every run builds ant
 # again (the git dependency came out of the cache). vendored-ant.yml checks the
-# copy against upstream; cargo-locks.yml keeps git sources out of every lock.
+# copy against upstream; cargo-locks.yml keeps git sources out of
+# rust/Cargo.lock and rust/swarm/Cargo.lock.
 #
 # Path-filtered, and `push` scoped to main as in the other Rust lanes, so a push
 # to a branch with an open PR runs once (under pull_request).

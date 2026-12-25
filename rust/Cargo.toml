@@ -70,7 +70,10 @@ members = ["myotis-addr1", "myotis-bls", "myotis-consensus", "myotis-core", "myo
 # git dependency it would make every cold build fetch it.
 # Upstream's code with its own workspace manifest (vendor/ant/Cargo.toml), built only as a
 # path dependency, never as a member: no Myotis fmt or clippy runs over it.
-exclude = ["tor-poc", "roost", "swarm", "vendor"]
+#
+# swarm-datasets (the readers of the eth2swarm datasets) is a workspace of its own: as
+# members its crates would move dependencies the shipped engine uses (alloy-primitives).
+exclude = ["tor-poc", "roost", "swarm", "swarm-datasets", "vendor"]
 
 # ONE version for every myotis-* release crate (`version.workspace = true` in each
 # member). The Gradle build is the source of truth for the release version
@@ -90,7 +93,7 @@ exclude = ["tor-poc", "roost", "swarm", "vendor"]
 # feature/swarm-addr1 branch embeds for the addr1 reader (candidate source:
 # docs/ideas/swarm-read-economics.md), so linking it will raise nothing.
 # Moving the toolchain pin (rust-toolchain.toml) does not move this line.
-# The standalone crates (roost, tor-poc, the tour's workbook) state the same
+# The standalone crates (roost, tor-poc, swarm-datasets, the tour's workbook) state the same
 # floor by hand, and cargo-locks.yml fails when one differs from this line;
 # `verifyRustVersionFloor` fails `check` when a lock update pulls in a crate
 # that needs more than it.

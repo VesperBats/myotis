@@ -112,6 +112,7 @@ updates:
       - "/rust/roost"
       - "/rust/tor-poc"
       - "/rust/swarm"
+      - "/rust/swarm-datasets"
     # /rust/swarm reaches ant through path dependencies in rust/vendor/ant (third-party
     # sources copied in verbatim, VENDORED.md there), so Dependabot needs those manifests to
     # resolve its graph and is not told to skip them. Should a PR of its own edit one,
@@ -122,6 +123,10 @@ updates:
       default-days: 7
     open-pull-requests-limit: 5
     ignore:
+      # The eth2swarm datasets' format crate, from git at a pinned commit: moved by hand,
+      # with the readers that use it (rust/swarm-datasets/reader/Cargo.toml).
+      # The alloy crates in that lock come through it, so they move with it too.
+      - dependency-name: "ethswarm-format"
       # k256 0.14 is held (owner's decision, 2026-11-14, #834, #844). Only
       # myotis-core pins k256 directly; alloy, revm, discv5 (via enr) and
       # libp2p-identity stay on 0.13, so moving myotis-core alone would ship a
