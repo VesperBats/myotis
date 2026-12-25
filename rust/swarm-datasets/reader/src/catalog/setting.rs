@@ -20,8 +20,8 @@ impl Source {
     ///
     /// What could not be applied in full is refused, never left out: a field named twice or
     /// not known, and in a given catalog a `movedTo`, an entry of a dataset, a status or a
-    /// record kind this crate does not know, and one that contradicts itself (a last block
-    /// against its status, versions whose own record its kinds lack), or a chain that has heads
+    /// record kind this crate does not know, and one that contradicts itself (as with a
+    /// last block against its status, or versions whose own record its kinds lack), or a chain that has heads
     /// and none of them live.
     pub fn parse(setting: &str) -> Result<Self> {
         let Strict(v) =
@@ -130,7 +130,7 @@ fn entry(v: &Value, e: &Entry) -> Result<()> {
         }
         // Not the other way round: a kind may be listed before its first record.
         ensure!(
-            !accounts || slots || any(&[KIND_VERSION]),
+            !accounts || storage || any(&[KIND_VERSION]),
             "account versions, but no record of one in its kinds"
         );
         if let (

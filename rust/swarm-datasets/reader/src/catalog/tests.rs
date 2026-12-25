@@ -379,6 +379,13 @@ fn a_setting_is_applied_in_full_or_refused() {
         }),
         with(&|c| c["datasets"][0] = kinds(false, &[21, 25, 35])),
         with(&|c| c["datasets"][0] = kinds(true, &[21, 25, 38, 42, 48, 49])),
+        // A base that is not extended ends where it is.
+        with(&|c| {
+            c["datasets"][0] = kinds(false, &[21, 25]);
+            c["datasets"][0]["versions"]["accounts"] = json!(false);
+            c["datasets"][0]["status"] = json!("ended");
+            c["datasets"][0]["last"] = json!(5);
+        }),
         // A kind listed before its first record.
         with(&|c| c["datasets"][0] = kinds(false, &[21, 25, 35, 38, 42, 43])),
         with(&|c| {
@@ -389,7 +396,7 @@ fn a_setting_is_applied_in_full_or_refused() {
     for s in &ok {
         assert!(Source::parse(s).is_ok(), "{s}");
     }
-    let no: [String; 34] = [
+    let no: [String; 35] = [
         String::new(),
         "[]".into(),
         "{}".into(),
@@ -427,6 +434,7 @@ fn a_setting_is_applied_in_full_or_refused() {
         with(&|c| c["datasets"][0] = kinds(false, &[21, 25, 38, 42])),
         with(&|c| c["datasets"][0] = kinds(true, &[21, 25, 38, 43])),
         with(&|c| c["datasets"][0] = kinds(true, &[21, 25, 42, 43])),
+        with(&|c| c["datasets"][0] = kinds(false, &[21, 25, 38, 42, 43])),
         with(&|c| c["datasets"][0] = kinds(true, &[21, 25, 38, 49])),
         with(&|c| {
             c["datasets"][0] = kinds(false, &[21, 25]);
