@@ -350,6 +350,11 @@ fn a_setting_is_applied_in_full_or_refused() {
         }
         entry("state1", 1, "live", json!({"base": 5, "versions": v}))
     };
+    let kinds = |storage: bool, kinds: &[u64]| {
+        let mut e = state(json!({"storage": storage}));
+        e["kinds"] = json!(kinds);
+        e
+    };
     assert_eq!(Source::parse(r#"{"off": true}"#).unwrap(), Source::Off);
     let feed = json!({"feed": hex_of(A)}).to_string();
     assert_eq!(Source::parse(&feed).unwrap(), Source::Feed(A));
@@ -365,7 +370,16 @@ fn a_setting_is_applied_in_full_or_refused() {
     assert_eq!(c, parse(DEFAULT_FILE).unwrap());
     assert!(Source::parse(&with(&|c| c["datasets"][0] = range(json!({"last": null})))).is_ok());
     assert!(Source::parse(&with(&|c| c["datasets"][0] = state(json!({})))).is_ok());
-    let no: [String; 28] = [
+    // A head that is being replaced, slots without code, accounts alone.
+    let ok = [
+        with(&|c| c["datasets"][0]["status"] = json!("retiring")),
+        with(&|c| c["datasets"][0] = kinds(true, &[21, 25, 38, 43])),
+        with(&|c| c["datasets"][0] = kinds(false, &[21, 25, 35])),
+    ];
+    for s in &ok {
+        assert!(Source::parse(s).is_ok(), "{s}");
+    }
+    let no: [String; 29] = [
         String::new(),
         "[]".into(),
         "{}".into(),
@@ -396,13 +410,11 @@ fn a_setting_is_applied_in_full_or_refused() {
             c["datasets"][0]["last"] = json!(6);
         }),
         r#"{"off": true} {}"#.into(),
-        // Entries that would never be used, or not for what they say.
-        with(&|c| c["datasets"][0]["status"] = json!("retiring")),
+        // Versions that the entry's kinds, or its own fields, deny.
         with(&|c| c["datasets"][0] = state(json!({"accounts": false}))),
-        with(&|c| {
-            c["datasets"][0] = state(json!({}));
-            c["datasets"][0]["kinds"] = json!([21, 22, 23, 24, 25, 26, 35, 38]);
-        }),
+        with(&|c| c["datasets"][0] = kinds(true, &[21, 25, 43])),
+        with(&|c| c["datasets"][0] = kinds(true, &[21, 25, 35, 38, 42])),
+        with(&|c| c["datasets"][0] = kinds(false, &[21, 25, 38, 42])),
     ];
     for s in &no {
         assert!(Source::parse(s).is_err(), "{s}");
@@ -555,6 +567,15 @@ fn a_base_of_accounts_only_answers_for_no_storage() {
     let v = View::new(&c, 1, T);
     assert_eq!(owner(v.state(61, Part::Storage)), Some(60));
     assert_eq!(owner(v.block(6)), Some(1));
+    // Before one that says where it ended, only by a range of its own.
+    let open = entry("blocks1", 1, "ended", json!({"first": 0, "last": null}));
+    let closed = entry("blocks1", 2, "retiring", json!({"first": 200, "last": 300}));
+    let c = catalog(&[open, closed]);
+    let block = |n| owner(View::new(&c, 1, T).block(n));
+    assert_eq!(
+        (block(199), block(250), block(301)),
+        (Some(1), Some(2), Some(1))
+    );
     // A slot needs no code record, and code no companion.
     assert_eq!(owner(v.state(60, Part::Code)), None);
 }

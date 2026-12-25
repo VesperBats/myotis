@@ -78,34 +78,36 @@ impl<'a> View<'a> {
             || self.catalog.skipped.iter().any(|s| s.starts_with(&skipped))
     }
 
-    /// The blocks1 entry that holds block `n`.
+    /// The blocks1 entry that holds block `n`. One that is not live and does not say where it
+    /// ended comes after all others.
     pub fn block(&self, n: u64) -> Option<&'a Entry> {
-        self.entries(Dataset::Blocks1)
-            .into_iter()
-            .find(|e| match e.coverage {
-                Coverage::Blocks { first, last } => first <= n && reaches(last, n),
-                _ => false,
-            })
+        let list = self.entries(Dataset::Blocks1);
+        let holds = |e: &&Entry| match e.coverage {
+            Coverage::Blocks { first, last } => first <= n && last.is_none_or(|l| n <= l),
+            _ => false,
+        };
+        let mut fit = list.into_iter().filter(holds);
+        let first = fit.next()?;
+        if !open_end(first) {
+            return Some(first);
+        }
+        fit.find(|e| !open_end(e)).or(Some(first))
     }
 
     /// The state1 entry for `part` of the state at block `n`: the one with the newest base at
     /// or below `n` that has it. A live entry may not have reached `n` yet: only its version
     /// record says. One that is not live and does not say where it ended comes after all others.
     pub fn state(&self, n: u64, part: Part) -> Option<&'a Entry> {
-        let fits = |e: &Entry, open: bool| match e.coverage {
+        let after = |e: &Entry, last: Option<u64>| last.is_none_or(|l| n <= l) && follows(e, part);
+        let fits = |e: &Entry| match e.coverage {
             Coverage::State { base, last, .. } => {
-                let after = || {
-                    n > base
-                        && reaches(last, n)
-                        && (open || last.is_some() || e.status == Status::Live)
-                        && follows(e, part)
-                };
-                has(e, part) && (n == base || after())
+                has(e, part) && (n == base || (n > base && after(e, last)))
             }
             _ => false,
         };
-        self.newest_base(|e| fits(e, false))
-            .or_else(|| self.newest_base(|e| fits(e, true)))
+        let at_base = |e: &Entry| matches!(e.coverage, Coverage::State { base, .. } if base == n);
+        self.newest_base(|e| fits(e) && (at_base(e) || !open_end(e)))
+            .or_else(|| self.newest_base(fits))
     }
 
     /// The state1 entry for `part` of the newest state: the live one with the newest base,
@@ -141,9 +143,13 @@ impl<'a> View<'a> {
     }
 }
 
-/// Whether an entry whose last block is `last` has block `n`, above its first.
-fn reaches(last: Option<u64>, n: u64) -> bool {
-    last.is_none_or(|l| n <= l)
+/// Whether an entry no longer grows and does not say where it ended.
+fn open_end(e: &Entry) -> bool {
+    e.status != Status::Live
+        && matches!(
+            e.coverage,
+            Coverage::Blocks { last: None, .. } | Coverage::State { last: None, .. }
+        )
 }
 
 /// Whether a state1 entry has records of `part` at all: a base may be the accounts' only. A

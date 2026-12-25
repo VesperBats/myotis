@@ -3,6 +3,7 @@
 //! is a mistake of whoever wrote it.
 
 use crate::alloy_primitives::{Address, hex};
+use crate::state1::versions;
 use anyhow::{Context, Result, bail, ensure};
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
@@ -19,8 +20,8 @@ impl Source {
     ///
     /// What could not be applied in full is refused, never left out: a field named twice or
     /// not known, and in a given catalog a `movedTo`, an entry of a dataset, a status or a
-    /// record kind this crate does not know, and one that contradicts itself: such an entry
-    /// would never be used.
+    /// record kind this crate does not know, and one that contradicts itself: a last
+    /// block against its status, or versions against its kinds.
     pub fn parse(setting: &str) -> Result<Self> {
         let Strict(v) =
             serde_json::from_str(setting).context("the catalog setting cannot be read")?;
@@ -100,18 +101,22 @@ fn entry(v: &Value, e: &Entry) -> Result<()> {
     if let Coverage::State {
         accounts, storage, ..
     } = e.coverage
-        && storage
     {
-        ensure!(accounts, "storage versions without the accounts'");
+        use versions::{KIND_CODES_VERSION, KIND_STORAGE_VERSION, KIND_VERSION};
+        let any = |kinds: &[u8]| kinds.iter().any(|k| e.kinds.contains(&u64::from(*k)));
         ensure!(
-            has(e, Part::Storage) && has(e, Part::Code),
-            "storage versions, but no storage and code among its kinds"
+            accounts || !storage,
+            "storage versions without the accounts'"
+        );
+        ensure!(
+            !accounts || any(&[KIND_VERSION, KIND_STORAGE_VERSION, KIND_CODES_VERSION]),
+            "versions, but no version record among its kinds"
+        );
+        ensure!(
+            !storage || (has(e, Part::Storage) && any(&[KIND_STORAGE_VERSION, KIND_CODES_VERSION])),
+            "storage versions, but no storage among its kinds"
         );
     }
-    ensure!(
-        e.dataset != Dataset::Head || e.status == Status::Live,
-        "a head that is not live"
-    );
     let unknown = unknown_kinds(e);
     ensure!(unknown.is_empty(), "unknown record kinds {unknown:?}");
     Ok(())
