@@ -1,0 +1,7 @@
+# The readers of the eth2swarm datasets (https://github.com/VesperBats/eth2swarm), for Myotis
+# and for third-party apps. A workspace of its own, not members of ../Cargo.toml's: there they
+# would move dependencies the shipped engine uses (alloy-primitives among them). The engine
+# does not link them.
+[workspace]
+resolver = "3"
+members = ["reader"]

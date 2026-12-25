@@ -1,0 +1,26 @@
+[package]
+name = "myotis-swarm-reader"
+# Not released on its own, like ../../swarm: no version to keep in step.
+version = "0.0.0"
+publish = false
+edition = "2024"
+rust-version = "1.99"
+description = "Readers of the eth2swarm datasets blocks1, tx1 and addr1, without I/O: which record to fetch next, and what a fetched one proves"
+license = "Apache-2.0"
+
+[dependencies]
+# The datasets' format, which never depends on Myotis: records, Swarm hashing, chain table.
+# From git, pinned to a commit: both repositories are the owner's (owner's decision,
+# 2026-12-25; .github/workflows/cargo-locks.yml allows this one source in this one lock).
+# Bump it in a reviewed PR.
+ethswarm-format = { git = "https://github.com/VesperBats/eth2swarm", rev = "7d8f4ee058d7c32a9f3c1ba4b5c68d23c3b47965" }
+# No `std`: it would bring getrandom, which has no source of randomness in a wasm module
+# that imports nothing (and verifying needs none).
+alloy-primitives = { version = "1.7.3", default-features = false, features = ["k256"] }
+alloy-consensus = { version = "2.7.0", default-features = false, features = ["k256"] }
+alloy-rlp = { version = "0.3.17", default-features = false }
+anyhow = "1.0.104"
+
+[features]
+# serde for the addr1 head record, for a caller that saves it.
+serde = ["ethswarm-format/serde"]
