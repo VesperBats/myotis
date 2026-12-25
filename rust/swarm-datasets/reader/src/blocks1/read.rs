@@ -289,15 +289,22 @@ impl Trusted {
                 });
             }
         }
+        // Every period before the trusted block's has its record out, so only blocks of its own
+        // period are walked, and a slot holds at most one block. A record further down whose
+        // timestamp says otherwise is refused here, not after a walk down to it.
+        ensure!(
+            self.finalized.0 - n < SLOTS_PER_PERIOD,
+            "block {n}'s record puts it in the period of block {}, which is too far above it",
+            self.finalized.0
+        );
         Ok(Route::Walk)
     }
 
-    /// Checks block `n` (header record `rec`, hash `hash`) through its period record `period`
-    /// and the leaf of its proofs file [`Route::Period`] named.
+    /// Checks the block of header record `rec` through its period record `period` and the leaf
+    /// of its proofs file [`Route::Period`] named.
     pub fn check_period(
         &self,
         rec: &HeaderRecord,
-        hash: &B256,
         period: &PeriodRecord,
         leaf: &[u8],
     ) -> Result<()> {
@@ -309,7 +316,7 @@ impl Trusted {
             anyhow::bail!("block {n} is not verified by its period record");
         };
         let root = &self.block_summary_roots[(p - self.eras.capella_period) as usize];
-        check_entry(&self.eras, period, leaf, n, hash, slot, root)
+        check_entry(&self.eras, period, leaf, n, &rec.hash(), slot, root)
     }
 
     fn keep(&mut self, n: u64, hash: B256, parent: B256) {
@@ -317,10 +324,12 @@ impl Trusted {
         self.evict(n);
     }
 
-    /// The next step of the walk that verifies block `n` (its header record hashes to `want`
-    /// and names `parent`), from the nearest verified header above it: [`Need::Done`] once `n`
-    /// is tied to the trusted block (and kept), else the record to read next.
-    pub fn walk(&mut self, n: u64, want: B256, parent: B256) -> Result<Need> {
+    /// The next step of the walk that verifies the block of header record `rec`, from the
+    /// nearest verified header above it: [`Need::Done`] once the block is tied to the trusted
+    /// one (and kept), else the record to read next. It takes the record, not a hash and a
+    /// parent, so that the parent hash kept is the one the verified hash covers.
+    pub fn walk(&mut self, rec: &HeaderRecord) -> Result<Need> {
+        let (n, want) = (rec.header.number, rec.hash());
         let top = self.finalized.0;
         ensure!(
             (self.first_block..=top).contains(&n),
@@ -349,7 +358,7 @@ impl Trusted {
             "block {n}: header record hashes to {want}, the chain from the finalized block \
              says {chain}"
         );
-        self.keep(n, want, parent);
+        self.keep(n, want, rec.header.parent_hash);
         Ok(Need::Done)
     }
 
@@ -375,6 +384,11 @@ impl Trusted {
     pub fn feed_group(&mut self, g: u64, record: &GroupRecord, file: &[u8]) -> Result<()> {
         let headers = group_headers(g, record, file)?;
         let (last, last_hash) = headers.last().context("an empty group file")?;
+        ensure!(
+            last.number / GROUP_BLOCKS == g && (last.number + 1).is_multiple_of(GROUP_BLOCKS),
+            "group {g} ends at block {}",
+            last.number
+        );
         if self.stale_step(last.number) {
             return Ok(());
         }

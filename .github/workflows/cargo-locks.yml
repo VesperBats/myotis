@@ -22,7 +22,8 @@
 # else in CI builds (tor-poc's lock once drifted for nine days after 4a72430a,
 # before any build was locked).
 #
-# `cargo update --workspace --locked` resolves against the registry INDEX only:
+# `cargo update --workspace --locked` resolves against the registry INDEX only
+# (for rust/swarm-datasets it also fetches eth2swarm, its one git source):
 # no crate is downloaded, nothing is compiled, and it exits non-zero with
 # "the lock file … needs to be updated but --locked was passed" for a missing
 # edge, a missing package or a wrong version. (`cargo metadata --locked` would

@@ -4,7 +4,7 @@
 //! block (blocks1), which this module does not do.
 
 use crate::alloy_primitives::B256;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 use super::layout::{
     TxBucketBody, TxBucketRecord, TxRecord, TxSliceRecord, decode_page, fingerprint, pages_file,
@@ -116,8 +116,9 @@ pub fn paged_candidates(
     let mut records = Vec::new();
     for page in chunks {
         let recs = decode_page(page, slice.first_block, slice.last_block())?;
+        let first = recs.first().context("an empty bucket page")?;
         ensure!(
-            records.last().is_none_or(|prev| prev < &recs[0]),
+            records.last().is_none_or(|prev| prev < first),
             "pages not in bucket order across a page boundary"
         );
         records.extend(recs);
@@ -163,7 +164,8 @@ pub fn find(
         slice.bucket_count
     );
     let k = bucket(slice, t) as usize;
-    match bucket_candidates(slice, &buckets[k], t)? {
+    let payload = buckets.get(k).context("a slice without buckets")?;
+    match bucket_candidates(slice, payload, t)? {
         BucketHit::Candidates(c) => Ok(c),
         BucketHit::Paged {
             count,

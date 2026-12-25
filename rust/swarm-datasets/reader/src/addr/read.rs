@@ -30,7 +30,7 @@ pub fn slices(head: &HeadRecord) -> Vec<SliceId> {
 }
 
 /// Head update `n` of an index whose origin is `origin`: it announces `N0 + n` units and the
-/// origin's start.
+/// origin's start, and update 0 is the origin itself (the origin is a copy of it).
 pub fn head(origin: &HeadRecord, n: u64, payload: &[u8]) -> Result<HeadRecord> {
     let head = HeadRecord::decode(payload)?;
     ensure!(
@@ -44,6 +44,10 @@ pub fn head(origin: &HeadRecord, n: u64, payload: &[u8]) -> Result<HeadRecord> {
         "head update {n} starts at block {}, the origin at {}",
         head.first_block(),
         origin.first_block()
+    );
+    ensure!(
+        n > 0 || head == *origin,
+        "head update 0 differs from the origin"
     );
     Ok(head)
 }
@@ -156,7 +160,7 @@ pub fn page(
     a: &Address,
 ) -> Result<(Ordering, Vec<AddressRecord>)> {
     let records = decode_bucket_page(page, slice.first_block, slice.last_block())?;
-    let first = records[0].fp;
+    let first = records.first().context("an empty bucket page")?.fp;
     Ok((
         first.cmp(&fingerprint(&address_hash(a))),
         records_of(records, &address_hash(a)),
@@ -183,8 +187,8 @@ pub fn spill_pages(
     let upper = spill_page(slice, upper, upper_last)?;
     spill_pages_follow(
         spill_page_content(&lower),
-        *lower.last().expect("a spill page has entries"),
-        upper[0],
+        *lower.last().context("an empty spill page")?,
+        *upper.first().context("an empty spill page")?,
         adjacent,
     )
 }
@@ -238,6 +242,13 @@ mod tests {
         };
         assert!(head(&o, 2, &moved.encode()).is_err());
         assert!(head(&o, u64::MAX, &h.encode()).is_err());
+        // Update 0 is the origin, all of it.
+        assert_eq!(head(&o, 0, &o.encode()).unwrap(), o);
+        let other = HeadRecord {
+            last_block_hash: B256::repeat_byte(0x77),
+            ..o.clone()
+        };
+        assert!(head(&o, 0, &other.encode()).is_err());
     }
 
     fn descriptor(level: u8, index: u32, first_block: u64, bucket_count: u32) -> SliceRecord {

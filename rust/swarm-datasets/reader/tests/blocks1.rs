@@ -99,7 +99,7 @@ impl Store {
         assert_eq!(trusted.route(n, &rec)?, Route::Walk);
         let mut reads = Vec::new();
         loop {
-            let need = trusted.walk(n, hash, rec.header.parent_hash)?;
+            let need = trusted.walk(&rec)?;
             match need {
                 Need::Done => return Ok((hash, reads)),
                 Need::Group(g) => {
@@ -276,6 +276,33 @@ fn a_group_file_must_be_the_chain_below_the_walk() {
 }
 
 #[test]
+fn a_group_nobody_asked_for_is_refused() {
+    let store = Store::new();
+    let mut trusted = store.trusted(TOP, false);
+    let g = TOP / GROUP_BLOCKS - 1;
+    let (rec, file) = &store.groups[&g];
+    let rec = GroupRecord::decode(rec, g).unwrap();
+    let e = error(trusted.feed_group(g - 1, &rec, file));
+    assert!(e.contains("ends at block"), "{e}");
+}
+
+#[test]
+fn a_walk_is_never_longer_than_a_period() {
+    // A record far below the trusted block whose timestamp claims the trusted block's period.
+    let store = Store::new();
+    let eras = BeaconEras::mainnet();
+    let first = TOP - 2 * SLOTS_PER_PERIOD;
+    let top = &store.headers[&TOP];
+    let trusted = Trusted::new(eras, (TOP, store.hash(TOP)), top, false, first).unwrap();
+    let route = |n: u64| {
+        let rec = HeaderRecord::decode(&record(&header(n, SLOT0, B256::ZERO)), n).unwrap();
+        trusted.route(n, &rec)
+    };
+    assert_eq!(route(TOP - SLOTS_PER_PERIOD + 1).unwrap(), Route::Walk);
+    assert!(error(route(TOP - SLOTS_PER_PERIOD)).contains("too far above"));
+}
+
+#[test]
 fn a_closed_period_proves_its_blocks_without_a_walk() {
     let store = Store::new();
     let (file, root) = store.proofs();
@@ -287,11 +314,11 @@ fn a_closed_period_proves_its_blocks_without_a_walk() {
 
     let mut trusted = store.trusted(TOP, true);
     let n = FIRST + 77;
-    let (rec, hash) = header_record(trusted.eras(), n, &store.headers[&n]).unwrap();
+    let (rec, _) = header_record(trusted.eras(), n, &store.headers[&n]).unwrap();
     // The record is out, but these summaries do not list the period yet.
     let stale = Route::StaleSummaries { period: PERIOD };
     assert_eq!(trusted.route(n, &rec).unwrap(), stale);
-    assert!(trusted.check_period(&rec, &hash, &period, &file).is_err());
+    assert!(trusted.check_period(&rec, &period, &file).is_err());
 
     trusted.set_summaries(summaries(root));
     let route = trusted.route(n, &rec).unwrap();
@@ -299,18 +326,20 @@ fn a_closed_period_proves_its_blocks_without_a_walk() {
         panic!("{route:?}");
     };
     assert_eq!((slot, at), (SLOT0 + 77, 19));
-    let ok = trusted.check_period(&rec, &hash, &period, leaf(&file, at));
+    let ok = trusted.check_period(&rec, &period, leaf(&file, at));
     ok.unwrap();
 
-    // Another block's leaf, a cut leaf, another hash and another summary root are refused.
+    // Another block's leaf, a cut leaf, another header and another summary root are refused.
     for bad in [leaf(&file, 18), &leaf(&file, at)[..1024]] {
-        assert!(trusted.check_period(&rec, &hash, &period, bad).is_err());
+        assert!(trusted.check_period(&rec, &period, bad).is_err());
     }
     let wrong = B256::repeat_byte(9);
-    let r = trusted.check_period(&rec, &wrong, &period, leaf(&file, at));
+    let forged = record(&header(n, SLOT0 + 77, wrong));
+    let forged = HeaderRecord::decode(&forged, n).unwrap();
+    let r = trusted.check_period(&forged, &period, leaf(&file, at));
     assert!(r.is_err());
     trusted.set_summaries(summaries(wrong));
-    let r = trusted.check_period(&rec, &hash, &period, leaf(&file, at));
+    let r = trusted.check_period(&rec, &period, leaf(&file, at));
     assert!(r.is_err());
 }
 
