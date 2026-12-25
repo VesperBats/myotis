@@ -370,16 +370,23 @@ fn a_setting_is_applied_in_full_or_refused() {
     assert_eq!(c, parse(DEFAULT_FILE).unwrap());
     assert!(Source::parse(&with(&|c| c["datasets"][0] = range(json!({"last": null})))).is_ok());
     assert!(Source::parse(&with(&|c| c["datasets"][0] = state(json!({})))).is_ok());
-    // A head that is being replaced, slots without code, accounts alone.
+    // A head that is being replaced, the accounts alone, a base without versions.
     let ok = [
-        with(&|c| c["datasets"][0]["status"] = json!("retiring")),
-        with(&|c| c["datasets"][0] = kinds(true, &[21, 25, 38, 43])),
+        with(&|c| {
+            let mut old = c["datasets"][0].clone();
+            old["status"] = json!("retiring");
+            c["datasets"].as_array_mut().unwrap().push(old);
+        }),
         with(&|c| c["datasets"][0] = kinds(false, &[21, 25, 35])),
+        with(&|c| {
+            c["datasets"][0] = kinds(false, &[21, 25, 38, 42]);
+            c["datasets"][0]["versions"]["accounts"] = json!(false);
+        }),
     ];
     for s in &ok {
         assert!(Source::parse(s).is_ok(), "{s}");
     }
-    let no: [String; 29] = [
+    let no: [String; 33] = [
         String::new(),
         "[]".into(),
         "{}".into(),
@@ -415,6 +422,13 @@ fn a_setting_is_applied_in_full_or_refused() {
         with(&|c| c["datasets"][0] = kinds(true, &[21, 25, 43])),
         with(&|c| c["datasets"][0] = kinds(true, &[21, 25, 35, 38, 42])),
         with(&|c| c["datasets"][0] = kinds(false, &[21, 25, 38, 42])),
+        with(&|c| c["datasets"][0] = kinds(true, &[21, 25, 38, 43])),
+        with(&|c| c["datasets"][0] = kinds(false, &[21, 25, 35, 43])),
+        with(&|c| {
+            c["datasets"][0] = kinds(false, &[21, 25, 35]);
+            c["datasets"][0]["versions"]["accounts"] = json!(false);
+        }),
+        with(&|c| c["datasets"][0]["status"] = json!("retiring")),
     ];
     for s in &no {
         assert!(Source::parse(s).is_err(), "{s}");

@@ -21,7 +21,8 @@ impl Source {
     /// What could not be applied in full is refused, never left out: a field named twice or
     /// not known, and in a given catalog a `movedTo`, an entry of a dataset, a status or a
     /// record kind this crate does not know, and one that contradicts itself: a last
-    /// block against its status, or versions against its kinds.
+    /// block against its status, or versions against its kinds; and a chain with no live head
+    /// among its heads.
     pub fn parse(setting: &str) -> Result<Self> {
         let Strict(v) =
             serde_json::from_str(setting).context("the catalog setting cannot be read")?;
@@ -68,6 +69,17 @@ fn given(v: &Value) -> Result<super::Catalog> {
     for (i, (v, e)) in list.iter().zip(&c.entries).enumerate() {
         entry(v, e).with_context(|| format!("dataset {i} ({})", e.dataset.name()))?;
     }
+    // An old head beside the new one is fine; alone it would never be read.
+    let heads = |live: bool| {
+        let all = c.entries.iter().filter(|e| e.dataset == Dataset::Head);
+        all.filter(move |e| !live || e.status == Status::Live)
+            .map(|e| e.chain)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    ensure!(
+        heads(false) == heads(true),
+        "a chain whose head is not live"
+    );
     Ok(c)
 }
 
@@ -104,18 +116,25 @@ fn entry(v: &Value, e: &Entry) -> Result<()> {
     {
         use versions::{KIND_CODES_VERSION, KIND_STORAGE_VERSION, KIND_VERSION};
         let any = |kinds: &[u8]| kinds.iter().any(|k| e.kinds.contains(&u64::from(*k)));
-        ensure!(
-            accounts || !storage,
-            "storage versions without the accounts'"
-        );
-        ensure!(
-            !accounts || any(&[KIND_VERSION, KIND_STORAGE_VERSION, KIND_CODES_VERSION]),
-            "versions, but no version record among its kinds"
-        );
-        ensure!(
-            !storage || (has(e, Part::Storage) && any(&[KIND_STORAGE_VERSION, KIND_CODES_VERSION])),
-            "storage versions, but no storage among its kinds"
-        );
+        let slots = any(&[KIND_STORAGE_VERSION, KIND_CODES_VERSION]);
+        if storage {
+            ensure!(accounts, "storage versions without the accounts'");
+            ensure!(slots, "storage versions, but no record of one in its kinds");
+            // With the storage every code has its record too.
+            ensure!(
+                has(e, Part::Storage) && has(e, Part::Code),
+                "storage versions, but not both storage and code in its kinds"
+            );
+        } else {
+            ensure!(
+                !slots,
+                "no storage versions, but a record of one in its kinds"
+            );
+            ensure!(
+                accounts == any(&[KIND_VERSION]),
+                "account versions and their record in its kinds do not go together"
+            );
+        }
     }
     let unknown = unknown_kinds(e);
     ensure!(unknown.is_empty(), "unknown record kinds {unknown:?}");
