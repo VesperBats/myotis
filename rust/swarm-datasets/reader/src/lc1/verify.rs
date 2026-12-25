@@ -233,7 +233,8 @@ impl Verifier {
     /// from it, and the keys of a sync committee long past prove nothing once its members
     /// have withdrawn. The engine's bound is `ws_anchor_stale` (`myotis-net`); a reader that
     /// starts from a release's anchor needs the same. A walk that ends at a block trusted
-    /// for itself ([`Verifier::check_committee`]) does not.
+    /// for itself ([`Verifier::check_committee`]) proves the committee it ends at without
+    /// the bound, and nothing it passed on the way.
     pub fn from_bootstrap(spec: &ChainSpec, root: &B256, bootstrap: &[u8]) -> Result<Self> {
         let schedule = fork_schedule(spec);
         let b = decode_bootstrap(&schedule, bootstrap)?;
@@ -653,6 +654,11 @@ impl Verifier {
     /// the update of the period before (`lc1-backfill`, docs/lc1.md, *Backfill before the
     /// anchor*). A chain of updates that ends in another committee, or that does not reach
     /// the period, is refused. Returns the period. The store is not changed.
+    ///
+    /// This proves the committee, not the walk: what the store and the updates on the way
+    /// said, the finalized header included, is only as good as the keys of the oldest
+    /// committee passed. To read on from the trusted block, start a new verifier from its
+    /// bootstrap.
     pub fn check_committee(&self, root: &B256, ssz: &[u8]) -> Result<u64> {
         let b = decode_bootstrap(&self.schedule, ssz)?;
         check_bootstrap(&self.processor, &b, root)?;
