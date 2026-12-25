@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
+use super::choose::{Part, has};
 use super::{Coverage, Dataset, Entry, Source, Status, parse, unknown_kinds};
 
 impl Source {
@@ -18,10 +19,11 @@ impl Source {
     ///
     /// What could not be applied in full is refused, never left out: a field named twice or
     /// not known, and in a given catalog a `movedTo`, an entry of a dataset, a status or a
-    /// record kind this crate does not know, and one whose `last` does not go with its status.
+    /// record kind this crate does not know, and one that contradicts itself: such an entry
+    /// would never be used.
     pub fn parse(setting: &str) -> Result<Self> {
         let Strict(v) =
-            serde_json::from_str(setting).context("the catalog setting is not valid JSON")?;
+            serde_json::from_str(setting).context("the catalog setting cannot be read")?;
         let mut fields = v
             .as_object()
             .context("the catalog setting is not an object")?
@@ -95,6 +97,21 @@ fn entry(v: &Value, e: &Entry) -> Result<()> {
             "a live entry has no last block, any other one needs it"
         );
     }
+    if let Coverage::State {
+        accounts, storage, ..
+    } = e.coverage
+        && storage
+    {
+        ensure!(accounts, "storage versions without the accounts'");
+        ensure!(
+            has(e, Part::Storage) && has(e, Part::Code),
+            "storage versions, but no storage and code among its kinds"
+        );
+    }
+    ensure!(
+        e.dataset != Dataset::Head || e.status == Status::Live,
+        "a head that is not live"
+    );
     let unknown = unknown_kinds(e);
     ensure!(unknown.is_empty(), "unknown record kinds {unknown:?}");
     Ok(())

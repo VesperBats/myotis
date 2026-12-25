@@ -9,8 +9,10 @@ use super::{Catalog, Coverage, Dataset, Entry, Status, unknown_kinds};
 pub enum Part {
     /// An account's nonce, balance, storage root and code hash.
     Accounts,
-    /// Its storage slots or its code too.
+    /// Its storage slots.
     Storage,
+    /// Its code.
+    Code,
 }
 
 /// A catalog's entries for one chain, as they stand at a time.
@@ -81,21 +83,29 @@ impl<'a> View<'a> {
         self.entries(Dataset::Blocks1)
             .into_iter()
             .find(|e| match e.coverage {
-                Coverage::Blocks { first, last } => first <= n && reaches(e, last, n),
+                Coverage::Blocks { first, last } => first <= n && reaches(last, n),
                 _ => false,
             })
     }
 
     /// The state1 entry for `part` of the state at block `n`: the one with the newest base at
     /// or below `n` that has it. A live entry may not have reached `n` yet: only its version
-    /// record says.
+    /// record says. One that is not live and does not say where it ended comes after all others.
     pub fn state(&self, n: u64, part: Part) -> Option<&'a Entry> {
-        self.newest_base(|e| match e.coverage {
+        let fits = |e: &Entry, open: bool| match e.coverage {
             Coverage::State { base, last, .. } => {
-                has(e, part) && (n == base || (n > base && reaches(e, last, n) && follows(e, part)))
+                let after = || {
+                    n > base
+                        && reaches(last, n)
+                        && (open || last.is_some() || e.status == Status::Live)
+                        && follows(e, part)
+                };
+                has(e, part) && (n == base || after())
             }
             _ => false,
-        })
+        };
+        self.newest_base(|e| fits(e, false))
+            .or_else(|| self.newest_base(|e| fits(e, true)))
     }
 
     /// The state1 entry for `part` of the newest state: the live one with the newest base,
@@ -131,21 +141,24 @@ impl<'a> View<'a> {
     }
 }
 
-/// Whether an entry whose last block is `last` has block `n`, above its first. Only a live one
-/// goes on without a last block.
-fn reaches(e: &Entry, last: Option<u64>, n: u64) -> bool {
-    last.map_or(e.status == Status::Live, |l| n <= l)
+/// Whether an entry whose last block is `last` has block `n`, above its first.
+fn reaches(last: Option<u64>, n: u64) -> bool {
+    last.is_none_or(|l| n <= l)
 }
 
 /// Whether a state1 entry has records of `part` at all: a base may be the accounts' only. A
-/// read of a slot starts at its account's companion record, one of code at a code record.
-fn has(e: &Entry, part: Part) -> bool {
-    let kinds = [storage::KIND_COMPANION, storage::KIND_CODE];
-    part == Part::Accounts || kinds.iter().all(|k| e.kinds.contains(&u64::from(*k)))
+/// read of a slot starts at its account's companion record, one of code at the code's.
+pub(super) fn has(e: &Entry, part: Part) -> bool {
+    let kind = match part {
+        Part::Accounts => return true,
+        Part::Storage => storage::KIND_COMPANION,
+        Part::Code => storage::KIND_CODE,
+    };
+    e.kinds.contains(&u64::from(kind))
 }
 
-/// Whether an entry's versions after its base have `part`. A slot is proved against its
-/// account, so storage needs both.
+/// Whether an entry's versions after its base have `part`. A slot and a code are proved
+/// against their account, and a new code is stored by a publisher that follows storage.
 fn follows(e: &Entry, part: Part) -> bool {
     match e.coverage {
         Coverage::State {
