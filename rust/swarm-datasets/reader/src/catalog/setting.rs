@@ -20,9 +20,9 @@ impl Source {
     ///
     /// What could not be applied in full is refused, never left out: a field named twice or
     /// not known, and in a given catalog a `movedTo`, an entry of a dataset, a status or a
-    /// record kind this crate does not know, and one that contradicts itself: a last
-    /// block against its status, or versions whose own record its kinds lack; and a chain with no live head
-    /// among its heads.
+    /// record kind this crate does not know, and one that contradicts itself (a last block
+    /// against its status, versions whose own record its kinds lack), or a chain that has heads
+    /// and none of them live.
     pub fn parse(setting: &str) -> Result<Self> {
         let Strict(v) =
             serde_json::from_str(setting).context("the catalog setting cannot be read")?;
