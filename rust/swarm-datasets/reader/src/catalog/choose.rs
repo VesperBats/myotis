@@ -1,0 +1,139 @@
+//! Which entry of a catalog to take (docs/catalog-feed.md, *An entry*).
+
+use super::{Catalog, Coverage, Dataset, Entry, Status, unknown_kinds};
+
+/// What is read of the state at a block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    /// An account's nonce, balance, storage root and code hash.
+    Accounts,
+    /// Its storage slots or its code too.
+    Storage,
+}
+
+/// A catalog's entries for one chain, as they stand at a time.
+///
+/// Every answer is where to look, by the publisher's claim. Where an entry and the dataset's
+/// own origin record disagree, the origin record counts. `None`, or no entry, says that this
+/// catalog names no place, not that there is nothing: the caller asks its other sources.
+#[derive(Debug, Clone, Copy)]
+pub struct View<'a> {
+    catalog: &'a Catalog,
+    chain: u64,
+    /// Days since 1970-01-01.
+    today: u64,
+}
+
+impl<'a> View<'a> {
+    /// `now`: unix seconds.
+    pub fn new(catalog: &'a Catalog, chain: u64, now: u64) -> Self {
+        Self {
+            catalog,
+            chain,
+            today: now / 86_400,
+        }
+    }
+
+    /// The entries of `dataset` this crate can read: live ones first, then ended, then
+    /// retiring ones until the day they are paid for, each in the catalog's order.
+    ///
+    /// For **tx1** ask one after the other: a transaction is missing only when all miss. For
+    /// **addr1** read all, join the results and keep each transaction once. In both cases
+    /// only if nothing is [`Self::unread`].
+    pub fn entries(&self, dataset: Dataset) -> Vec<&'a Entry> {
+        let mut out: Vec<&Entry> = self
+            .catalog
+            .entries
+            .iter()
+            .filter(|e| e.chain == self.chain && e.dataset == dataset)
+            .filter(|e| unknown_kinds(e).is_empty())
+            .filter(|e| {
+                e.status != Status::Retiring || e.paid_until.is_none_or(|day| self.today <= day)
+            })
+            .collect();
+        out.sort_by_key(|e| match e.status {
+            Status::Live => 0,
+            Status::Ended => 1,
+            Status::Retiring => 2,
+        });
+        out
+    }
+
+    /// Whether the catalog has an entry of `dataset` that needs a newer version of this
+    /// crate. A miss in the entries read, or a list joined from them, is then not complete.
+    /// (An entry with an unknown status counts for every chain: the catalog's reader keeps
+    /// only its name.)
+    pub fn unread(&self, dataset: Dataset) -> bool {
+        let skipped = format!("{} (", dataset.name());
+        self.catalog
+            .entries
+            .iter()
+            .any(|e| e.chain == self.chain && e.dataset == dataset && !unknown_kinds(e).is_empty())
+            || self.catalog.skipped.iter().any(|s| s.starts_with(&skipped))
+    }
+
+    /// The blocks1 entry that holds block `n`.
+    pub fn block(&self, n: u64) -> Option<&'a Entry> {
+        self.entries(Dataset::Blocks1)
+            .into_iter()
+            .find(|e| match e.coverage {
+                Coverage::Blocks { first, last } => first <= n && last.is_none_or(|l| n <= l),
+                _ => false,
+            })
+    }
+
+    /// The state1 entry for `part` of the state at block `n`: the one with the newest base at
+    /// or below `n` that has it. A live entry may not have reached `n` yet: only its version
+    /// record says.
+    pub fn state(&self, n: u64, part: Part) -> Option<&'a Entry> {
+        self.newest_base(|e| match e.coverage {
+            Coverage::State { base, last, .. } => {
+                n == base || (n > base && last.is_none_or(|l| n <= l) && follows(e, part))
+            }
+            _ => false,
+        })
+    }
+
+    /// The state1 entry for `part` of the newest state: the live one with the newest base,
+    /// if it is followed.
+    pub fn newest_state(&self, part: Part) -> Option<&'a Entry> {
+        self.newest_base(|e| e.status == Status::Live && follows(e, part))
+    }
+
+    fn newest_base(&self, fits: impl Fn(&Entry) -> bool) -> Option<&'a Entry> {
+        let base = |e: &Entry| match e.coverage {
+            Coverage::State { base, .. } => base,
+            _ => 0,
+        };
+        self.entries(Dataset::State1)
+            .into_iter()
+            .filter(|e| fits(e))
+            // The first among equals.
+            .reduce(|a, b| if base(b) > base(a) { b } else { a })
+    }
+
+    /// The lc1 entry for a light client that starts in sync-committee period `period`.
+    pub fn light_client(&self, period: u64) -> Option<&'a Entry> {
+        self.entries(Dataset::Lc1)
+            .into_iter()
+            .find(|e| matches!(e.coverage, Coverage::Periods { first } if first <= period))
+    }
+
+    /// The entry with the newest blocks.
+    pub fn head(&self) -> Option<&'a Entry> {
+        self.entries(Dataset::Head)
+            .into_iter()
+            .find(|e| e.status == Status::Live)
+    }
+}
+
+/// Whether an entry's versions after its base have `part`. A slot is proved against its
+/// account, so storage needs both.
+fn follows(e: &Entry, part: Part) -> bool {
+    match e.coverage {
+        Coverage::State {
+            accounts, storage, ..
+        } => accounts && (storage || part == Part::Accounts),
+        _ => false,
+    }
+}

@@ -1,0 +1,186 @@
+{
+  "schema": 1,
+  "updated": "2026-12-25T08:07:46Z",
+  "movedTo": null,
+  "datasets": [
+    {
+      "dataset": "lc1", "chain": 1,
+      "owner": "0xf234bf24d08b794704a2ef11d60ffe967a904d16",
+      "status": "live",
+      "firstPeriod": 1053,
+      "kinds": [16,17,19,20],
+      "paidUntil": "2027-02-07",
+      "batches": ["f372e245cd3f8bcb62273a97e6bdaadf8cb380c86af585c7cfe520708c43e094"]
+    },
+    {
+      "dataset": "blocks1", "chain": 1,
+      "owner": "0xf234bf24d08b794704a2ef11d60ffe967a904d16",
+      "status": "live",
+      "first": 26570380, "last": null,
+      "kinds": [11,12,13,14,15,28],
+      "paidUntil": "2027-01-22",
+      "batches": ["ded6e51d55d00ef6bb5dd7b2e6bbaf7bbc2f17f3206b684404a4108ebdc88445"]
+    },
+    {
+      "dataset": "blocks1", "chain": 1,
+      "owner": "0x1a02de5404b178594fc35ff20a47a9b3cf0acf1a",
+      "status": "ended",
+      "first": 26349864, "last": 26570379,
+      "kinds": [11,12,13,14,15,28],
+      "paidUntil": "2027-01-18",
+      "batches": ["68e74500e3c982d7faf1c5d5b82391fa1a430447b47b1b732c4141ccc98d306c"]
+    },
+    {
+      "dataset": "blocks1", "chain": 1,
+      "owner": "0xc9f3541b015da69979a48b2b472441875643dab6",
+      "status": "ended",
+      "first": 26129409, "last": 26349863,
+      "kinds": [11,12,13,14,15,28],
+      "paidUntil": "2027-01-18",
+      "batches": ["68e74500e3c982d7faf1c5d5b82391fa1a430447b47b1b732c4141ccc98d306c"]
+    },
+    {
+      "dataset": "blocks1", "chain": 1,
+      "owner": "0xa552dd272b37fa804f0eca978d7e7904cd6cfd6f",
+      "status": "ended",
+      "first": 25909206, "last": 26129408,
+      "kinds": [11,12,13,14,15,28],
+      "paidUntil": "2027-01-18",
+      "batches": ["68e74500e3c982d7faf1c5d5b82391fa1a430447b47b1b732c4141ccc98d306c"]
+    },
+    {
+      "dataset": "blocks1", "chain": 1,
+      "owner": "0xcb116da737dd44310660c9226cd637fd2d316e1d",
+      "status": "ended",
+      "first": 25688810, "last": 25909205,
+      "kinds": [11,12,13,14,15,28],
+      "paidUntil": "2027-01-18",
+      "batches": ["68e74500e3c982d7faf1c5d5b82391fa1a430447b47b1b732c4141ccc98d306c"]
+    },
+    {
+      "dataset": "blocks1", "chain": 1,
+      "owner": "0xeb12a67e37da3fe92ef5046c66aed013b0740489",
+      "status": "ended",
+      "first": 25468413, "last": 25688809,
+      "kinds": [11,12,13,14,15,28],
+      "paidUntil": "2027-01-18",
+      "batches": ["68e74500e3c982d7faf1c5d5b82391fa1a430447b47b1b732c4141ccc98d306c"]
+    },
+    {
+      "dataset": "blocks1", "chain": 1,
+      "owner": "0xa935303a075766e67cc2a1762cf1b81920bb6ffd",
+      "status": "ended",
+      "first": 25248115, "last": 25468412,
+      "kinds": [11,12,13,14,15,28],
+      "paidUntil": "2027-01-18",
+      "batches": ["68e74500e3c982d7faf1c5d5b82391fa1a430447b47b1b732c4141ccc98d306c"]
+    },
+    {
+      "dataset": "blocks1", "chain": 1,
+      "owner": "0xa878f313d010c15057471fe31cade0b7c46a0f56",
+      "status": "ended",
+      "first": 25027739, "last": 25248114,
+      "kinds": [11,12,13,14,15,28],
+      "paidUntil": "2027-01-18",
+      "batches": ["68e74500e3c982d7faf1c5d5b82391fa1a430447b47b1b732c4141ccc98d306c"]
+    },
+    {
+      "dataset": "blocks1", "chain": 1,
+      "owner": "0xd325eb92896daa42db0a589e325cf3825fd13cd8",
+      "status": "ended",
+      "first": 24807228, "last": 25027738,
+      "kinds": [11,12,13,14,15,28],
+      "paidUntil": "2027-01-18",
+      "batches": ["68e74500e3c982d7faf1c5d5b82391fa1a430447b47b1b732c4141ccc98d306c"]
+    },
+    {
+      "dataset": "blocks1", "chain": 1,
+      "owner": "0x1498968cc0616ad151884df60d46f0dd3ecb2a01",
+      "status": "ended",
+      "first": 24587045, "last": 24807227,
+      "kinds": [11,12,13,14,15,28],
+      "paidUntil": "2027-01-18",
+      "batches": ["68e74500e3c982d7faf1c5d5b82391fa1a430447b47b1b732c4141ccc98d306c"]
+    },
+    {
+      "dataset": "blocks1", "chain": 1,
+      "owner": "0x32ee4b509cec4d8cb463e5fd7fc383d5edc0b725",
+      "status": "ended",
+      "first": 24366967, "last": 24587044,
+      "kinds": [11,12,13,14,15,28],
+      "paidUntil": "2027-01-18",
+      "batches": ["68e74500e3c982d7faf1c5d5b82391fa1a430447b47b1b732c4141ccc98d306c"]
+    },
+    {
+      "dataset": "blocks1", "chain": 1,
+      "owner": "0x4a46dadf701032ee008c3d92d2ec28f35a1d0b20",
+      "status": "ended",
+      "first": 24146747, "last": 24366966,
+      "kinds": [11,12,13,14,15,28],
+      "paidUntil": "2027-01-18",
+      "batches": ["68e74500e3c982d7faf1c5d5b82391fa1a430447b47b1b732c4141ccc98d306c"]
+    },
+    {
+      "dataset": "blocks1", "chain": 1,
+      "owner": "0x113cb52ab6a168dc2d2ec4ce4f177d9294be8bf9",
+      "status": "ended",
+      "first": 23951454, "last": 24146746,
+      "kinds": [11,12,13,14,15,28],
+      "paidUntil": "2027-01-18",
+      "batches": ["68e74500e3c982d7faf1c5d5b82391fa1a430447b47b1b732c4141ccc98d306c"]
+    },
+    {
+      "dataset": "tx1", "chain": 1,
+      "owner": "0xf234bf24d08b794704a2ef11d60ffe967a904d16",
+      "status": "live",
+      "first": 26570368, "last": null,
+      "kinds": [6,9,10],
+      "paidUntil": "2027-01-22",
+      "batches": ["968935ec9806b2794c78d67623226b953d48279ee5c52c0d143a331349ff9c37"]
+    },
+    {
+      "dataset": "addr1", "chain": 1,
+      "owner": "0xf234bf24d08b794704a2ef11d60ffe967a904d16",
+      "status": "live",
+      "first": 26570368, "last": null,
+      "kinds": [4,5,6],
+      "paidUntil": "2027-01-22",
+      "batches": ["d213e797858e2982516e4da5604695b651ee004b3b57b27d1e3c11ffe21b3464"]
+    },
+    {
+      "dataset": "addr1", "chain": 1,
+      "owner": "0xe9497a11e2b3803c59b2038357be52c5f09131ad",
+      "status": "ended",
+      "first": 26499840, "last": 26570367,
+      "kinds": [4,5,6],
+      "paidUntil": "2027-01-18",
+      "batches": ["3b93b568866a119c75440d5a990a377ac35117a90b0f00a5012977db976bb56d"]
+    },
+    {
+      "dataset": "addr1", "chain": 1,
+      "owner": "0x028393b288d5065a96b754d22b75650181c734bb",
+      "status": "ended",
+      "first": 0, "last": 26499839,
+      "kinds": [4,5,6],
+      "paidUntil": "2027-01-18",
+      "batches": ["35481ff943f5878f3468e4711ddc108992d4bb94f6927cf294ac0243778feb35"]
+    },
+    {
+      "dataset": "state1", "chain": 1,
+      "owner": "0xd942f11e5f5cb9aca57ac15a298e6d478a1cc457",
+      "status": "live",
+      "base": 26651700, "last": null,
+      "versions": { "accounts": true, "storage": true },
+      "kinds": [21,22,23,24,25,26,30,35,36,37,38,39,40,41,42,43,44,45,47],
+      "paidUntil": "2027-02-07",
+      "batches": ["65f1b9356df6d2bf6b325c3f2728a3c576340b89da9cb2b5ec64c6d2f405dfc1","bc017e96aa2c55be3f21d406fd196a1246419fa8ba1a016a7d21a5a7f38b9295"]
+    },
+    {
+      "dataset": "head", "chain": 1,
+      "owner": "0xf234bf24d08b794704a2ef11d60ffe967a904d16",
+      "status": "live",
+      "kinds": [18,27,29],
+      "rolling": true
+    }
+  ]
+}
