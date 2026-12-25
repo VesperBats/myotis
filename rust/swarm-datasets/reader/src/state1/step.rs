@@ -53,10 +53,11 @@
 //! may fetch it again elsewhere and feed that copy.
 //!
 //! Each `feed` runs the read from its first record, so a read of n records runs it about n
-//! times; `next` answers from the last run until the read is done. Most reads are short (an open is two to five
-//! records, a mainnet-cut read two and up, about ten at most), so this is kept simple. The
-//! exception is a slot of a large contract at a version: a section-7 chunk and up to `D + 1`
-//! of the contract's own for each slice of the cover, so its work grows with their square.
+//! times; `next` answers from the last run until the read is done. Most reads are short (an
+//! open is two to five records, a mainnet-cut read two and up, about ten at most), so this
+//! is kept simple. The exception is a slot of a large contract at a version: a section-7
+//! chunk and up to `D + 1` of the contract's own for each slice of the cover, so its work
+//! grows with their square.
 
 use super::account::Account;
 use super::read::{Base, RootMismatch};
@@ -351,9 +352,13 @@ impl VersionRead {
     }
 
     /// Hands over the payload of the record `next` asked for. Fails if it is not that
-    /// record, or if the read refuses it. A refusal of any record after the version record
-    /// ends the step ([`read_over`]): the version record is proved only by the root check, so
-    /// its cover, its cut or its chunk counts may be at fault, or a record fed before.
+    /// record, or if the read refuses it. Once the version record is fed, a record the read
+    /// refuses ends the step ([`read_over`]): the version record is proved only by the root
+    /// check, so its cover, its cut or its chunk counts may be at fault, or a record fed
+    /// before. That ends it also for a record refused for its own format alone, or below a
+    /// bucket whose root is proved, which costs a caller that kept the records only feeding
+    /// them again. A payload over [`MAX_RECORD`], or of a record not asked for, never gets
+    /// to the read and does not end it.
     pub fn feed(&mut self, id: B256, payload: Vec<u8>) -> Result<()> {
         let (chain, root, key) = (self.chain, self.state_root, self.key);
         let version = super::versions::id::version(chain, &root);
@@ -474,7 +479,8 @@ impl SlotRead {
     }
 }
 
-/// Reading the code of an account proven at any block, step by step ([`sread::code`]): at most one record, checked against the code hash on its own.
+/// Reading the code of an account proven at any block, step by step ([`sread::code`]): at
+/// most one record, checked against the code hash on its own.
 #[derive(Debug, Clone)]
 pub struct CodeRead {
     chain: u64,

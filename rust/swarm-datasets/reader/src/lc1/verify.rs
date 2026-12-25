@@ -38,6 +38,27 @@ impl std::fmt::Display for NotNewEnough {
 
 impl std::error::Error for NotNewEnough {}
 
+/// An update signed after the reader's clock: the clock is behind (an honest update can be
+/// a slot ahead of a slow one), or the signature slot was moved. Nothing says which, so it
+/// is no proof against the source.
+#[derive(Debug)]
+pub struct AfterClock {
+    pub signature_slot: u64,
+    pub now: u64,
+}
+
+impl std::fmt::Display for AfterClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "an update signed at slot {}, after the clock's {}",
+            self.signature_slot, self.now
+        )
+    }
+}
+
+impl std::error::Error for AfterClock {}
+
 /// Myotis's fork schedule for `spec`.
 pub fn fork_schedule(spec: &ChainSpec) -> ForkSchedule {
     let schedule = ForkSchedule::new(spec.slots_per_epoch, &spec.forks);
@@ -395,8 +416,8 @@ impl Verifier {
         if let Some(e) = epoch {
             self.finality_window(e, now, attested)?;
         }
-        // The store orders updates by it, so one from the future would hold back the later
-        // ones.
+        // The store orders updates by it, so one moved ahead holds back the genuine ones
+        // before it: with this, until the clock's `now` at most.
         signed_in_time(attested, u.signature_slot, now)?;
         // The outcomes that mean "verified" are named: one a later Myotis adds has to be
         // looked at here before its update's fields count as verified.
@@ -420,9 +441,10 @@ impl Verifier {
     }
 
     /// Checks a summaries record of `period`, read at the clock slot `now`: its finality
-    /// update is signed not after `now` and verifies, finalizes a header in `period`, and the list with its branch reaches that header's state root
-    /// with one entry for each period since Capella. Returns the finality update inside:
-    /// its finalized header's root is the block the period's bootstrap record is for.
+    /// update is signed not after `now` and verifies, finalizes a header in `period`, and
+    /// the list with its branch reaches that header's state root with one entry for each
+    /// period since Capella. Returns the finality update inside: its finalized header's
+    /// root is the block the period's bootstrap record is for.
     pub fn check_summaries(
         &mut self,
         period: u64,
@@ -462,9 +484,9 @@ impl Verifier {
     /// Checks the postage record `postage:<epoch>` read at the clock slot `now`
     /// (docs/lc1-postage.md): its finality update is attested in `epoch` (the first of its
     /// interval) or later and signed not after `now`, verifies against the store (and is
-    /// applied if newer),
-    /// and its trie proofs reach the state root of the execution block that the finalized
-    /// header names. An update attested before the interval is [`NotNewEnough`].
+    /// applied if newer), and its trie proofs reach the state root of the execution block
+    /// that the finalized header names. An update attested before the interval is
+    /// [`NotNewEnough`].
     pub fn check_postage(
         &mut self,
         epoch: u64,
@@ -669,16 +691,18 @@ impl Verifier {
 }
 
 /// Refuses a signature slot that no honest update has: at or before the slot it attests, or
-/// after the clock's `now`. It is not signed, so nothing else bounds it.
+/// after the clock's `now` ([`AfterClock`]). It is not signed, so nothing else bounds it.
 fn signed_in_time(attested: u64, signature: u64, now: u64) -> Result<()> {
     ensure!(
         attested < signature,
         "an update signed at slot {signature} attests slot {attested}, not an earlier one"
     );
-    ensure!(
-        signature <= now,
-        "an update signed at slot {signature}, after the clock's {now}"
-    );
+    if signature > now {
+        return Err(anyhow::Error::new(AfterClock {
+            signature_slot: signature,
+            now,
+        }));
+    }
     Ok(())
 }
 
@@ -830,6 +854,9 @@ mod tests {
         let (number, hash) = v.finalized_execution().unwrap();
         assert!(number.is_some_and(|n| n > 24_000_000), "{number:?}");
         assert_ne!(hash, B256::ZERO);
+        // Read before it was signed.
+        let e = v.check_summaries(1927, 15_788_992, &proof).unwrap_err();
+        assert!(e.is::<AfterClock>(), "{e:#}");
         // The same proof does not pass as another period's.
         assert!(v.check_summaries(1928, NOW, &proof).is_err());
     }

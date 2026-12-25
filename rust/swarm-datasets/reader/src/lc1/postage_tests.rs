@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use super::postage::stamp::*;
 use super::postage::{POSTAGE_STAMP, StorageProof};
-use super::verify::{NotNewEnough, Verifier};
+use super::verify::{AfterClock, NotNewEnough, Verifier};
 use crate::chain::ChainSpec;
 
 fn testdata(name: &str) -> Vec<u8> {
@@ -105,6 +105,9 @@ fn a_postage_record_is_refused_under_a_later_interval_or_before_its_time() {
     assert!(err.is::<NotNewEnough>());
     // A clock before the attested slot.
     assert!(v.check_postage(key, attested - 1, &proof).is_err());
+    // A clock at the attested slot, before the signature.
+    let err = v.check_postage(key, attested, &proof).unwrap_err();
+    assert!(err.is::<AfterClock>(), "{err:#}");
     // Another block's header: the finalized header names a different hash.
     let mut other = proof.clone();
     other.header[10] ^= 1;
