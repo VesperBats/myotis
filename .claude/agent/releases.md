@@ -194,7 +194,8 @@ question does not rest on memory.
    the three questions, and shipped no bump — `main` still declared 0.1.11, and
    the tag would have been refused. There is no command for it yet (review
    follow-up: a `setReleaseVersion` task); until there is, it is these eight
-   files (a previous sweep commit touches these plus step 1's two checkpoint
+   files (the eighth, `rust/swarm-datasets/Cargo.lock`: owner's decision,
+   2026-12-25; a previous sweep commit touches these plus step 1's two checkpoint
    files, so do not copy its file list blindly):
 
    | file | what moves |
@@ -222,7 +223,7 @@ question does not rest on memory.
    `releaseVersion` must equal the tag's version core — the guard accepts
    `vX.Y.Z` and `vX.Y.Z-<suffix>` (rc/hotfix shapes), nothing else. Know what
    catches what: the guard refuses the tag ONLY for the Gradle pin, because it
-   compares the tag to `project.version` and nothing more. The other six are
+   compares the tag to `project.version` and nothing more. The other seven are
    PR-time failures — `./gradlew check` for the crate and iOS pins, the
    `cargo-locks` workflow for the locks — so run them before asking for the
    merge, or the release PR goes red after the fact. A stale `rust/Cargo.toml`
