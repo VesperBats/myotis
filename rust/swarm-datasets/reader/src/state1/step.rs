@@ -616,10 +616,11 @@ impl CodeRead {
     }
 
     /// Gives up the slices whose search needs record `id`, which `next` asked for and the
-    /// caller cannot get, or got only as `feed` refused it without ending the step: the code may be in another, or have a record of its own, as every
-    /// code of more than 255 bytes has. Whatever is found is checked by its hash. `false`,
-    /// with nothing given up, for the code record, after which there is nowhere to look. If
-    /// that one is not to be had either, the code may have been in a slice given up.
+    /// caller cannot get, or got only as `feed` refused it without ending the step: the code
+    /// may be in another, or have a record of its own, as every code of more than 255 bytes
+    /// has. Whatever is found is checked by its hash. `false`, with nothing given up, for
+    /// the code record, after which there is nowhere to look. If that one is not to be had
+    /// either, the code may have been in a slice given up.
     pub fn skip(&mut self, id: B256) -> Result<bool> {
         let next = self.next()?;
         ensure!(
