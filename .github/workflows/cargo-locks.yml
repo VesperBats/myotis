@@ -78,7 +78,7 @@ jobs:
             echo "== $manifest"
             cargo update --workspace --locked --manifest-path "$manifest"
           done
-      # roost, tor-poc and the workbook are not members, so they state the
+      # roost, tor-poc, swarm-datasets and the workbook are not members, so they state the
       # workspace's minimum rustc by hand (rust/Cargo.toml [workspace.package]).
       # This checks that the copies agree, not that their own graphs fit under
       # the floor (verifyRustVersionFloor does that for the workspace only):

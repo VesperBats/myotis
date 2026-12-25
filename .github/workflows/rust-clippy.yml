@@ -37,6 +37,7 @@ on:
       # change this lane's result; roost has its own -D warnings clippy.
       - "!rust/roost/**"
       - "!rust/tor-poc/**"
+      - "!rust/swarm-datasets/**"
       - ".github/workflows/rust-clippy.yml"
       - ".github/actions/rust-toolchain/**"
   pull_request:
@@ -44,6 +45,7 @@ on:
       - "rust/**"
       - "!rust/roost/**"
       - "!rust/tor-poc/**"
+      - "!rust/swarm-datasets/**"
       - ".github/workflows/rust-clippy.yml"
       - ".github/actions/rust-toolchain/**"
   # Weekly. It used to catch a new Rust stable's deny-level lints the day after

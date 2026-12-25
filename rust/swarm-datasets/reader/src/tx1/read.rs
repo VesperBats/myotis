@@ -6,7 +6,7 @@
 
 use std::cmp::Ordering;
 
-use alloy_primitives::B256;
+use crate::alloy_primitives::B256;
 use anyhow::{Result, ensure};
 
 use super::layout::{TxSliceRecord, fingerprint};

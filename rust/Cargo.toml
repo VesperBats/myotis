@@ -93,7 +93,7 @@ exclude = ["tor-poc", "roost", "swarm", "swarm-datasets", "vendor"]
 # feature/swarm-addr1 branch embeds for the addr1 reader (candidate source:
 # docs/ideas/swarm-read-economics.md), so linking it will raise nothing.
 # Moving the toolchain pin (rust-toolchain.toml) does not move this line.
-# The standalone crates (roost, tor-poc, the tour's workbook) state the same
+# The standalone crates (roost, tor-poc, swarm-datasets, the tour's workbook) state the same
 # floor by hand, and cargo-locks.yml fails when one differs from this line;
 # `verifyRustVersionFloor` fails `check` when a lock update pulls in a crate
 # that needs more than it.

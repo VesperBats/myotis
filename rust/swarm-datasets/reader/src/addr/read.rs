@@ -7,7 +7,7 @@
 
 use std::cmp::Ordering;
 
-use alloy_primitives::{Address, B256, keccak256};
+use crate::alloy_primitives::{Address, B256, keccak256};
 use anyhow::{Context, Result, bail, ensure};
 
 use super::cover::{SliceId, bucket_of, fingerprint, held, resolve};
@@ -77,7 +77,7 @@ pub fn slice(s: SliceId, first_unit: u64, payload: &[u8]) -> Result<SliceRecord>
     Ok(rec)
 }
 
-/// A descriptor's payload decoded again, once [`slice`] has checked it (the browser's module
+/// A descriptor's payload decoded again, once [`slice()`] has checked it (the browser's module
 /// keeps no state between calls).
 pub fn slice_record(payload: &[u8]) -> Result<SliceRecord> {
     SliceRecord::decode(payload)
@@ -211,7 +211,7 @@ pub fn spill_count(count: u64, pages: u64, seen: u64, all_read: bool) -> Result<
 mod tests {
     use super::*;
     use crate::addr::layout::{Entries, PAGE_SIZE, bucket_pages_file, spill_file};
-    use alloy_primitives::B256;
+    use crate::alloy_primitives::B256;
 
     fn origin() -> HeadRecord {
         HeadRecord {

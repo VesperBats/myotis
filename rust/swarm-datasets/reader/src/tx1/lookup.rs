@@ -3,7 +3,7 @@
 //! caller fetches the chunks; a candidate is only an answer once it is verified against the
 //! block (blocks1), which this module does not do.
 
-use alloy_primitives::B256;
+use crate::alloy_primitives::B256;
 use anyhow::{Result, ensure};
 
 use super::layout::{

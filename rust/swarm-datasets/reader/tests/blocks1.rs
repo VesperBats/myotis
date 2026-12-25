@@ -212,6 +212,17 @@ fn a_block_outside_the_window_is_not_read() {
 }
 
 #[test]
+fn a_block_from_before_capella_under_the_summaries_anchor_is_refused() {
+    let eras = BeaconEras::mainnet();
+    let (n, slot) = (eras.merge_block + 10, 700 * SLOTS_PER_PERIOD);
+    let store = Store::new();
+    let top = &store.headers[&TOP];
+    let trusted = Trusted::new(eras, (TOP, store.hash(TOP)), top, false, n - 5).unwrap();
+    let rec = HeaderRecord::decode(&record(&header(n, slot, B256::ZERO)), n).unwrap();
+    assert!(error(trusted.route(n, &rec)).contains("before Capella"));
+}
+
+#[test]
 fn the_trusted_block_s_record_must_have_its_hash() {
     let store = Store::new();
     let eras = BeaconEras::mainnet();

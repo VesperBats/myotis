@@ -13,9 +13,9 @@
 
 use std::collections::BTreeMap;
 
-use alloy_consensus::Header;
-use alloy_primitives::{B256, keccak256};
-use alloy_rlp::Decodable;
+use crate::alloy_consensus::Header;
+use crate::alloy_primitives::{B256, keccak256};
+use crate::alloy_rlp::Decodable;
 use anyhow::{Context, Result, ensure};
 
 use super::beacon::{BeaconEras, ENTRY_SIZE, Entry, SLOTS_PER_PERIOD};
@@ -52,7 +52,7 @@ pub fn group_headers(group: u64, rec: &GroupRecord, file: &[u8]) -> Result<Vec<(
         let rlp = &start[..start.len() - buf.len()];
         let hash = keccak256(rlp);
         ensure!(
-            alloy_rlp::encode(&h) == rlp,
+            crate::alloy_rlp::encode(&h) == rlp,
             "group {group}: header {} not in canonical RLP",
             h.number
         );
@@ -273,7 +273,11 @@ impl Trusted {
             let slot = self.eras.slot_of(rec.header.timestamp)?;
             let period = slot / SLOTS_PER_PERIOD;
             if self.periods_known.is_some_and(|k| period <= k) {
-                let index = period - self.eras.capella_period;
+                let index = period
+                    .checked_sub(self.eras.capella_period)
+                    .with_context(|| {
+                        format!("block {n} of period {period} is from before Capella, its record names historical summaries")
+                    })?;
                 return Ok(if (index as usize) < self.block_summary_roots.len() {
                     Route::Period {
                         period,
