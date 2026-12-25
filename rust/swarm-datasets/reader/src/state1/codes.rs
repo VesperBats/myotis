@@ -66,9 +66,9 @@ mod tests {
     use super::super::account::{Account, EMPTY_CODE, EMPTY_ROOT};
     use super::super::records::Cut;
     use super::super::sread::Code;
-    use super::super::step::{CodeRead, Need, read_over};
+    use super::super::step::{CodeRead, Need, VersionRead, read_over};
     use super::super::storage::{self, CodeRec};
-    use super::super::versions::{CoverEntry, Version};
+    use super::super::versions::{self, CoverEntry, StorageVersion, Version};
     use super::super::vread::OpenVersion;
     use super::*;
     use crate::alloy_primitives::keccak256;
@@ -283,6 +283,35 @@ mod tests {
         assert_eq!(read(*at_old, second), Err(code(at_old)));
         // Nothing stands in for the code record.
         assert_eq!(read(h, code(&h)), Err(code(&h)));
+    }
+
+    /// The version record says from which block on the slices have small codes.
+    #[test]
+    fn a_version_record_leads_to_its_small_codes() {
+        let slices = [codes(400, 23), codes(300, 45)];
+        let (v, recs) = version(&slices);
+        let rec = StorageVersion {
+            version: v.version.clone(),
+            m7: vec![1; 2],
+            codes_from: v.codes_from,
+        }
+        .encode()
+        .unwrap();
+        let id = versions::id::version(1, &v.state_root);
+        let opened = OpenVersion::open(1, v.state_root, &mut |want| {
+            assert_eq!(want, id);
+            Ok(rec.clone())
+        })
+        .unwrap();
+        let mut r = VersionRead::new(1, v.state_root, B256::ZERO);
+        r.feed(id, rec).unwrap();
+        for got in [opened, r.version().unwrap()] {
+            assert_eq!(got.codes_from, Some(99));
+            for s in &slices {
+                let (h, c) = s.iter().nth(150).unwrap();
+                assert_eq!(step(&got, &recs, *h).0, Code::Inline(c.clone()));
+            }
+        }
     }
 
     #[test]

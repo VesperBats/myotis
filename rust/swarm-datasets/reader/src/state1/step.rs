@@ -73,6 +73,7 @@ use super::storage;
 use super::vread::OpenVersion;
 use crate::alloy_primitives::{B256, U256, keccak256};
 use anyhow::{Result, bail, ensure};
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 
 /// What a step needs next.
@@ -552,16 +553,18 @@ impl CodeRead {
         Ok((need, depth))
     }
 
-    /// Searches the slices left as far as `fed` goes. All of them go down their trees
+    /// Searches the slices left as far as `fed` goes, and says which of them it searched to
+    /// their end without the code. All of them go down their trees
     /// together: the records asked for next are those highest up, so that a caller that
     /// fetches them at once makes one round trip for each height, not for each slice.
-    fn search(&self, fed: &Fed) -> Result<Search> {
+    fn search(&self, fed: &Fed) -> Result<(Search, Vec<usize>)> {
         let mut asked: Vec<(u32, B256)> = vec![];
+        let mut ended = vec![];
         if let Some(v) = &self.version {
             for i in self.slices() {
                 match self.slice(v, i, fed)? {
-                    (Need::Done(Some(c)), _) => return Ok(Search::Found(c)),
-                    (Need::Done(None), _) => {}
+                    (Need::Done(Some(c)), _) => return Ok((Search::Found(c), ended)),
+                    (Need::Done(None), _) => ended.push(i),
                     (Need::Record(id), depth) => asked.push((depth, id)),
                 }
             }
@@ -569,17 +572,20 @@ impl CodeRead {
         let depth = asked.iter().map(|(d, _)| *d).min().unwrap_or(0);
         asked.retain(|(d, _)| *d == depth);
         let ids = asked.into_iter().map(|(_, id)| id).collect();
-        Ok(Search::At { ids, depth })
+        Ok((Search::At { ids, depth }, ended))
     }
 
-    fn run(&self, fed: &Fed) -> Result<Need<Code>> {
-        match self.search(fed)? {
-            Search::Found(c) => Ok(Need::Done(Code::Inline(c))),
+    /// What the read needs next, and the slices [`Self::search`] ended.
+    fn run(&self, fed: &Fed) -> Result<(Need<Code>, Vec<usize>)> {
+        let (search, ended) = self.search(fed)?;
+        let need = match search {
+            Search::Found(c) => Need::Done(Code::Inline(c)),
             Search::At { ids, .. } => match ids.first() {
-                Some(id) => Ok(Need::Record(*id)),
-                None => fed.run(|fetch| sread::code(self.chain, &self.account, fetch)),
+                Some(id) => Need::Record(*id),
+                None => fed.run(|fetch| sread::code(self.chain, &self.account, fetch))?,
             },
-        }
+        };
+        Ok((need, ended))
     }
 
     /// The records of the slices' small codes a caller may fetch at once and feed as `next`
@@ -591,7 +597,7 @@ impl CodeRead {
     /// code record, if there is one, follows.
     pub fn wave(&self) -> Vec<B256> {
         match self.search(&self.fed) {
-            Ok(Search::At { mut ids, depth }) => {
+            Ok((Search::At { mut ids, depth }, _)) => {
                 if depth > 1 {
                     ids.push(storage::id::code(self.chain, &self.account.code_hash));
                 }
@@ -606,7 +612,7 @@ impl CodeRead {
     /// only by that check: if it fails, the code record or a chunk is wrong, and the read
     /// starts again with a new `CodeRead` from another source.
     pub fn next(&self) -> Result<Need<Code>> {
-        self.fed.next(|fed| self.run(fed))
+        self.fed.next(|fed| Ok(self.run(fed)?.0))
     }
 
     /// Gives up the slices whose search needs record `id`, which `next` asked for and the
@@ -642,15 +648,16 @@ impl CodeRead {
     pub fn feed(&mut self, id: B256, payload: Vec<u8>) -> Result<()> {
         let mut fed = std::mem::take(&mut self.fed);
         let over = |e: &anyhow::Error| e.is::<CodeTreeMismatch>();
-        let done = fed.feed(id, payload, |fed| self.run(fed), over);
-        if done.is_ok()
-            && let Some(v) = &self.version
-        {
-            let ended: Vec<usize> = self
-                .slices()
-                .filter(|i| matches!(self.slice(v, *i, &fed), Ok((Need::Done(None), _))))
-                .collect();
-            self.without.extend(ended);
+        // Of the last run, which had the record.
+        let ended = RefCell::new(vec![]);
+        let run = |fed: &Fed| {
+            let (need, slices) = self.run(fed)?;
+            *ended.borrow_mut() = slices;
+            Ok(need)
+        };
+        let done = fed.feed(id, payload, run, over);
+        if done.is_ok() {
+            self.without.extend(ended.into_inner());
         }
         self.fed = fed;
         done

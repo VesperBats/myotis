@@ -253,7 +253,9 @@ impl OpenVersion {
     /// The code of `account`, which must be one [`OpenVersion::account`] proved at this
     /// version: from the slices' small codes, else from its code record
     /// ([`super::sread::code`]). A code the generation brought has one of the two if the
-    /// version publishes storage; one the base's accounts had has a record.
+    /// version publishes storage; one the base's accounts had has a record. A small-code
+    /// record `fetch` cannot get fails the read, where [`super::step::CodeRead::skip`] goes
+    /// on without its slice.
     pub fn code(&self, account: &Account, fetch: &mut Fetch) -> Result<super::sread::Code> {
         if let Some(h) = super::sproof::code_needed(account) {
             for i in 0..self.code_slices() {
