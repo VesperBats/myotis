@@ -1,5 +1,7 @@
 //! Which entry of a catalog to take (docs/catalog-feed.md, *An entry*).
 
+use crate::state1::storage;
+
 use super::{Catalog, Coverage, Dataset, Entry, Status, unknown_kinds};
 
 /// What is read of the state at a block.
@@ -45,11 +47,7 @@ impl<'a> View<'a> {
             .catalog
             .entries
             .iter()
-            .filter(|e| e.chain == self.chain && e.dataset == dataset)
-            .filter(|e| unknown_kinds(e).is_empty())
-            .filter(|e| {
-                e.status != Status::Retiring || e.paid_until.is_none_or(|day| self.today <= day)
-            })
+            .filter(|e| self.stands(e, dataset) && unknown_kinds(e).is_empty())
             .collect();
         out.sort_by_key(|e| match e.status {
             Status::Live => 0,
@@ -57,6 +55,12 @@ impl<'a> View<'a> {
             Status::Retiring => 2,
         });
         out
+    }
+
+    /// Whether an entry is one of this chain's for `dataset`, and not retired yet.
+    fn stands(&self, e: &Entry, dataset: Dataset) -> bool {
+        let paid = || e.paid_until.is_none_or(|day| self.today <= day);
+        e.chain == self.chain && e.dataset == dataset && (e.status != Status::Retiring || paid())
     }
 
     /// Whether the catalog has an entry of `dataset` that needs a newer version of this
@@ -68,7 +72,7 @@ impl<'a> View<'a> {
         self.catalog
             .entries
             .iter()
-            .any(|e| e.chain == self.chain && e.dataset == dataset && !unknown_kinds(e).is_empty())
+            .any(|e| self.stands(e, dataset) && !unknown_kinds(e).is_empty())
             || self.catalog.skipped.iter().any(|s| s.starts_with(&skipped))
     }
 
@@ -77,7 +81,7 @@ impl<'a> View<'a> {
         self.entries(Dataset::Blocks1)
             .into_iter()
             .find(|e| match e.coverage {
-                Coverage::Blocks { first, last } => first <= n && last.is_none_or(|l| n <= l),
+                Coverage::Blocks { first, last } => first <= n && reaches(e, last, n),
                 _ => false,
             })
     }
@@ -88,7 +92,7 @@ impl<'a> View<'a> {
     pub fn state(&self, n: u64, part: Part) -> Option<&'a Entry> {
         self.newest_base(|e| match e.coverage {
             Coverage::State { base, last, .. } => {
-                n == base || (n > base && last.is_none_or(|l| n <= l) && follows(e, part))
+                has(e, part) && (n == base || (n > base && reaches(e, last, n) && follows(e, part)))
             }
             _ => false,
         })
@@ -97,7 +101,7 @@ impl<'a> View<'a> {
     /// The state1 entry for `part` of the newest state: the live one with the newest base,
     /// if it is followed.
     pub fn newest_state(&self, part: Part) -> Option<&'a Entry> {
-        self.newest_base(|e| e.status == Status::Live && follows(e, part))
+        self.newest_base(|e| e.status == Status::Live && has(e, part) && follows(e, part))
     }
 
     fn newest_base(&self, fits: impl Fn(&Entry) -> bool) -> Option<&'a Entry> {
@@ -125,6 +129,19 @@ impl<'a> View<'a> {
             .into_iter()
             .find(|e| e.status == Status::Live)
     }
+}
+
+/// Whether an entry whose last block is `last` has block `n`, above its first. Only a live one
+/// goes on without a last block.
+fn reaches(e: &Entry, last: Option<u64>, n: u64) -> bool {
+    last.map_or(e.status == Status::Live, |l| n <= l)
+}
+
+/// Whether a state1 entry has records of `part` at all: a base may be the accounts' only. A
+/// read of a slot starts at its account's companion record, one of code at a code record.
+fn has(e: &Entry, part: Part) -> bool {
+    let kinds = [storage::KIND_COMPANION, storage::KIND_CODE];
+    part == Part::Accounts || kinds.iter().all(|k| e.kinds.contains(&u64::from(*k)))
 }
 
 /// Whether an entry's versions after its base have `part`. A slot is proved against its

@@ -14,12 +14,12 @@
 
 mod choose;
 mod read;
+mod setting;
 
 pub use choose::{Part, View};
 pub use read::{Answer, FeedRead, Kept, Need};
 
-use crate::alloy_primitives::{Address, address, hex};
-use anyhow::{Context, Result, bail, ensure};
+use crate::alloy_primitives::{Address, address};
 pub use ethswarm_format::catalog::{
     Catalog, Coverage, Dataset, Entry, MAX_FILE, Moved, Status, TOPIC, parse,
 };
@@ -74,64 +74,6 @@ pub enum Source {
 impl Default for Source {
     fn default() -> Self {
         Self::Feed(DEFAULT_FEED)
-    }
-}
-
-impl Source {
-    /// Reads the setting, a JSON object with exactly one of these:
-    ///
-    /// - `{"feed": "0x…"}`: the feed's owner;
-    /// - `{"catalog": {…}}`: a catalog of the form of `catalog.json`;
-    /// - `{"off": true}`.
-    ///
-    /// What could not be applied in full is refused, never left out: any other field, and in a
-    /// given catalog a `movedTo`, or an entry of a dataset, a status or a record kind this
-    /// crate does not know. (In a feed those are the publisher's news for newer readers.)
-    pub fn parse(setting: &str) -> Result<Self> {
-        let v: serde_json::Value =
-            serde_json::from_str(setting).context("the catalog setting is not JSON")?;
-        let fields = v
-            .as_object()
-            .context("the catalog setting is not an object")?;
-        let mut fields = fields.iter();
-        let (Some((name, value)), None) = (fields.next(), fields.next()) else {
-            bail!("the catalog setting takes exactly one of feed, catalog and off")
-        };
-        match name.as_str() {
-            "feed" => {
-                let owner = value
-                    .as_str()
-                    .and_then(|s| s.strip_prefix("0x"))
-                    .filter(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-                    .and_then(|h| hex::decode(h).ok())
-                    .context("feed: not an address")?;
-                Ok(Self::Feed(Address::from_slice(&owner)))
-            }
-            "catalog" => {
-                let c = parse(&serde_json::to_vec(value)?)?;
-                ensure!(
-                    c.moved_to.is_none(),
-                    "a given catalog with a movedTo: set that feed instead"
-                );
-                ensure!(
-                    c.skipped.is_empty(),
-                    "entries of an unknown dataset or status: {}",
-                    c.skipped.join(", ")
-                );
-                for e in &c.entries {
-                    let unknown = unknown_kinds(e);
-                    ensure!(
-                        unknown.is_empty(),
-                        "an entry of {} with the unknown record kinds {unknown:?}",
-                        e.dataset.name()
-                    );
-                }
-                Ok(Self::Fixed(c))
-            }
-            "off" if value.as_bool() == Some(true) => Ok(Self::Off),
-            "off" => bail!("off: not true"),
-            _ => bail!("unknown catalog setting {name:?}"),
-        }
     }
 }
 

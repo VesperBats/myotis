@@ -1,6 +1,7 @@
 use super::*;
 use crate::alloy_primitives::{B256, keccak256};
 use crate::file::file_reference;
+use anyhow::Result;
 use ethswarm_format::{feed, manifest};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -327,13 +328,27 @@ fn a_setting_replaces_the_default() {
 
 #[test]
 fn a_setting_is_applied_in_full_or_refused() {
-    let entry = json!({"dataset": "head", "chain": 1, "owner": hex_of(B), "status": "live",
+    let head = json!({"dataset": "head", "chain": 1, "owner": hex_of(B), "status": "live",
         "kinds": [18]});
     let with = |change: &dyn Fn(&mut Value)| {
-        let f = file(T, Value::Null, json!([entry]));
+        let f = file(T, Value::Null, json!([head]));
         let mut c: Value = serde_json::from_slice(&f).unwrap();
         change(&mut c);
         json!({"catalog": c}).to_string()
+    };
+    let range = |more: Value| {
+        let mut e = entry("blocks1", 1, "live", json!({"first": 100}));
+        for (k, x) in more.as_object().unwrap() {
+            e[k] = x.clone();
+        }
+        e
+    };
+    let state = |more: Value| {
+        let mut v = json!({"accounts": true, "storage": true});
+        for (k, x) in more.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        entry("state1", 1, "live", json!({"base": 5, "versions": v}))
     };
     assert_eq!(Source::parse(r#"{"off": true}"#).unwrap(), Source::Off);
     let feed = json!({"feed": hex_of(A)}).to_string();
@@ -342,7 +357,15 @@ fn a_setting_is_applied_in_full_or_refused() {
         panic!("a given catalog")
     };
     assert_eq!((c.entries.len(), c.entries[0].owner), (1, B));
-    let no: [String; 13] = [
+    // Every dataset's own fields are taken, as the shipped catalog has them, and null ones.
+    let shipped: Value = serde_json::from_slice(DEFAULT_FILE).unwrap();
+    let Source::Fixed(c) = Source::parse(&json!({"catalog": shipped}).to_string()).unwrap() else {
+        panic!("a given catalog")
+    };
+    assert_eq!(c, parse(DEFAULT_FILE).unwrap());
+    assert!(Source::parse(&with(&|c| c["datasets"][0] = range(json!({"last": null})))).is_ok());
+    assert!(Source::parse(&with(&|c| c["datasets"][0] = state(json!({})))).is_ok());
+    let no: [String; 25] = [
         String::new(),
         "[]".into(),
         "{}".into(),
@@ -356,6 +379,23 @@ fn a_setting_is_applied_in_full_or_refused() {
         with(&|c| c["movedTo"] = json!({"owner": hex_of(A), "topic": TOPIC})),
         with(&|c| c["datasets"][0]["dataset"] = json!("blocks2")),
         with(&|c| c["datasets"][0]["kinds"] = json!([18, 99])),
+        // Fields that would be ignored: unknown ones, another dataset's, one named twice.
+        with(&|c| c["dataset"] = json!([])),
+        with(&|c| c["datasets"][0]["paid_until"] = json!("2027-01-01")),
+        with(&|c| c["datasets"][0]["first"] = json!(1)),
+        with(&|c| c["datasets"][0] = range(json!({"last": 199, "status": "ended", "end": 1}))),
+        with(&|c| c["datasets"][0] = state(json!({"account": true}))),
+        format!(r#"{{"feed": "{0}", "feed": "{0}"}}"#, hex_of(A)),
+        with(&|_| {}).replace(r#""chain":1"#, r#""chain":1,"chain":2"#),
+        // A range that ends though it grows, or has no end though it does not.
+        with(&|c| c["datasets"][0] = range(json!({"last": 199}))),
+        with(&|c| c["datasets"][0] = range(json!({"last": null, "status": "ended"}))),
+        with(&|c| c["datasets"][0] = range(json!({"status": "retiring"}))),
+        with(&|c| {
+            c["datasets"][0] = state(json!({}));
+            c["datasets"][0]["last"] = json!(6);
+        }),
+        r#"{"off": true} {}"#.into(),
     ];
     for s in &no {
         assert!(Source::parse(s).is_err(), "{s}");
@@ -452,7 +492,10 @@ fn a_retiring_entry_is_taken_until_the_day_it_is_paid_for() {
     let day = 86_400;
     let paid = ethswarm_format::catalog::format_day(T / day);
     let range = json!({"first": 0, "last": 9, "paidUntil": paid});
+    let mut newer = entry("tx1", 4, "retiring", range.clone());
+    newer["kinds"] = json!([99]);
     let c = catalog(&[
+        newer,
         entry("tx1", 1, "retiring", range.clone()),
         entry("tx1", 2, "ended", range),
         entry("tx1", 3, "live", json!({"first": 10, "last": null})),
@@ -468,6 +511,35 @@ fn a_retiring_entry_is_taken_until_the_day_it_is_paid_for() {
         [3, 2],
         "the estimate says nothing of the others"
     );
+    let unread = |now| View::new(&c, 1, now).unread(Dataset::Tx1);
+    assert!(unread(end - 1) && !unread(end));
+}
+
+#[test]
+fn a_base_of_accounts_only_answers_for_no_storage() {
+    let versions = json!({"accounts": true, "storage": true});
+    let base = |n: u64, status: &str, last: Value| {
+        entry(
+            "state1",
+            n as u8,
+            status,
+            json!({"base": n, "last": last, "versions": versions}),
+        )
+    };
+    let mut accounts = base(50, "live", Value::Null);
+    accounts["kinds"] = json!([21, 22, 23, 24, 25, 26]);
+    // One that is retiring and does not say where it ended is not taken for later blocks.
+    let c = catalog(&[
+        accounts,
+        base(40, "live", Value::Null),
+        base(60, "retiring", Value::Null),
+    ]);
+    let v = View::new(&c, 1, T);
+    assert_eq!(owner(v.state(50, Part::Accounts)), Some(50));
+    assert_eq!(owner(v.state(50, Part::Storage)), Some(40));
+    assert_eq!(owner(v.newest_state(Part::Storage)), Some(40));
+    assert_eq!(owner(v.state(60, Part::Storage)), Some(60));
+    assert_eq!(owner(v.state(61, Part::Accounts)), Some(50));
 }
 
 /// The kinds whose constants the format names are known, the newest ones first of all.
