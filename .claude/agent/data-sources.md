@@ -43,7 +43,8 @@
   history read from the addr1 index on Swarm are candidates; each is shown as
   verified only after it is checked against verified chain data, and the
   list's completeness (and `TRACE` entries) rests on the importer, the catalog's
-  or the one the user configured. Scope and limits: the carve-out under *Data sources*.
+  or the one the user configured, and for blocks not final yet on the head
+  publisher. Scope and limits: the carve-out under *Data sources*.
 - **The bundled checkpoint table (owner's decision D1, 2026-11-20;
   docs/ideas/deep-block-verification.md), Rust engine.** Per network,
   the hash of every 1024th block (entry i = block i*1024) from genesis
@@ -127,7 +128,9 @@
     else the head from p2p. So it may be older than the light client's head, by
     no more than the limit. It never goes back to an older block because the
     source changed: until Swarm has reached the block last reported, p2p
-    answers. Only a reorg takes it back.
+    answers. Only a reorg takes it back. The exception, as today: `eth_getLogs`
+    from the log index takes the index's top for `latest` while that is at most
+    4 blocks behind.
   - **An index that ends before the head** (tx1, addr1) still answers for the
     blocks it covers. The newer blocks come from eth2swarm's `head` dataset
     (blocks and address entries not final yet) or from p2p. What neither covers
@@ -146,7 +149,7 @@
     behind the newest update it has seen. The default feed's key changes only in
     a release; what follows if that key is lost or stolen is open. Only for the
     address index does the catalog also choose whose word counts, the importer's
-    (below).
+    and the head publisher's (below).
   - **Without the embedded Swarm node** (the Java and Go engines, iOS, a build
     without `ant`) and while Tor routing is on, the engine uses p2p only; the
     address history is refused there (below).
@@ -289,7 +292,7 @@
     updates and the origin), `SliceRecord`s (slice descriptors) and
     `BucketRecord`s (buckets, inline or paged), all SOCs of the importer; and
     the content-addressed spill files and bucket pages files they reference.
-    That is everything a lookup reads (the cover and the pending merges come
+    That is everything a lookup in the finalized index reads (the cover and the pending merges come
     from the head). Every chunk is checked before use: a content-addressed
     chunk against its address, a SOC against its address
     (`keccak256(identifier ‖ importer)`, so a peer cannot answer one request
@@ -299,7 +302,9 @@
   - **Blocks not final yet**: the anchors and buckets of the tip index, SOCs of
     the head publisher, checked the same way. Their entries are candidates like
     the others, shown as not final and with their block's hash; the answer names
-    the head publisher for that range, whose completeness rests on its word.
+    the head publisher for that range, whose completeness rests on its word. The
+    tip index leaves roles out by design (`TRACE`, `EMITTER`, `WORD`), so the
+    answer also names the roles missing for that range.
   - **What it is trusted for**: an entry is a candidate, and has one of three
     states. *Verified* once Myotis has checked it against verified chain data
     (a header verified through the existing trust anchors, and the body or
@@ -314,7 +319,9 @@
     which importer key and names every range nobody covered as a gap, never a
     shorter list.
   - **Whose index**: the catalog's importers, or the one the user configured,
-    which then replaces them (owner's decision, 2026-12-25). Several importers in
+    which then replaces them (owner's decision, 2026-12-25), the head publisher
+    of the address entries included: the newest blocks are then a named gap,
+    unless p2p covers them. Several importers in
     the catalog are joined, each for its block range; every answer names them. An update of the
     catalog can name another importer, but never replaces the user's own. A key
     rotation, and what follows a contradicted entry beyond showing it (stop

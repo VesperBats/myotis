@@ -303,7 +303,8 @@ Full text, including the complete minSdk 29 JDK-API budget: `.claude/agent/platf
   the addr1 index on Swarm is a list of candidates, each shown verified only
   after a check against verified chain data (contradicted if the check fails);
   its completeness and its `TRACE` entries
-  rest on the importer, the catalog's or the one the user configured. Scope and limits:
+  rest on the importer, the catalog's or the one the user configured, and for
+  blocks not final yet on the head publisher. Scope and limits:
   `.claude/agent/data-sources.md`.
 - **A parameter that can change the answer must be APPLIED or REFUSED — never
   accepted and silently ignored.** When refusing, use a PERMANENT error code
