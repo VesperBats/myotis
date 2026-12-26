@@ -161,7 +161,7 @@ Fee suggestions are served verified — `eth_gasPrice`, `eth_maxPriorityFeePerGa
 - Exposed over JSON-RPC as `eth_call`, `eth_estimateGas` (§8) and `eth_createAccessList`, and driving ENS (§6). `:myotis-evm:test` and the Rust crate's tests cover the executor stacks with deterministic fixtures; the EL verification-ladder vectors are shared.
 
 **Not implemented / rough edges:**
-- `BLOCKHASH` on the Java engine (refused, see above); `BLOBBASEFEE` reads revm's floor because no excess-blob-gas is passed; an EIP-1898 block object on the state reads is read as `latest` (`eth_call` and `eth_estimateGas` apply `{"blockNumber":…}` and refuse a hash).
+- `BLOCKHASH` on the Java engine (refused, see above); an EIP-1898 block object on the state reads is read as `latest` (`eth_call` and `eth_estimateGas` apply `{"blockNumber":…}` and refuse a hash).
 - A dedicated "simulate" surface that decodes revert reasons for a UI — `eth_call`/`eth_estimateGas` cover the mechanism.
 - Java engine: a cold head-context build (header-chain anchor + first snap fetch on a fresh peer) can take ~15 s; warm calls ~1 s.
 

@@ -24,6 +24,9 @@ import java.util.Objects;
  * @param prevRandao     post-merge {@code PREVRANDAO}; pre-merge this is the difficulty
  * @param chainId        EIP-155 chain id (used by {@code CHAINID} opcode)
  * @param gasLimit       block gas limit
+ * @param excessBlobGas  EIP-4844 {@code excessBlobGas}, which the {@code BLOBBASEFEE} opcode's
+ *                       fee follows from, or null when the header has none (before Cancun);
+ *                       from Cancun on, a call that reads the opcode without it is refused
  */
 public record BlockContext(
         byte[] stateRoot,
@@ -33,7 +36,14 @@ public record BlockContext(
         Address coinbase,
         byte[] prevRandao,
         BigInteger chainId,
-        long gasLimit) {
+        long gasLimit,
+        Long excessBlobGas) {
+
+    /** A block without {@code excessBlobGas}. */
+    public BlockContext(byte[] stateRoot, long blockNumber, long timestamp, BigInteger baseFeePerGas,
+                        Address coinbase, byte[] prevRandao, BigInteger chainId, long gasLimit) {
+        this(stateRoot, blockNumber, timestamp, baseFeePerGas, coinbase, prevRandao, chainId, gasLimit, null);
+    }
 
     public BlockContext {
         Objects.requireNonNull(stateRoot, "stateRoot");
@@ -48,6 +58,11 @@ public record BlockContext(
         Objects.requireNonNull(chainId, "chainId");
         stateRoot = stateRoot.clone();
         prevRandao = prevRandao.clone();
+    }
+
+    /** The block's blob base fee in wei ({@code BLOBBASEFEE}), or null where it is not known. */
+    public BigInteger blobBaseFee() {
+        return BlobBaseFee.of(this);
     }
 
     @Override

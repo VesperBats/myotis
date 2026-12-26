@@ -7,6 +7,7 @@ import io.myotis.evm.EvmExecutionException;
 import org.hyperledger.besu.evm.EVM;
 import org.hyperledger.besu.evm.EvmSpecVersion;
 import org.hyperledger.besu.evm.MainnetEVMs;
+import org.hyperledger.besu.evm.frame.MessageFrame;
 import org.hyperledger.besu.evm.gascalculator.CancunGasCalculator;
 import org.hyperledger.besu.evm.gascalculator.GasCalculator;
 import org.hyperledger.besu.evm.gascalculator.LondonGasCalculator;
@@ -14,6 +15,7 @@ import org.hyperledger.besu.evm.gascalculator.PragueGasCalculator;
 import org.hyperledger.besu.evm.gascalculator.OsakaGasCalculator;
 import org.hyperledger.besu.evm.gascalculator.ShanghaiGasCalculator;
 import org.hyperledger.besu.evm.internal.EvmConfiguration;
+import org.hyperledger.besu.evm.operation.AbstractOperation;
 import org.hyperledger.besu.evm.precompile.MainnetPrecompiledContracts;
 import org.hyperledger.besu.evm.precompile.PrecompileContractRegistry;
 
@@ -53,6 +55,9 @@ import org.hyperledger.besu.evm.precompile.PrecompileContractRegistry;
  * against the spec.
  */
 public final class EvmFactory {
+
+    /** EIP-7516's opcode. */
+    private static final int BLOBBASEFEE = 0x4a;
 
     // Mainnet fork-transition boundaries; revisit these whenever Besu is upgraded.
     public static final long LONDON_BLOCK   = 12_965_000L;
@@ -102,12 +107,15 @@ public final class EvmFactory {
      * unknown chain id fails closed exactly like the Rust engine's UnsupportedChain
      * rather than silently getting mainnet fork times). Refuses exactly what
      * {@link #specFor} refuses.
+     *
+     * <p>From Cancun on, an EVM for a block whose blob base fee is not known refuses the
+     * run that reads it ({@link EvmExecutionError.BlobBaseFeeUnknown}).
      */
     public static EvmAndPrecompiles buildForBlock(BlockContext ctx) {
         EvmSpecVersion spec = specFor(ctx);
         java.math.BigInteger chainId = ctx.chainId();
         EvmConfiguration cfg = EvmConfiguration.DEFAULT;
-        return switch (spec) {
+        EvmAndPrecompiles built = switch (spec) {
             case OSAKA -> osaka(chainId, cfg);
             case PRAGUE -> prague(chainId, cfg);
             case CANCUN -> cancun(chainId, cfg);
@@ -116,6 +124,19 @@ public final class EvmFactory {
             case LONDON -> london(chainId, cfg);
             default -> throw new IllegalStateException("no EVM builder for " + spec);
         };
+        if (spec.ordinal() >= EvmSpecVersion.CANCUN.ordinal() && ctx.blobBaseFee() == null) {
+            // This EVM's own table: MainnetEVMs builds a new one each time.
+            EVM evm = built.evm();
+            evm.getOperationsUnsafe()[BLOBBASEFEE] = new AbstractOperation(
+                    BLOBBASEFEE, "BLOBBASEFEE", 0, 1, evm.getGasCalculator()) {
+                @Override
+                public OperationResult execute(MessageFrame frame, EVM within) {
+                    throw new EvmExecutionException(
+                            new EvmExecutionError.BlobBaseFeeUnknown(ctx.blockNumber()));
+                }
+            };
+        }
+        return built;
     }
 
     /**

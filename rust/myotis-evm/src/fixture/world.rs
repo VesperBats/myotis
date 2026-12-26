@@ -111,6 +111,7 @@ impl EvmFixture {
                 "prevRandao": hex0x(&b.prev_randao),
                 "chainId": quantity(U256::from(b.chain_id)),
                 "slotNumber": b.slot_number.map(|n| quantity(U256::from(n))),
+                "excessBlobGas": b.excess_blob_gas.map(|n| quantity(U256::from(n))),
             },
             "request": self.request,
             "stateOverride": self
@@ -149,7 +150,7 @@ impl EvmFixture {
         only_keys(
             block,
             "block",
-            &["hash", "number", "parentHash", "stateRoot", "timestamp", "baseFeePerGas", "gasLimit", "coinbase", "prevRandao", "chainId", "slotNumber"],
+            &["hash", "number", "parentHash", "stateRoot", "timestamp", "baseFeePerGas", "gasLimit", "coinbase", "prevRandao", "chainId", "slotNumber", "excessBlobGas"],
         )?;
         let context = BlockContext {
             state_root: fixed(required(block, "stateRoot")?, "block.stateRoot")?,
@@ -169,6 +170,11 @@ impl EvmFixture {
             slot_number: match block.get("slotNumber") {
                 None | Some(Value::Null) => None,
                 Some(n) => Some(quantity_u64(n, "block.slotNumber")?),
+            },
+            // Absent from files recorded before BLOBBASEFEE was served: refused in a replay.
+            excess_blob_gas: match block.get("excessBlobGas") {
+                None | Some(Value::Null) => None,
+                Some(n) => Some(quantity_u64(n, "block.excessBlobGas")?),
             },
         };
 
@@ -581,6 +587,7 @@ mod tests {
                 chain_id: 1,
                 gas_limit: 45_000_000,
                 slot_number: None,
+                excess_blob_gas: Some(194_935_605),
             },
             request: request_to_json(&tx),
             balance_overrides: BTreeMap::from([([0xbb; 20], U256::from(10u64).pow(U256::from(19)))]),
