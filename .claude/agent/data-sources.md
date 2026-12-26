@@ -1,7 +1,7 @@
 # Trust and data sources
 
 > Moved verbatim from `CLAUDE.md` (the always-loaded core keeps a summary and points here).
-> Read before adding any data source or touching roost, log-index seeds, `:tx-history`, the Swarm reader (`ant`, the addr1 index, the importer-key setting), or anything Portal would have solved.
+> Read before adding any data source or touching roost, log-index seeds, `:tx-history`, the Swarm readers (`ant`, lc1, blocks1, state1, tx1, the addr1 index, the catalog, the importer-key setting), or anything Portal would have solved.
 
 ## Trust
 
@@ -93,30 +93,42 @@
   anchor. No publisher on Swarm is trusted for an answer.
   - **How each dataset is checked.** lc1: by the light client's own rules, the
     sync committee signatures included; it never supplies the trust anchor.
-    blocks1: a header by its link to a block the light client verified or, for
-    an older block, to the checkpoint table (*Trust*); bodies and receipts
-    against the roots in that header. state1: accounts, slots and code by proof
+    blocks1: a header by its link to a block the light client verified, by a
+    proof against a beacon state it verified (`historical_summaries`) or, for
+    an older block, through another trust anchor under *Trust*; bodies and
+    receipts against the roots in that header. state1: accounts, slots and code by proof
     against such a header's state root. tx1: it only says where a transaction
     is, and the answer is the transaction found in the verified block.
-  - **Not found is not an answer.** That a dataset lacks something proves
+  - **Missing is not an answer.** That a dataset lacks something proves
     nothing: a hash missing from tx1 is never reported as a transaction that
-    does not exist.
+    does not exist. A proof against a verified state root that an account or
+    slot does not exist is an answer.
   - **Swarm first, then p2p.** Where Swarm is stale, lacks the data, does not
     answer, or delivers something that fails its check, the engine asks devp2p
-    or libp2p. An older answer is never passed off as the latest. If p2p has
-    none either, the answer is an error.
-  - **The anchor's age.** Following lc1 from an anchor older than 13 sync
-    committee periods on mainnet, or 3 on Gnosis, is refused unless the app
-    explicitly overrides it.
-  - **The catalog only locates.** The list of datasets and their publishers
-    ships with a default, which an app can replace or turn off at run time. It
-    never makes data verified.
+    or libp2p. If p2p has none either, the answer is an error.
+  - **Stale** is a matter of requests for the latest data only: Swarm is stale
+    when the newest block it can answer from is more than 60 seconds old, by
+    that block's timestamp. A client can set another limit at run time, a longer
+    one included. Every answer names its block, so an older one is never
+    passed off as the head's. A request for a given block has no staleness:
+    Swarm has that block or it does not. An index (tx1, addr1) that ends before
+    the head still answers for the blocks it covers; the newer ones come from
+    the head's records on Swarm or from p2p, and what neither covers is named as
+    a gap.
+  - **The anchor's age.** The engine's bound holds for lc1 as it does for
+    libp2p: an anchor older than 13 sync committee periods on mainnet and
+    Sepolia, or 3 on Gnosis, is refused unless the app explicitly sets another
+    bound.
+  - **The catalog locates.** The list of datasets and their publishers is read
+    from a feed on Swarm, checked against the feed owner's signature. The
+    release ships the default feed, which an app can replace or turn off at run
+    time. The catalog never makes data verified. Only for the address index does
+    it also choose whose word counts, the importer's (below).
   - **Without the embedded Swarm node** (the Java and Go engines, iOS, a build
     without `ant`) and while Tor routing is on, the engine uses p2p only.
-  - Data on Swarm that cannot be checked this way needs its own decision. There
-    is one so far, the address index below, whose first three points (the
-    embedded node, who watches ant, where the reader runs) hold for every read
-    from Swarm.
+  - Other data on Swarm that cannot be checked this way needs its own decision.
+    There is one so far, the address index below. Its first two points (the
+    embedded node, who watches ant) hold for every read from Swarm.
 - **Carve-out for myotis-operated serving infrastructure (owner's decision,
   2026-08-08).** The rule above governs the **wallet**. `roost`, the dedicated
   light-client server (`rust/roost`, docs/design-history/lc-server-design.md), MAY source
@@ -199,16 +211,15 @@
     never a remembered choice.
 
   It does not change the **transport** of the wallet's reads: account, storage
-  and call data still come only from devp2p peers. But every one of them is
+  and call data still come only from devp2p peers or, verified, from Swarm. But every one of them is
   verified against the store this source initializes, so for the root of
   trust it does count.
 - **Carve-out for Swarm reads of the address index (owner's decision,
   2026-11-19, the tracer bullet of docs/ideas/address-history-plan.md).** The
   Rust engine MAY read the published addr1 address index from Swarm, although
   only its entries can be verified, not that the list is complete. The format is
-  eth2swarm's `docs/address-index.md` at the commit the reader names; a later
-  revision of the format needs this rule read again, it is not covered by it
-  automatically.
+  eth2swarm's `docs/address-index.md` at the commit the reader names; moving the
+  reader to a commit that changes this format needs the owner's yes.
   - **The reader is an embedded Swarm light node**: `ant`
     (https://github.com/freedom-hq/ant), linked into the engine, which reaches
     Swarm over libp2p. In production never a separate Swarm process or a local
@@ -267,7 +278,8 @@
     which importer key and names every range nobody covered as a gap, never a
     shorter list.
   - **Whose index**: the catalog's importers, or the one the user configured
-    (owner's decision, 2026-12-25); every answer names them. A key
+    (owner's decision, 2026-12-25); every answer names them. An update of the
+    catalog can name another importer, but never replaces the user's own. A key
     rotation, and what follows a contradicted entry beyond showing it (stop
     trusting the key, warn, report), are open (D3/D4 of the plan).
 

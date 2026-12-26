@@ -23,7 +23,7 @@ against. Do not move them out of `.claude/`, and not into `.claude/rules/`
 | do any release work: tag, version, changelog, checkpoints, bootnodes, seeds, assets, bundles | `.claude/agent/releases.md` |
 | add or bump a dependency, move a toolchain pin, touch build scripts or packaging | `.claude/agent/reproducibility.md` |
 | use a JDK API newer than Java 8 in Android-consumed code, or add HTTP         | `.claude/agent/platform.md`          |
-| add a data source, or touch roost, log-index seeds, `:tx-history`, Portal, the Swarm reader (`ant`, addr1) | `.claude/agent/data-sources.md` |
+| add a data source, or touch roost, log-index seeds, `:tx-history`, Portal, the Swarm readers (`ant`, the eth2swarm datasets, the catalog) | `.claude/agent/data-sources.md` |
 | work on, or come across, a security issue that is not public yet             | `.claude/agent/security-fixes.md`    |
 
 ## Build & Run
@@ -319,7 +319,9 @@ Full text of the rule, the carve-outs and their boundaries: `.claude/agent/data-
   come from Swarm (lc1) or from libp2p (owner's decision, 2026-12-26): the Rust
   engine answers from it only after checking it against a block the light client
   verified, and falls back to p2p where Swarm is stale, lacks the data or fails
-  the check. "Not found" on Swarm is never an answer.
+  the check. For the latest data, stale means more than 60 seconds old; a client
+  can change that limit, and every answer names its block. Data missing on Swarm
+  is never an answer.
 - Four bounded carve-outs exist, each an owner's decision: `roost` may relay
   *self-verifying* consensus objects from a local beacon node, the log index
   may serve a seeded history of a root-committing protocol, at a

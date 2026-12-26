@@ -9,8 +9,11 @@ standing rules, especially:
   trust anchors; the table's scope is in .claude/agent/data-sources.md,
   Trust). Flag any new code path that returns unverified data without
   saying so.
-- Data sources: devp2p/libp2p only in production; HTTP to a local
-  client is debugging-only. No trusted-RPC fallbacks.
+- Data sources: devp2p, libp2p and, in the Rust engine, Swarm in
+  production; HTTP to a local client is debugging-only. No trusted-RPC
+  fallbacks. Data from Swarm is served only after a check against a
+  block the light client verified (exceptions and limits in
+  .claude/agent/data-sources.md).
 - API boundary: hosts talk ONLY to :myotis-api — engine internals
   (node-core/networking/consensus types) must not leak into host
   runtime paths outside the documented exemptions in
