@@ -42,8 +42,9 @@
 //!   history slot that holds it — is refused rather than run against a made-up
 //!   hash.
 //! - **The blob base fee.** Its excess-gas update needs the chain's blob
-//!   schedule, which this crate does not carry: `excessBlobGas` is unknown, and
-//!   `BLOBBASEFEE` is refused unless the block's `blobBaseFee` override sets it.
+//!   schedule, of which this crate has the fee fractions but not the targets:
+//!   `excessBlobGas` is unknown, and `BLOBBASEFEE` is refused unless the
+//!   block's `blobBaseFee` override sets it.
 //! - **`requestsHash`** (EIP-7685), which needs the chain's deposit contract.
 //! - **Amsterdam blocks**: their two-dimensional gas pool and block access
 //!   list are not modelled.
@@ -889,6 +890,7 @@ impl Run<'_> {
             access_list: None,
             trace: None,
             sim: sim.then_some(self.recorder),
+            blob_fee_read: None,
         }
     }
 
@@ -931,8 +933,10 @@ impl Run<'_> {
             beneficiary: Address::from(fee_recipient),
             difficulty: U256::ZERO,
             prevrandao: Some(B256::from(prev_randao)),
-            // Read only by BLOBBASEFEE, which the recorder refuses unless
-            // the override set it.
+            // Read only by BLOBBASEFEE, which the recorder refuses in a call
+            // unless the override set it. A system call runs without the
+            // recorder and would read 0: the chain's system contracts do not
+            // read it, only code a state override put in their place could.
             blob_excess_gas_and_price: Some(BlobExcessGasAndPrice {
                 excess_blob_gas: 0,
                 blob_gasprice: plan.blob_price.unwrap_or(0),

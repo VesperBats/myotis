@@ -196,6 +196,20 @@ public sealed interface EvmExecutionError {
     record UnsupportedFork(String detail) implements Refusal {}
 
     /**
+     * The run read {@code BLOBBASEFEE} and the block's blob base fee is not known: its
+     * context carries no {@code excessBlobGas}, which every header from Cancun on has, or
+     * one no fee can follow from. Refused rather than answered with a made-up fee.
+     */
+    record BlobBaseFeeUnknown(long blockNumber) implements Refusal {
+        @Override
+        public String detail() {
+            return "the call reads the blob base fee (BLOBBASEFEE), which does not follow from what this node"
+                    + " has of block " + blockNumber + "'s header (excessBlobGas, EIP-4844); refusing to run it"
+                    + " against a made-up value";
+        }
+    }
+
+    /**
      * A request this engine will not answer on this build, and no retry changes
      * that: hosts serve {@link #detail()} as the PERMANENT JSON-RPC -32602, never
      * the retryable -32000 a client would spin on (CLAUDE.md apply-or-refuse).

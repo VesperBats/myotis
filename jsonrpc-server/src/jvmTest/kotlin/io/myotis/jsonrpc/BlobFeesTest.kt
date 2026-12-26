@@ -3,52 +3,24 @@ package io.myotis.jsonrpc
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import java.io.File
 import java.math.BigInteger
 
 /**
- * `eth_blobBaseFee`'s computation (#715) against full nodes: each vector is a
- * real block's `timestamp` and `excessBlobGas` and the `baseFeePerBlobGas` the
- * node's own `eth_feeHistory` answered for that block (mainnet via
- * rpc.flashbots.net, Sepolia via sepolia.gateway.tenderly.co, Gnosis via
- * gnosis.drpc.org, fetched 2026-11-03; Chiado via gnosis-chiado-rpc.publicnode.com,
- * 2026-11-04), one or more per blob fee era.
+ * `eth_blobBaseFee`'s computation (#715) against full nodes: real blocks of every
+ * blob fee era in `rust/testdata/evm/blob-base-fees.txt`, which says where they come
+ * from and which the engines' `BLOBBASEFEE` tests read too.
  */
 class BlobFeesTest {
 
-    private class Vector(val chainId: Long, val block: Long, val timestamp: Long, val excess: Long, val fee: Long)
-
-    private val vectors = listOf(
-        // Mainnet: Cancun, Prague (fee at the floor), Osaka before BPO1 (Prague's
-        // fraction), BPO1, BPO2.
-        Vector(1, 22_000_000, 1_741_410_875, 22_151_168, 761),
-        Vector(1, 22_300_000, 1_745_028_923, 58_195_968, 37_202_675),
-        Vector(1, 23_600_000, 1_760_735_723, 1_966_080, 1),
-        Vector(1, 23_940_000, 1_764_855_107, 76_677_072, 4_465_024),
-        Vector(1, 23_980_000, 1_765_341_539, 134_563_573, 10_046_639),
-        Vector(1, 24_000_000, 1_765_584_371, 117_695_473, 1_331_338),
-        Vector(1, 24_200_000, 1_767_996_347, 170_475_583, 2_168_784),
-        Vector(1, 25_000_000, 1_777_637_363, 194_935_605, 17_593_154),
-        // Sepolia: Cancun, Prague, BPO2, and Amsterdam (BPO2's fraction kept).
-        Vector(11_155_111, 5_500_000, 1_710_621_432, 80_216_064, 27_234_271_276),
-        Vector(11_155_111, 9_000_000, 1_755_386_580, 88_866_816, 50_930_759),
-        Vector(11_155_111, 9_200_000, 1_757_828_772, 123_207_680, 48_438_838_333),
-        Vector(11_155_111, 11_000_000, 1_780_724_904, 233_457_503, 475_467_791),
-        Vector(11_155_111, 11_800_000, 1_790_592_324, 208_534_403, 56_335_511),
-        Vector(11_155_111, 12_050_000, 1_793_644_908, 198_006_004, 22_880_417),
-        // Gnosis: the 1 gwei floor.
-        Vector(100, 49_080_000, 1_793_666_620, 0, 1_000_000_000),
-        // Chiado: its Cancun era with blob gas in excess (the 1_112_826 fraction
-        // over the 1 gwei floor), and the floor itself.
-        Vector(10_200, 8_098_977, 1_707_210_330, 131_072, 1_124_999_975),
-        Vector(10_200, 8_098_988, 1_707_210_385, 262_144, 1_265_624_944),
-        Vector(10_200, 23_837_766, 1_793_781_760, 0, 1_000_000_000),
-    )
-
     @Test fun matchesFullNodes_inEveryEra() {
-        for (v in vectors) {
-            val answer = BlobFees.baseFeePerBlobGas(v.chainId, v.timestamp, v.excess.toULong())
-            val hex = (answer as? BlobFees.Answer.Fee)?.hexWei
-            assertEquals("0x" + v.fee.toString(16), hex, "chain ${v.chainId} block ${v.block}")
+        val blocks = File("../rust/testdata/evm/blob-base-fees.txt").readLines()
+            .filter { it.isNotEmpty() && !it.startsWith("#") }
+        assertTrue(blocks.size >= 20, "${blocks.size} blocks")
+        for (line in blocks) {
+            val (chainId, _, timestamp, excess, fee) = line.split(" ").map { it.toLong() }
+            val answer = BlobFees.baseFeePerBlobGas(chainId, timestamp, excess.toULong())
+            assertEquals("0x" + fee.toString(16), (answer as? BlobFees.Answer.Fee)?.hexWei, line)
         }
     }
 

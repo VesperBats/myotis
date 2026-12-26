@@ -70,6 +70,12 @@ pub(crate) struct RequestInspector<'a> {
     /// stops a run that reads what the simulation cannot serve
     /// ([`SimRecorder`]). `None` on every other run.
     pub(crate) sim: Option<&'a SimRecorder>,
+    /// Set for a block from Cancun on whose blob base fee is not known: a run
+    /// that reads BLOBBASEFEE sets the flag and stops, and is refused
+    /// ([`EvmError::BlobBaseFeeUnknown`]). `None` where the fee is known, before
+    /// Cancun (an invalid opcode there), and in a simulation, where the
+    /// recorder refuses it in the calls (not in the system calls).
+    pub(crate) blob_fee_read: Option<&'a std::cell::Cell<bool>>,
 }
 
 /// The recorders a run carries beyond the request's own bookkeeping: each one
@@ -95,6 +101,18 @@ impl<CTX: ContextTr> Inspector<CTX> for RequestInspector<'_> {
             if sim.step(interp) {
                 // A read the simulation refuses: stop here, and every frame
                 // above stops at its next step (the run is refused).
+                interp.bytecode.set_action(InterpreterAction::Return(InterpreterResult {
+                    result: InstructionResult::Stop,
+                    output: Default::default(),
+                    gas: interp.gas,
+                }));
+                return;
+            }
+        }
+        if let Some(read) = self.blob_fee_read {
+            if read.get() || interp.bytecode.opcode() == revm::bytecode::opcode::BLOBBASEFEE {
+                // As above: every frame stops at its next step.
+                read.set(true);
                 interp.bytecode.set_action(InterpreterAction::Return(InterpreterResult {
                     result: InstructionResult::Stop,
                     output: Default::default(),
@@ -1102,6 +1120,8 @@ impl EvmExecutor {
             recorder.reset();
         }
 
+        let blob_fee_read = std::cell::Cell::new(false);
+        let blob_fee_unknown = spec.is_enabled_in(SpecId::CANCUN) && ctx.blob_base_fee().is_none();
         let mut evm = Context::mainnet()
             .with_ref_db(db)
             .with_block(ctx.block_env())
@@ -1112,12 +1132,16 @@ impl EvmExecutor {
                 access_list: recorders.access_list,
                 trace: recorders.trace,
                 sim: None,
+                blob_fee_read: blob_fee_unknown.then_some(&blob_fee_read),
             });
 
         let result = evm.inspect_tx(tx);
         // Cancellation takes precedence over an interpreter stop (including a
         // cancelled nested call) or a just-finished indivisible precompile.
         self.oracle.check_request()?;
+        if blob_fee_read.get() {
+            return Err(EvmError::BlobBaseFeeUnknown { block_number: ctx.block_number });
+        }
         Ok(result.map_err(map_evm_error)?.result)
     }
 
@@ -1705,7 +1729,7 @@ mod tests {
     #[test]
     fn cancelled_instruction_sets_stop_without_running_bytecode() {
         let mut interpreter = Interpreter::default_ext();
-        RequestInspector { oracle: &CancelledOracle, code_needed: None, access_list: None, trace: None, sim: None }
+        RequestInspector { oracle: &CancelledOracle, code_needed: None, access_list: None, trace: None, sim: None, blob_fee_read: None }
             .step(&mut interpreter, &mut Context::mainnet());
         assert!(interpreter.bytecode.action().is_some());
     }
@@ -1726,6 +1750,7 @@ mod tests {
             chain_id: 1,
             gas_limit: 30_000_000,
             slot_number: None, // mainnet has no Amsterdam date: no slot in the header
+            excess_blob_gas: None, // what BLOBBASEFEE needs, for the tests that read it
         }
     }
 
@@ -4246,6 +4271,52 @@ mod tests {
         fn fetch_bytecode(&self, _: &[u8; 32]) -> Result<Vec<u8>, OracleError> {
             panic!("a refused context must not fetch")
         }
+    }
+
+    /// BLOBBASEFEE PUSH1 0 MSTORE PUSH1 0x20 PUSH1 0 RETURN: returns the fee.
+    const BLOBBASEFEE_CODE: [u8; 9] = [0x4a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+
+    #[test]
+    fn blobbasefee_returns_the_blocks_own_fee() {
+        let exec = executor_with(BLOBBASEFEE_CODE.to_vec(), None);
+        // Mainnet block 25,000,000 and a full node's fee for it (`blob_fee`).
+        let mut c = ctx(25_000_000, 1_777_637_363);
+        c.excess_blob_gas = Some(194_935_605);
+        let out = exec.call_view(TARGET, &[], &c).unwrap();
+        assert_eq!(U256::from_be_slice(&out), U256::from(17_593_154u64));
+        // Sepolia on Amsterdam, block 12,050,000.
+        let mut c = sepolia_ctx(1_793_644_908);
+        c.excess_blob_gas = Some(198_006_004);
+        let out = exec.call_view(TARGET, &[], &c).unwrap();
+        assert_eq!(U256::from_be_slice(&out), U256::from(22_880_417u64));
+    }
+
+    #[test]
+    fn blobbasefee_without_a_known_fee_is_refused_for_good() {
+        let refused = |e: EvmError| {
+            assert!(matches!(e, EvmError::BlobBaseFeeUnknown { block_number: 25_000_000 }), "{e:?}");
+            assert!(e.is_refusal(), "{e:?}");
+        };
+        let mut c = ctx(25_000_000, 1_777_637_363);
+        let exec = executor_with(BLOBBASEFEE_CODE.to_vec(), None);
+        for excess in [None, Some(u64::MAX)] {
+            c.excess_blob_gas = excess;
+            refused(exec.call_view(TARGET, &[], &c).unwrap_err());
+            refused(exec.estimate_gas([0; 20], TARGET, &[], U256::ZERO, &c).unwrap_err());
+        }
+        // Read in an inner call whose outcome the outer frame ignores: refused all
+        // the same. Without calldata the code calls itself with one byte of it,
+        // drops the result and stops; with calldata it reads the fee.
+        let nested = [
+            0x36, 0x60, 0x12, 0x57, 0x60, 0x00, 0x60, 0x00, 0x60, 0x01, 0x60, 0x00, 0x5f, 0x30, 0x5a,
+            0xf1, 0x50, 0x00, 0x5b, 0x4a,
+        ];
+        refused(executor_with(nested.to_vec(), None).call_view(TARGET, &[], &c).unwrap_err());
+        // A call that does not read it needs no fee.
+        assert!(executor_with(vec![0x00], None).call_view(TARGET, &[], &c).is_ok());
+        // Before Cancun the opcode is invalid, not refused.
+        let e = exec.call_view(TARGET, &[], &ctx(17_500_000, CANCUN_TIME - 1)).unwrap_err();
+        assert!(matches!(e, EvmError::Halted { .. }), "{e:?}");
     }
 
     /// SLOTNUM PUSH1 0 MSTORE PUSH1 0x20 PUSH1 0 RETURN — returns the slot.

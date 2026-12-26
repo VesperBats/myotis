@@ -149,3 +149,9 @@ each one:
 
 To re-record, run the requests in the file against a geth node at a recent
 block, and update `base`, `accounts` and the responses together.
+
+## `blob-base-fees.txt`
+
+Real blocks and the blob base fee a full node gave for each, read by the tests of the
+three blob schedules (`eth_blobBaseFee` and the `BLOBBASEFEE` opcode of both engines).
+The file says where each came from.

@@ -359,7 +359,7 @@ Identical to the SNAP / state-data trust model:
 
 - **State**: every read backed by a Merkle proof against a verified `stateRoot`.
 - **Bytecode**: verified by `keccak256(code) == codeHash` against the (proof-verified) account.
-- **Block context** (`block.number`, `block.timestamp`, `coinbase`, `prevRandao`, `baseFeePerGas`, `gasLimit`, `chainId`): supplied from a verified block header.
+- **Block context** (`block.number`, `block.timestamp`, `coinbase`, `prevRandao`, `baseFeePerGas`, `gasLimit`, `chainId`, `excessBlobGas` for the blob base fee): supplied from a verified block header.
 - **No peer trust**: a peer cannot influence execution outcomes by lying about state — they can only refuse to serve, which surfaces as a clean failure rather than a wrong answer.
 
 ### Current Use Cases

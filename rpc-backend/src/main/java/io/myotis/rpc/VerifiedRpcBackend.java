@@ -1855,7 +1855,8 @@ public final class VerifiedRpcBackend implements io.myotis.api.VerifiedReads,
                 io.myotis.evm.Address.of(header.beneficiary.toArrayUnsafe()),
                 header.mixHashOrPrevRandao.toArrayUnsafe(),
                 java.math.BigInteger.valueOf(conn.getNetwork().networkId()),
-                header.gasLimit);
+                header.gasLimit,
+                header.excessBlobGas >= 0 ? header.excessBlobGas : null);
     }
 
     /**
@@ -1911,7 +1912,8 @@ public final class VerifiedRpcBackend implements io.myotis.api.VerifiedReads,
                         io.myotis.evm.Address.of(exec.feeRecipient()),
                         exec.prevRandao(),
                         java.math.BigInteger.valueOf(conn.getNetwork().networkId()),
-                        exec.gasLimit());
+                        exec.gasLimit(),
+                        exec.excessBlobGas());
                 blockNumber = exec.blockNumber();
                 blockHash = exec.blockHash();
             } else {
@@ -2595,7 +2597,7 @@ public final class VerifiedRpcBackend implements io.myotis.api.VerifiedReads,
      *  not name a block: an answer also depends on the base fee (a fee cap is checked
      *  against it, and {@code GASPRICE} reads the price it sets), the gas limit (the
      *  estimate's ceiling), and {@code NUMBER}, {@code TIMESTAMP}, {@code COINBASE},
-     *  {@code PREVRANDAO} and {@code CHAINID}. Two blocks of a post-Cancun chain never share
+     *  {@code PREVRANDAO}, {@code CHAINID} and {@code BLOBBASEFEE}. Two blocks of a post-Cancun chain never share
      *  a root, since every block writes its beacon root (EIP-4788), but the key does not
      *  rest on that. Package-private for its test. */
     static String blockKey(io.myotis.evm.BlockContext c) {
@@ -2606,7 +2608,8 @@ public final class VerifiedRpcBackend implements io.myotis.api.VerifiedReads,
                 + ":" + Long.toHexString(c.gasLimit())
                 + ":" + Bytes.wrap(c.coinbase().toByteArray()).toHexString()
                 + ":" + Bytes.wrap(c.prevRandao()).toHexString()
-                + ":" + c.chainId().toString(16);
+                + ":" + c.chainId().toString(16)
+                + ":" + (c.excessBlobGas() == null ? "-" : Long.toHexString(c.excessBlobGas()));
     }
 
     /** The eth_estimateGas replay key: the block ({@link #blockKey}) and every field that
