@@ -69,7 +69,8 @@ test('every call of the Rust tests gives the same answer here', async () => {
 });
 
 test('BLOBBASEFEE is the fee of the block, and an EvmError at a header without excess blob gas', async () => {
-  const c = world.calls.at(-1);
+  // The contract of evm's tests that returns the opcode (`BLOB`).
+  const c = world.calls.find((x) => x.to === '0x' + '16'.repeat(20));
   const w = evm.world(world.header, world.chainId);
   // Mainnet block 24,000,000's fee (rust/testdata/evm/blob-base-fees.txt).
   assert.equal(BigInt((await w.call(c.to, c.data, reader())).output), 1_331_338n);
