@@ -1,7 +1,7 @@
 # swarm-datasets — the readers of the eth2swarm datasets (rust/swarm-datasets): a Cargo
 # workspace of its own (rust/Cargo.toml `exclude`), so ci.yml and rust-clippy.yml do not
-# see it. No shipped artifact links it. The wasm build is a check that the reader still
-# builds for a browser, where third-party apps use it.
+# see it. No shipped artifact links it. Third-party apps use the readers in a browser: the two
+# wasm modules are built as they would ship, and their JavaScript is tested in Node.
 #
 # The datasets' format crate comes from VesperBats/eth2swarm by git, pinned to a commit
 # (cargo-locks.yml, *No git sources in any lock*).
@@ -18,6 +18,9 @@ on:
       # The light client lc1's reader verifies with, by path.
       - "rust/myotis-consensus/**"
       - "rust/myotis-bls/**"
+      # The EVM of the browser's second module, by path.
+      - "rust/myotis-evm/**"
+      - "rust/myotis-core/**"
       - "rust/Cargo.toml"
       - ".github/workflows/swarm-datasets.yml"
       - ".github/actions/rust-toolchain/**"
@@ -28,6 +31,9 @@ on:
       # The light client lc1's reader verifies with, by path.
       - "rust/myotis-consensus/**"
       - "rust/myotis-bls/**"
+      # The EVM of the browser's second module, by path.
+      - "rust/myotis-evm/**"
+      - "rust/myotis-core/**"
       - "rust/Cargo.toml"
       - ".github/workflows/swarm-datasets.yml"
       - ".github/actions/rust-toolchain/**"
@@ -41,7 +47,7 @@ jobs:
   test:
     name: dataset readers tests, clippy and wasm build
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    timeout-minutes: 40
     permissions:
       contents: read
     steps:
@@ -56,7 +62,7 @@ jobs:
       - name: Format
         # By package: `--all` would take in the engine's workspace, a path dependency,
         # which is not formatted with rustfmt.
-        run: cargo fmt --manifest-path rust/swarm-datasets/Cargo.toml -p myotis-swarm-reader --check
+        run: cargo fmt --manifest-path rust/swarm-datasets/Cargo.toml -p myotis-swarm-reader -p myotis-swarm-wasm -p myotis-swarm-evm --check
       - name: Tests
         run: cargo test --locked --manifest-path rust/swarm-datasets/Cargo.toml --workspace --all-features
       - name: Clippy
@@ -70,5 +76,28 @@ jobs:
         run: |
           command -v clang || { sudo apt-get update && sudo apt-get install -y clang; }
           clang --version | head -1
-      - name: Builds for wasm32-unknown-unknown
-        run: cargo build --locked --manifest-path rust/swarm-datasets/Cargo.toml -p myotis-swarm-reader --target wasm32-unknown-unknown
+      # Two builds, so that the readers' features are not unified with the EVM's.
+      - name: The browser's modules
+        working-directory: rust/swarm-datasets
+        run: |
+          set -euo pipefail
+          for crate in myotis-swarm-wasm myotis-swarm-evm; do
+            cargo build --locked -p "$crate" --target wasm32-unknown-unknown --profile wasm
+            wasm="target/wasm32-unknown-unknown/wasm/${crate//-/_}.wasm"
+            echo "$crate: $(stat -c %s "$wasm") bytes, gzip -9 $(gzip -9c "$wasm" | wc -c) bytes"
+            # A module that imports from JavaScript would need glue that no caller has.
+            node -e '
+              const m = new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));
+              const i = WebAssembly.Module.imports(m);
+              if (i.length) { console.error("::error::the module imports", JSON.stringify(i)); process.exit(1); }
+            ' "$wasm"
+          done
+      # A run that passed no test fails. TAP: the count is read from its "# pass N" line.
+      - name: Their JavaScript
+        working-directory: rust/swarm-datasets
+        run: |
+          set -euo pipefail
+          node --version
+          node --test --test-reporter=tap wasm/js/test/*.test.mjs 2>&1 | tee "$RUNNER_TEMP/node.log"
+          ran=$(awk '/^# pass / { print $3 }' "$RUNNER_TEMP/node.log")
+          [ "${ran:-0}" -gt 0 ] || { echo "::error::node --test ran no tests."; exit 1; }

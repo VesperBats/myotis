@@ -1,0 +1,38 @@
+# The dataset readers in the browser
+
+Reads the eth2swarm datasets (Ethereum's history and state on Swarm) and checks every byte
+before it says anything. Two WebAssembly modules and the JavaScript around them:
+
+- `myotis_swarm_wasm.wasm` (this crate): the readers of `../reader`.
+- `myotis_swarm_evm.wasm` (`../evm`): Myotis's EVM, for `eth_call` over state read from state1.
+  A page loads it only if it runs calls.
+- `js/`: ES modules without dependencies. `e2s.mjs` loads the first module, `evm.mjs` the
+  second; `lc1.mjs`, `blocks1.mjs`, `tx1.mjs`, `addr1.mjs`, `state1.mjs` and `catalog.mjs`
+  read the datasets.
+
+The modules import nothing and do no I/O. The caller passes a source with two functions,
+`chunk(address)` and `bytes(reference, length)`, which ask a Swarm node; nothing it returns is
+trusted. How to use each reader is in eth2swarm's
+[wasm-readers.md](https://github.com/VesperBats/eth2swarm/blob/main/docs/wasm-readers.md), with
+one difference here: `lc1.mjs`'s `checkSummaries` also takes `now` (unix seconds), and
+`LightClient`'s `applyUpdate` and `checkSummaries` take the clock's slot. An object signed after
+it is refused.
+
+## Build and test
+
+From `rust/swarm-datasets`, each module by a build of its own:
+
+```bash
+cargo build --locked -p myotis-swarm-wasm --target wasm32-unknown-unknown --profile wasm
+cargo build --locked -p myotis-swarm-evm --target wasm32-unknown-unknown --profile wasm
+node --test wasm/js/test/*.test.mjs
+```
+
+`blst`'s C code needs clang. `E2S_WASM` and `E2S_EVM_WASM` name other module files for the tests.
+
+## Where it comes from
+
+Moved from eth2swarm (`crates/wasm`, `crates/evm`, `testdata/`) at commit
+0a84f94bcf8cbfb2055166256575399d74cd0933. `tests/*-store.bin` and `tests/blocks1-mainnet*.bin`
+are datasets that eth2swarm's own writers made, and `testdata/` its reader vectors: they cannot
+be made again here, so they show that this reader reads what the publisher writes.

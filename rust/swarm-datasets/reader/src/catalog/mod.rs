@@ -22,7 +22,7 @@ pub use read::{Answer, FeedRead, Kept, Need};
 
 use crate::alloy_primitives::{Address, address};
 pub use ethswarm_format::catalog::{
-    Catalog, Coverage, Dataset, Entry, MAX_FILE, Moved, Status, TOPIC, parse,
+    Catalog, Coverage, Dataset, Entry, MAX_FILE, Moved, Status, TOPIC, format_day, parse,
 };
 use std::collections::BTreeMap;
 
