@@ -579,7 +579,7 @@ fn what_a_miss_is_about_is_said() {
         tx1("ended", 80, Value::Null),
         // Two that grow, each as far as it has got, one of them over a finished range.
         tx1("live", 55, Value::Null),
-        tx1("live", 0, Value::Null),
+        tx1("live", 0, json!(1000)),
         entry(
             "state1",
             2,
@@ -593,6 +593,8 @@ fn what_a_miss_is_about_is_said() {
     assert_eq!(covered.ranges, [(10, 30), (50, 60)]);
     let growing: Vec<_> = covered.growing.iter().map(|(first, _)| *first).collect();
     assert_eq!(growing, [55, 0]);
+    let c = catalog(&[entry("blocks1", 3, "live", json!({"first": 5, "last": 9}))]);
+    assert_eq!(owner(View::new(&c, 1, T).block(10)), Some(3));
     let none = v.covered(Dataset::Addr1).unwrap();
     assert!(none.ranges.is_empty() && none.growing.is_empty());
     for d in [Dataset::State1, Dataset::Lc1, Dataset::Head] {

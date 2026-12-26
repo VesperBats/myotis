@@ -213,9 +213,11 @@ impl Catalogs {
         })
     }
 
-    /// Whether to read the feed at `now` (unix seconds): when it, or the feed it moved to,
-    /// was never read, a day after the last read, and at once when records are `missing`; but
-    /// never within an hour of the last try. (Single misses are routine: a hash tx1 does not hold.)
+    /// Whether to read the feed at `now` (unix seconds): when it was never read, a day after
+    /// the last read, and after an hour when records are `missing` (single misses are routine:
+    /// a hash tx1 does not hold) or the feed it moved to was never read. Never within an hour
+    /// of the last try, as far as this value knows of one: tries are not saved, and are
+    /// forgotten with a change of the setting; then only the last read that went well counts.
     pub fn due(&self, now: u64, missing: bool) -> bool {
         // A time after `now` is from a clock that was wrong: it holds nothing back.
         let within = |t: u64, s: u64| t <= now && now - t < s;
@@ -225,8 +227,7 @@ impl Catalogs {
         if self.tried.is_some_and(|t| within(t, HOURLY)) {
             return false;
         }
-        // A move not made yet is tried again as after a read that failed. (`tried` is not
-        // saved: after a start the last read of the feed set stands for it.)
+        // A move not made yet is tried again as after a read that failed.
         let next = self.next_of(owner);
         let moving = next.is_some_and(|next| !self.kept.contains_key(&next));
         let wait = if missing || moving { HOURLY } else { DAILY };

@@ -100,13 +100,14 @@ impl<'a> View<'a> {
         let (mut closed, mut growing) = (vec![], vec![]);
         for e in self.entries(dataset) {
             match e.coverage {
+                // Also one that names a last block, against the format: it may not be there yet.
+                Coverage::Blocks { first, .. } if e.status == Status::Live => {
+                    growing.push((first, e));
+                }
                 Coverage::Blocks {
                     first,
                     last: Some(last),
                 } => closed.push((first, last)),
-                Coverage::Blocks { first, last: None } if e.status == Status::Live => {
-                    growing.push((first, e));
-                }
                 _ => {}
             }
         }
@@ -126,7 +127,7 @@ impl<'a> View<'a> {
     pub fn block(&self, n: u64) -> Option<&'a Entry> {
         let list = self.entries(Dataset::Blocks1);
         let holds = |e: &&Entry| match e.coverage {
-            Coverage::Blocks { first, last } => first <= n && last.is_none_or(|l| n <= l),
+            Coverage::Blocks { first, last } => first <= n && reaches(e, last, n),
             _ => false,
         };
         let mut fit = list.into_iter().filter(holds);
@@ -142,7 +143,7 @@ impl<'a> View<'a> {
     /// record says. One that is not live and does not say where it ended comes after all others,
     /// except at its base, where it ranks like them.
     pub fn state(&self, n: u64, part: Part) -> Option<&'a Entry> {
-        let after = |e: &Entry, last: Option<u64>| last.is_none_or(|l| n <= l) && follows(e, part);
+        let after = |e: &Entry, last: Option<u64>| reaches(e, last, n) && follows(e, part);
         let fits = |e: &Entry| match e.coverage {
             Coverage::State { base, last, .. } => {
                 has(e, part) && (n == base || (n > base && after(e, last)))
@@ -185,6 +186,12 @@ impl<'a> View<'a> {
             .into_iter()
             .find(|e| e.status == Status::Live)
     }
+}
+
+/// Whether an entry with this `last` may have block `n`, above its first. A live one grows,
+/// also if it names a last block against the format.
+fn reaches(e: &Entry, last: Option<u64>, n: u64) -> bool {
+    e.status == Status::Live || last.is_none_or(|l| n <= l)
 }
 
 /// Whether an entry no longer grows and does not say where it ended.
