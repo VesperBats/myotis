@@ -4362,6 +4362,7 @@ dependencies = [
  "myotis-evm",
  "myotis-wire",
  "rustls",
+ "sha2 0.10.9",
  "snap",
  "socket2 0.6.5",
  "tokio",

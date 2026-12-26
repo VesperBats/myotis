@@ -500,6 +500,8 @@ pub async fn serve(
             cl_fork_watch: None,
             // A server reports no data usage.
             traffic: None,
+            // Subscribes to no gossip topic.
+            gossip: None,
         },
     )
     .map_err(|e| anyhow!("starting the libp2p host: {e}"))?;

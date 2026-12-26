@@ -144,6 +144,17 @@ struct Args {
     /// libp2p light-client host QUIC (UDP) port. 0 = OS-assigned, the default.
     #[arg(long, default_value_t = 0, value_name = "PORT")]
     libp2p_quic_port: u16,
+    /// Run the early head (docs/how-it-works/early-head.md): join the
+    /// beacon_block and sync_committee gossip topics and verify the newest
+    /// block by the sync committee's own signatures seconds into its slot.
+    /// Once two thirds of the committee (342 of 512) signed it, the block is
+    /// verified like the optimistic head, and eth_getProof serves at its state
+    /// root for its own number or hash. Never final; myotis_status reports it
+    /// as `earlyHead`. Costs bandwidth (blocks and ~512 signatures a slot) and
+    /// CPU (one BLS check each). Off by default; the same as
+    /// MYOTIS_EARLY_HEAD=on in the environment.
+    #[arg(long)]
+    early_head: bool,
 }
 
 impl Args {
@@ -157,6 +168,12 @@ impl Args {
 
 fn main() {
     let args = Args::parse();
+    // The engine reads the early head from its environment when it builds a
+    // network's config (`ChainConfig::with_env_overrides`); set here, before
+    // any thread exists.
+    if args.early_head {
+        std::env::set_var("MYOTIS_EARLY_HEAD", "on");
+    }
     if let Err(e) = run(args) {
         // The log drain only runs once the engine has started, so whatever
         // the engine logged on the way to this error (a refused create or
@@ -636,6 +653,13 @@ mod tests {
             "--discv4-port", "30305", "--discv5-port", "9005", "--libp2p-port", "9105", "--libp2p-quic-port", "9106",
         ]);
         assert_eq!(all.listen_ports(), Some([30305, 9005, 9105, 9106]));
+    }
+
+    #[test]
+    fn the_early_head_is_off_unless_asked_for() {
+        assert!(!parse(&[]).early_head);
+        assert!(parse(&["--early-head"]).early_head);
+        assert!(Args::try_parse_from(["myotis-rpcd", "--early-head", "half"]).is_err());
     }
 
     #[test]
