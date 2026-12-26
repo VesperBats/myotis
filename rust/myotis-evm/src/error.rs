@@ -51,6 +51,11 @@ pub enum EvmError {
     /// be a well-formed wrong answer, and no retry can fix that. A refusal
     /// ([`EvmError::is_refusal`]).
     UnexpectedSlotNumber { block_number: u64 },
+    /// The run read BLOBBASEFEE and the block's blob base fee is not known: its
+    /// context carries no `excessBlobGas`, which every header from Cancun on
+    /// has, or one no fee can follow from. Refused rather than answered with a
+    /// made-up fee. A refusal ([`EvmError::is_refusal`]).
+    BlobBaseFeeUnknown { block_number: u64 },
     /// The request's transaction object is one no transaction could be (a
     /// type-4 request without an authorization list, a tip above its fee cap,
     /// a `chainId` for another chain, …): refused before any state is read,
@@ -138,6 +143,7 @@ impl EvmError {
             self,
             EvmError::MissingSlotNumber { .. }
                 | EvmError::UnexpectedSlotNumber { .. }
+                | EvmError::BlobBaseFeeUnknown { .. }
                 | EvmError::InvalidRequest { .. }
                 | EvmError::CallBudgetExceeded { .. }
                 | EvmError::SimulationNotServed { .. }
@@ -190,6 +196,7 @@ impl EvmError {
             EvmError::IterationLimitExceeded { .. } => "iteration limit exceeded",
             EvmError::MissingSlotNumber { .. } => "missing slot number",
             EvmError::UnexpectedSlotNumber { .. } => "unexpected slot number",
+            EvmError::BlobBaseFeeUnknown { .. } => "blob base fee unknown",
             EvmError::InvalidRequest { .. } => "invalid request",
             EvmError::GasAllowanceExceeded { .. } => "gas allowance exceeded",
             EvmError::InsufficientFundsForTransfer => "insufficient funds for transfer",
@@ -239,6 +246,12 @@ impl std::fmt::Display for EvmError {
                 "block {block_number} carries an EIP-7843 slot number, so it is an Amsterdam \
                  block, but this build's fork table puts it before Amsterdam; refusing to run \
                  it under the older fork's rules"
+            ),
+            EvmError::BlobBaseFeeUnknown { block_number } => write!(
+                f,
+                "the call reads the blob base fee (BLOBBASEFEE), which does not follow from what \
+                 this node has of block {block_number}'s header (excessBlobGas, EIP-4844); \
+                 refusing to run it against a made-up value"
             ),
             EvmError::InvalidRequest { detail } => write!(f, "invalid transaction object: {detail}"),
             // geth's exact messages (gasestimator / core.ErrInsufficientFundsForTransfer):

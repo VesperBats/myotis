@@ -548,6 +548,10 @@ public final class DefaultEvmExecutor implements EvmExecutor {
         var targetAccount = scope.get(besuTarget);
         Code code = resolveCode(evm, scope, targetAccount);
 
+        // Unknown from Cancun on: the EVM refuses the run that reads it, so this ZERO is
+        // never observable (EvmFactory.buildForBlock).
+        java.math.BigInteger blobBaseFee = blockContext.blobBaseFee();
+
         MessageFrame frame = MessageFrame.builder()
                 .type(MessageFrame.Type.MESSAGE_CALL)
                 .worldUpdater(scope)
@@ -556,7 +560,7 @@ public final class DefaultEvmExecutor implements EvmExecutor {
                 .originator(besuSender)
                 .contract(besuTarget)
                 .gasPrice(plan.price())
-                .blobGasPrice(Wei.ZERO)
+                .blobGasPrice(blobBaseFee == null ? Wei.ZERO : Wei.of(blobBaseFee))
                 .inputData(Bytes.wrap(plan.data()))
                 .sender(besuSender)
                 .value(callValue)

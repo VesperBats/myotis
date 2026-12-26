@@ -7701,6 +7701,7 @@ mod simulate_tests {
             chain_id: 1,
             gas_limit: quantity(&base["gasLimit"]),
             slot_number: None,
+            excess_blob_gas: None,
         };
         let sim_base = SimBase { ctx, hash: word(&base["hash"]), gas_used: quantity(&base["gasUsed"]) };
         // The accounts the runs touch that hold a balance on mainnet (no code,
