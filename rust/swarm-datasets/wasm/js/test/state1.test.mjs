@@ -1,6 +1,6 @@
-// state1.mjs in Node: accounts read from two bases the Rust tests publish over a made-up
-// chain and keep current (wasm/tests/state1-store.bin, `the_node_fixture_is_current`
-// in src/state1/node_fixture.rs), each proved against its block's header from blocks1. Run
+// state1.mjs in Node: accounts read from two bases eth2swarm's Rust tests publish over
+// a made-up chain (wasm/tests/state1-store.bin, `the_node_fixture_is_current`
+// in eth2swarm's src/state1/node_fixture.rs), each proved against its block's header from blocks1. Run
 // after building the module, as lc1.test.mjs says.
 
 import { test } from 'node:test';
@@ -381,7 +381,7 @@ test('the crown parts go out together, and the bucket with its path record', asy
   assert.ok(open.waves.some((w) => crown.every((c) => w.has(c))), 'the three crown parts in one wave');
   // The header from the plain store, the read through the held one.
   const { header } = await setup('mainnet');
-  // The first mainnet account is alone in its bucket (src/state1/node_fixture.rs).
+  // The first mainnet account is alone in its bucket (eth2swarm's src/state1/node_fixture.rs).
   const small = meta.accounts.find((a) => a.base === 'mainnet');
   const p = prefixOf(state, small.address);
   for (const other of [meta.split, meta.deep, ...meta.accounts.filter((a) => a.base === 'mainnet' && a !== small).map((a) => a.address)]) {

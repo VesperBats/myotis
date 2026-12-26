@@ -13,10 +13,14 @@ before it says anything. Two WebAssembly modules and the JavaScript around them:
 The modules import nothing and do no I/O. The caller passes a source with two functions,
 `chunk(address)` and `bytes(reference, length)`, which ask a Swarm node; nothing it returns is
 trusted. How to use each reader is in eth2swarm's
-[wasm-readers.md](https://github.com/VesperBats/eth2swarm/blob/main/docs/wasm-readers.md), with
-one difference here: `lc1.mjs`'s `checkSummaries` also takes `now` (unix seconds), and
-`LightClient`'s `applyUpdate` and `checkSummaries` take the clock's slot. An object signed after
-it is refused.
+[wasm-readers.md](https://github.com/VesperBats/eth2swarm/blob/0a84f94bcf8cbfb2055166256575399d74cd0933/docs/wasm-readers.md),
+at the commit this code was moved from. What differs:
+
+- The module files have the names above, not `ethswarm_wasm.wasm` and `ethswarm_evm.wasm`.
+- `lc1.mjs`'s `checkSummaries` also takes `now` (unix seconds), and `LightClient`'s
+  `applyUpdate` and `checkSummaries` take the clock's slot: an object signed after it is refused.
+- `Addr1.verify` is planned there and not written: an address's entries are the index
+  publisher's claims until the caller checks them against their blocks (`blocks1.mjs`).
 
 ## Build and test
 
@@ -35,4 +39,5 @@ node --test wasm/js/test/*.test.mjs
 Moved from eth2swarm (`crates/wasm`, `crates/evm`, `testdata/`) at commit
 0a84f94bcf8cbfb2055166256575399d74cd0933. `tests/*-store.bin` and `tests/blocks1-mainnet*.bin`
 are datasets that eth2swarm's own writers made, and `testdata/` its reader vectors: they cannot
-be made again here, so they show that this reader reads what the publisher writes.
+be made again here. They show that this reader reads what the publisher writes; after a change
+of the format, copy them again from eth2swarm.

@@ -1,5 +1,5 @@
-// catalog.mjs in Node: the feeds the Rust tests write and keep current
-// (wasm/tests/catalog-store.bin, src/catalog/node_fixture.rs), and which entry is taken
+// catalog.mjs in Node: the feeds eth2swarm's Rust tests write
+// (wasm/tests/catalog-store.bin, eth2swarm's src/catalog/node_fixture.rs), and which entry is taken
 // for what. Run after building the module, as lc1.test.mjs says.
 
 import { test } from 'node:test';

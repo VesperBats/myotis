@@ -1,7 +1,7 @@
 // addr1 in the browser (docs/wasm-readers.md, *addr1*): where an address appears, as the
 // index claims it, newest first, page by page. The module checks and decodes every record
 // (`myotis_swarm_reader::addr::read`); this file reads what a page of entries needs and chooses
-// the order. Verifying an entry against its block is `verify()`, part 4b.
+// the order. An entry is a claim: this file does not check it against its block.
 
 import { bytes, hex } from './e2s.mjs';
 import { SlicedIndex, searchSorted } from './sliced.mjs';
@@ -9,7 +9,7 @@ import { Missing, readLeaf } from './swarm.mjs';
 
 export { Missing };
 
-/** The role bits, as `src/addr/detect.rs` has them. */
+/** The role bits, as eth2swarm's `src/addr/detect.rs` has them. */
 export const ROLES = Object.freeze({
   FROM: 0x01,
   TO: 0x02,

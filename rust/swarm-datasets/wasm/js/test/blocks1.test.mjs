@@ -1,5 +1,5 @@
-// blocks1.mjs in Node, on a made-up chain the Rust tests publish and keep current
-// (wasm/tests/blocks1-store.bin, `the_node_fixture_is_current` in src/blocks1/read.rs),
+// blocks1.mjs in Node, on a made-up chain eth2swarm's Rust tests publish
+// (wasm/tests/blocks1-store.bin, `the_node_fixture_is_current` in eth2swarm's src/blocks1/read.rs),
 // and on mainnet block 26,547,105's body and receipts (wasm/tests/blocks1-mainnet.bin,
 // `the_node_mainnet_fixture_is_current` in eth2swarm's crates/format/src/blocks1/receipts.rs). Run after
 // building the module, as lc1.test.mjs says.
@@ -352,7 +352,7 @@ test('a mainnet body and its receipts', async () => {
 
 
 // The same block's files as a zstd dataset stores them (wasm/tests/blocks1-mainnet-zstd.bin,
-// `the_node_zstd_fixture_is_current` in src/blocks1/pack.rs): each part its length (u32 LE)
+// `the_node_zstd_fixture_is_current` in eth2swarm's src/blocks1/pack.rs): each part its length (u32 LE)
 // first, the body's zstd file, the receipts' zstd file, and the root chunk of each.
 const zParts = [];
 const zMain = new Uint8Array(readFileSync(`${repo}wasm/tests/blocks1-mainnet-zstd.bin`));

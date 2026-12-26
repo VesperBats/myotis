@@ -166,7 +166,7 @@ export async function sync(e2s, src, { chainId, owner, anchor, saved, now, onSta
 
     // The summaries are checked on the store as the period walk left it: the newest
     // finality record may rotate it to a committee that no longer verifies the records of
-    // the period before (as `lc1-check` does, src/lc1/read.rs).
+    // the period before (as `lc1-check` does, eth2swarm's src/lc1/read.rs).
     const walked = client.save();
 
     // 3. Freshness: the newest finality record that verifies, stepping back over missing

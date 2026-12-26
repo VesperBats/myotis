@@ -1,7 +1,7 @@
 // addr1.mjs in Node: the reader conformance vectors (testdata/addr1-reader-vectors.txt,
-// written by src/addr/vectors.rs) decoded by the module, and lookups on an index of made-up
-// appearances the Rust tests publish and keep current (wasm/tests/addr1-store.bin,
-// `the_node_fixture_is_current` in src/addr/node_fixture.rs). Run after building the module,
+// written by eth2swarm's src/addr/vectors.rs) decoded by the module, and lookups on an index of made-up
+// appearances eth2swarm's Rust tests publish (wasm/tests/addr1-store.bin,
+// `the_node_fixture_is_current` in eth2swarm's src/addr/node_fixture.rs). Run after building the module,
 // as lc1.test.mjs says.
 
 import { test } from 'node:test';

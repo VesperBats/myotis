@@ -10,7 +10,7 @@ export { FileTooLarge, Missing };
 
 const KIND = { header: 11, origin: 12, group: 13, period: 14, end: 15 };
 
-/** The largest body, receipts or group file read whole (`MAX_FILE` of `src/blocks1/read.rs`). */
+/** The largest body, receipts or group file read whole (`MAX_FILE` of eth2swarm's `src/blocks1/read.rs`). */
 const MAX_FILE = 64 << 20;
 
 /** A block before the dataset's first block, or after the trusted one. */

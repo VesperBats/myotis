@@ -1,7 +1,7 @@
 // tx1.mjs in Node: the reader conformance vectors (testdata/tx1-reader-vectors.txt, written
-// by src/tx/vectors.rs) decoded by the module, and lookups on a made-up chain the Rust tests
-// publish to blocks1 and tx1 and keep current (wasm/tests/tx1-store.bin,
-// `the_node_fixture_is_current` in src/tx/node_fixture.rs). Run after building the module, as
+// by eth2swarm's src/tx/vectors.rs) decoded by the module, and lookups on a made-up chain eth2swarm's
+// Rust tests publish to blocks1 and tx1 (wasm/tests/tx1-store.bin,
+// `the_node_fixture_is_current` in eth2swarm's src/tx/node_fixture.rs). Run after building the module, as
 // lc1.test.mjs says.
 
 import { test } from 'node:test';

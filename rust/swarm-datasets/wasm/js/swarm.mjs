@@ -85,7 +85,7 @@ export async function readLeaf(e2s, src, root, index, name) {
 
 /**
  * The newest `n` in `floor..=aim` for which `exists(n)` gives a value (not `null`), as
- * `newest_update` searches (`src/addr/lookup.rs`): first `aim`, then stepping back (`aim − 1`,
+ * `newest_update` searches (eth2swarm's `src/addr/lookup.rs`): first `aim`, then stepping back (`aim − 1`,
  * `aim − 2`, `aim − 4`, …, never below `floor`), then bisecting the last gap. Returns `{n,
  * value, missed}` (`missed`: whether `aim` was a miss), or `null` when nothing down to
  * `floor` exists.
