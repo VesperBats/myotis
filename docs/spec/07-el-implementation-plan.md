@@ -449,7 +449,8 @@ Spec: README §5.3, doc 04 §2. Highlights per PR-sized chunk:
      a per-network fork schedule keyed by the verified head's timestamp
      (`BlobFees.kt`), pinned by full-node vectors in every era, and refusing a
      chain it has no schedule for. A new BPO fork still needs its entry added
-     there, as the engines' fork tables do.)*
+     there and in the two engines' own tables, which `BLOBBASEFEE` reads:
+     `rust/myotis-evm/src/blob_fee.rs` and `:myotis-evm`'s `BlobBaseFee.java`.)*
    - **Landed (chunk 3): the sent-tx watch + pending overlay** (ABI v19,
      `nativePendingNonceOverlay` + `myotis_pending_nonce_overlay`): `el/sent_tx.rs`
      twins the Java `SentTxTracker`/`PendingNonceTracker` exactly (180 s watch TTL,
@@ -521,8 +522,8 @@ Spec: doc 03 §§3–7, doc 04 §3. New crate `myotis-evm` (sans-I/O; revm gated
      Istanbul precompiles" nuance needs no special handling (revm's `SHANGHAI` predates the
      Cancun KZG precompile). `BlockContext` (all fields from the verified header) →
      `BlockEnv` (post-merge `DIFFICULTY` reads `prevrandao`, so `difficulty` is 0 — its
-     true post-merge value; pre-merge difficulty and Cancun+ blob base fee aren't modelled,
-     as those blocks aren't servable). `EvmExecutor`
+     true post-merge value; pre-merge difficulty isn't modelled, as those blocks aren't
+     servable; the blob base fee follows from the header's `excessBlobGas`). `EvmExecutor`
      with `call_view` (from-less zero sender) / `call_view_from` (explicit sender+value for
      `msg.sender`-gated contracts), a fresh per-call `OracleDatabase` over the shared
      caches, and `EvmError` (Reverted{data} / OutOfGas / Halted / ForkTooOld / Oracle /

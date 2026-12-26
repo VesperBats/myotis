@@ -14,6 +14,9 @@ package io.myotis.jsonrpc
  * `gnosis.json` for Gnosis, whose one entry since Cancun carries its own
  * fraction and a 1 gwei minimum, and `chiado.json` for Chiado, which uses the same. Cross-checked against full nodes'
  * `eth_feeHistory` `baseFeePerBlobGas` in every era (`BlobFeesTest`).
+ *
+ * The engines keep the same schedules for the `BLOBBASEFEE` opcode: a new fork's entry
+ * goes into `rust/myotis-evm/src/blob_fee.rs` and `:myotis-evm`'s `BlobBaseFee.java` too.
  */
 internal object BlobFees {
 
