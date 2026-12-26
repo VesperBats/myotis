@@ -1,7 +1,7 @@
 # Trust and data sources
 
 > Moved verbatim from `CLAUDE.md` (the always-loaded core keeps a summary and points here).
-> Read before adding any data source or touching roost, log-index seeds, `:tx-history`, the Swarm readers (`ant`, lc1, blocks1, state1, tx1, the addr1 index, the catalog, the importer-key setting), or anything Portal would have solved.
+> Read before adding any data source or touching roost, log-index seeds, `:tx-history`, the Swarm readers (`ant`, lc1, blocks1, state1, tx1, head, the addr1 index, the catalog, the importer-key setting), or anything Portal would have solved.
 
 ## Trust
 
@@ -88,9 +88,12 @@
 - **Data from Swarm must be verifiable through the light client (owner's
   decision, 2026-12-26).** The Rust engine MAY answer from data it read on
   Swarm once it has checked that data, on the device, against a block its light
-  client verified. The light client's updates may come from Swarm (eth2swarm's
+  client verified or, for an older block, one that another trust anchor under
+  *Trust* verifies. The light client's updates may come from Swarm (eth2swarm's
   lc1 dataset) or from libp2p: the same rules check both, from the same trust
-  anchor. No publisher on Swarm is trusted for an answer.
+  anchor. No publisher on Swarm is trusted for an answer. The datasets and their
+  formats are eth2swarm's (`docs/` in https://github.com/VesperBats/eth2swarm),
+  at the commit to which the Rust readers pin its format crate.
   - **Every chunk is checked before use**: a content-addressed chunk against its
     address, a SOC against its address (`keccak256(identifier ‖ owner)`) and its
     signature by the owner's key.
@@ -101,7 +104,10 @@
     an older block, through another trust anchor under *Trust*; bodies and
     receipts against the roots in that header. state1: accounts, slots and code by proof
     against such a header's state root. tx1: it only says where a transaction
-    is, and the answer is the transaction found in the verified block.
+    is, and the answer is the transaction found in the verified block. head: the
+    newest blocks, as blocks1, against a header that the light client's
+    optimistic updates verify; verified, not final. Its address entries: see the
+    address index below.
   - **Missing is not an answer.** That a dataset lacks something proves
     nothing: a hash missing from tx1 is never reported as a transaction that
     does not exist. A proof against a verified state root that an account or
@@ -112,11 +118,16 @@
   - **Stale** is a matter of requests for the latest data only: Swarm is stale
     when the newest block it can answer from is more than 60 seconds old, by
     that block's timestamp. A client that prefers p2p data can set a shorter
-    limit at run time, down to 0 (p2p only for the latest data), never a longer
-    one. An answer names its block; where the response has no field for it (most
-    JSON-RPC reads), `latest` is one and the same block for every method, the one
-    `eth_blockNumber` reports. A request for a given block has no staleness:
+    limit at run time, down to 0 (p2p only for the latest data). A longer one is
+    refused (`-32602`), not shortened. The host sets it through `:myotis-api`; a
+    JSON-RPC caller cannot. A request for a given block has no staleness:
     Swarm has that block or it does not.
+  - **`latest` is one block for every method**, the one `eth_blockNumber`
+    reports: the newest block that Swarm can answer from while it is not stale,
+    else the head from p2p. So it may be older than the light client's head, by
+    no more than the limit. It never goes back to an older block because the
+    source changed: until Swarm has reached the block last reported, p2p
+    answers. Only a reorg takes it back.
   - **An index that ends before the head** (tx1, addr1) still answers for the
     blocks it covers. The newer blocks come from eth2swarm's `head` dataset
     (blocks and address entries not final yet) or from p2p. What neither covers
@@ -131,16 +142,25 @@
   - **The catalog locates.** The list of datasets and their publishers is read
     from a feed on Swarm, checked against the feed owner's signature. The
     release ships the default feed, which an app can replace or turn off at run
-    time. The catalog never makes data verified. Only for the address index does
-    it also choose whose word counts, the importer's (below).
+    time. The catalog never makes data verified. The engine never goes back
+    behind the newest update it has seen. The default feed's key changes only in
+    a release; what follows if that key is lost or stolen is open. Only for the
+    address index does the catalog also choose whose word counts, the importer's
+    (below).
   - **Without the embedded Swarm node** (the Java and Go engines, iOS, a build
     without `ant`) and while Tor routing is on, the engine uses p2p only; the
     address history is refused there (below).
   - Other data on Swarm that cannot be checked this way needs its own decision.
-    There is one so far, the address index below. Its first two points (the
-    embedded node, who watches ant) hold for every read from Swarm.
+    There is one so far, the address index below. Its points on the embedded
+    node and on who watches ant hold for every read from Swarm.
+  - **No default without a panic audit (owner's decision, 2026-12-26).** Before a
+    release reads from Swarm by default, the code that `ant` runs on input from
+    a Swarm peer is audited for panics, and every one a peer can reach is fixed
+    by a patch in `rust/vendor/ant-patches`. A re-vendoring repeats the audit for
+    what changed. The acceptance of 2026-11-24 below covers only users who
+    turned the reader on themselves.
 - **Carve-out for myotis-operated serving infrastructure (owner's decision,
-  2026-08-08).** The rule above governs the **wallet**. `roost`, the dedicated
+  2026-08-08).** The rules above govern the **wallet**. `roost`, the dedicated
   light-client server (`rust/roost`, docs/design-history/lc-server-design.md), MAY source
   *self-verifying* consensus objects — LC bootstrap, updates, finality and
   optimistic updates — from a local beacon node over loopback REST, and does
@@ -228,8 +248,10 @@
   2026-11-19, the tracer bullet of docs/ideas/address-history-plan.md).** The
   Rust engine MAY read the published addr1 address index from Swarm, although
   only its entries can be verified, not that the list is complete. The format is
-  eth2swarm's `docs/address-index.md` at the commit the reader names; moving the
-  reader to a commit that changes this format needs the owner's yes.
+  eth2swarm's `docs/address-index.md` at commit `a1b3923` (`rust/myotis-addr1`)
+  and at commit `28c8746` (the reader that replaces it), and its *Tip index* for
+  blocks not final yet at commit `f24bc38`. A later revision of the format needs
+  this rule read again, it is not covered by it automatically.
   - **The reader is an embedded Swarm light node**: `ant`
     (https://github.com/freedom-hq/ant), linked into the engine, which reaches
     Swarm over libp2p. In production never a separate Swarm process or a local
@@ -263,8 +285,7 @@
     through Tor, so its requests would carry the user's IP past the Tor
     setting) refuse the address history with the permanent `-32602`: never an
     empty list, never a reader of their own.
-  - **What may be read**, besides the `head` dataset's address entries for blocks
-    not final yet, in the spec's terms: `HeadRecord`s (the head feed's
+  - **What may be read**, in the spec's terms: `HeadRecord`s (the head feed's
     updates and the origin), `SliceRecord`s (slice descriptors) and
     `BucketRecord`s (buckets, inline or paged), all SOCs of the importer; and
     the content-addressed spill files and bucket pages files they reference.
@@ -275,6 +296,10 @@
     with another validly signed record) and its signature by the importer
     key, and every record by the decoder's canonical checks. Swarm is
     transport only.
+  - **Blocks not final yet**: the anchors and buckets of the tip index, SOCs of
+    the head publisher, checked the same way. Their entries are candidates like
+    the others, shown as not final and with their block's hash; the answer names
+    the head publisher for that range, whose completeness rests on its word.
   - **What it is trusted for**: an entry is a candidate, and has one of three
     states. *Verified* once Myotis has checked it against verified chain data
     (a header verified through the existing trust anchors, and the body or
@@ -288,8 +313,9 @@
     rests on its publisher's; the answer says which block range rests on
     which importer key and names every range nobody covered as a gap, never a
     shorter list.
-  - **Whose index**: the catalog's importers, or the one the user configured
-    (owner's decision, 2026-12-25); every answer names them. An update of the
+  - **Whose index**: the catalog's importers, or the one the user configured,
+    which then replaces them (owner's decision, 2026-12-25). Several importers in
+    the catalog are joined, each for its block range; every answer names them. An update of the
     catalog can name another importer, but never replaces the user's own. A key
     rotation, and what follows a contradicted entry beyond showing it (stop
     trusting the key, warn, report), are open (D3/D4 of the plan).
@@ -298,8 +324,7 @@
   - **The history list only.** The address history may list entries that are
     still unverified, labelled as such. No other read the engine serves (an
     account, a log, a block, a receipt) is answered from the index, or steered by
-    it in which blocks it fetches or skips: a log-index backfill or a
-    transaction lookup that used it would make its completeness rest on the
+    it in which blocks it fetches or skips: a log-index backfill that used it would make its completeness rest on the
     importer, in a method with no field to say so.
   - **Not a decision on the TrueBlocks plan below** (D5 of the plan stays
     open), and no sanction for an IPFS reader.

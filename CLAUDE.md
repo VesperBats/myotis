@@ -317,13 +317,15 @@ Full text of the rule, the carve-outs and their boundaries: `.claude/agent/data-
 - the only sources for data are devp2p, libp2p and Swarm; calling a local client via http may only be used for debugging purposes, it is not an option for production
 - Data from Swarm must be verifiable through the light client, whose updates may
   come from Swarm (lc1) or from libp2p (owner's decision, 2026-12-26): the Rust
-  engine answers from it only after checking it against a block the light client
-  verified, and falls back to p2p where Swarm is stale, lacks the data or fails
+  engine answers from it only after checking it against a block that the light
+  client or, for an older block, another trust anchor verified, and falls back to p2p where Swarm is stale, lacks the data or fails
   the check. For the latest data, stale means more than 60 seconds old; a client
-  can shorten that limit, never lengthen it. Data missing on Swarm is never an
+  can shorten that limit, never lengthen it. `latest` is one block for every
+  method and never goes back because the source changed. Data missing on Swarm is never an
   answer. The engine's bound on the anchor's age holds for lc1 too. The catalog
   (a feed; default in the release, replaceable at run time) says where the
-  datasets are and makes nothing verified.
+  datasets are and makes nothing verified. No release reads from Swarm by default
+  before `ant` is audited for panics a peer can cause.
 - Four bounded carve-outs exist, each an owner's decision: `roost` may relay
   *self-verifying* consensus objects from a local beacon node, the log index
   may serve a seeded history of a root-committing protocol, at a
