@@ -1,11 +1,12 @@
 # EIP-4844 blob base fees of real blocks. Three tables hold the chains' blob
-# schedules, and the tests of all three read this file, so that a fork added to one
-# of them fails the others until they have it too:
+# schedules, and the tests of all three read this file: a block added here for a new
+# fork fails each table that lacks the fork.
 #   jsonrpc-server  BlobFees.kt       eth_blobBaseFee
 #   rust/myotis-evm blob_fee.rs       BLOBBASEFEE, Rust engine
 #   myotis-evm      BlobBaseFee.java  BLOBBASEFEE, Java engine
 # A fork that changes the fraction needs a block here whose excessBlobGas is well
-# above 0: at 0 every fraction gives the minimum.
+# above 0: at 0 every fraction gives the minimum. When a fork starts is not covered
+# to the second: the blocks lie inside their eras.
 #
 # Each fee is the baseFeePerBlobGas a full node's eth_feeHistory answered for the
 # block. Mainnet: rpc.flashbots.net; Sepolia: sepolia.gateway.tenderly.co; Gnosis:
