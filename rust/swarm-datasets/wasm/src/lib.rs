@@ -86,8 +86,7 @@ fn spec(chain_id: u64) -> anyhow::Result<ChainSpec> {
 }
 
 /// Runs `f` on light client `h`. The verifier is out of the map while `f` runs, so no
-/// borrow is held across verifier code: a panic (a trap, with `panic = "abort"`) loses
-/// that one client, and every other handle and later call still work.
+/// borrow is held across verifier code. (After a trap the wrapper refuses every call.)
 fn with_client<T>(h: u32, f: impl FnOnce(&mut Verifier) -> anyhow::Result<T>) -> anyhow::Result<T> {
     let mut v = CLIENTS
         .with(|c| c.borrow_mut().live.remove(&h))
@@ -168,7 +167,7 @@ pub extern "C" fn e2s_out_len() -> usize {
 
 /// The parameters of a chain the module knows (`ChainSpec::known`), as JSON:
 /// `chainId`, `genesisTime`, `secondsPerSlot`, `slotsPerEpoch`, `slotsPerPeriod`,
-/// `capellaPeriod`, `weakSubjectivityPeriods`.
+/// `capellaPeriod`, `weakSubjectivityPeriods`, `postageInterval`.
 #[unsafe(no_mangle)]
 pub extern "C" fn e2s_chain(chain_id: u64) -> i32 {
     finish(spec(chain_id).and_then(|s| {
@@ -309,7 +308,7 @@ fn kind(k: u8) -> anyhow::Result<Kind> {
     Kind::from_byte(k)
 }
 
-/// The SOC identifier of the lc1 record `kind` (16 to 20) with `key`: 32 bytes.
+/// The SOC identifier of the lc1 record `kind` ([`Kind::from_byte`]) with `key`: 32 bytes.
 #[unsafe(no_mangle)]
 pub extern "C" fn lc1_identifier(chain_id: u64, kind_byte: u8, key: u64) -> i32 {
     finish(kind(kind_byte).map(|k| identifier(chain_id, k, key).to_vec()))

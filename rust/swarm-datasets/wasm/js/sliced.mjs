@@ -10,6 +10,13 @@ const KIND = { origin: 0, head: 1, slice: 2, bucket: 3 };
 const UNIT_BLOCKS = 64;
 /** Slice descriptors kept (a head reads a few dozen at most). */
 const SLICES_KEPT = 512;
+/**
+ * The most pages of a paged bucket read for one key. A page follows only while it starts with
+ * the key's 8-byte fingerprint, so an honest bucket gives two or three; without a bound, a
+ * bucket naming a file of one page repeated would be read to its end. The order of the pages
+ * would not show it: addr1 records of one fingerprint may follow each other.
+ */
+export const RUN_MAX = 16;
 
 export class SlicedIndex {
   /** `name` is the dataset, `'tx1'` or `'addr1'`: its exports are `<name>_identifier`, …. */
@@ -155,7 +162,8 @@ export class SlicedIndex {
  * `i` and returns `{ first, found }`, `first` (from the module) −1, 0 or 1 as the page's first
  * fingerprint is below, equal to or above the key's. Finds the last page that starts below
  * the key (or page 0), then reads it and the following pages while they start with the key's
- * fingerprint, and returns what they found, in page order.
+ * fingerprint, and returns what they found, in page order. A run of more than `RUN_MAX` such
+ * pages is refused.
  */
 export async function searchSorted(pages, at) {
   const seen = new Map();
@@ -175,6 +183,7 @@ export async function searchSorted(pages, at) {
   for (let i = Math.max(lo - 1, 0); i < pages; i++) {
     const p = await page(i);
     if (i >= lo && p.first !== 0) break;
+    if (i - lo >= RUN_MAX) throw new VerifyError(`more than ${RUN_MAX} pages of a bucket start with one fingerprint`);
     out.push(...p.found);
   }
   return out;

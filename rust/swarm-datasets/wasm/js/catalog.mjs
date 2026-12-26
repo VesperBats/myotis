@@ -79,7 +79,11 @@ export async function readCatalog(e2s, src, { owner, topic = TOPIC, from = 0 }) 
   return u && readUpdate(e2s, src, u);
 }
 
-const keepKey = (owner, topic) => `catalog:${owner.toLowerCase()}:${topic}`;
+// An owner as every reader takes it, bytes or hex, in the one form kept and compared: `0x`,
+// lower-case hex.
+const ownerHex = (owner) => hex(bytes(owner, 20));
+
+const keepKey = (owner, topic) => `catalog:${ownerHex(owner)}:${topic}`;
 
 /** What `store` keeps of a feed: `{index, file, catalog, at}`, or `null`. */
 async function kept(e2s, store, feed) {
@@ -117,18 +121,19 @@ async function current(e2s, src, store, feed, now) {
 // The feed a catalog names in its `movedTo`, if this reader knows its format.
 function moved(feed, catalog) {
   const m = catalog?.movedTo;
-  return m && m.topic === TOPIC && m.owner !== feed.owner.toLowerCase() ? m : null;
+  return m && m.topic === TOPIC && m.owner !== feed.owner ? m : null;
 }
 
 /**
  * The catalog to use, for an app that ships the feed's `owner`: the newest that can be read,
  * else the one kept in `store` (`{get(key), put(key, value)}`), else none (the app goes on
  * with its shipped copy). `movedTo` is followed one step. Answers `{owner, index, catalog, at,
- * error}`: `at`, when it was last read (`now`, unix seconds); `catalog` null when there is
+ * error}`: `owner` as lower-case `0x` hex; `at`, when it was last read (`now`, unix seconds); `catalog` null when there is
  * none; `error`, why the feed could not be read this time, or null. Never throws for what a
  * node serves. Call it once a day, and at most once an hour when records are missing.
  */
-export async function currentCatalog(e2s, src, store, { owner, now }) {
+export async function currentCatalog(e2s, src, store, { owner: given, now }) {
+  const owner = ownerHex(given);
   const feed = { owner, topic: TOPIC };
   const first = await current(e2s, src, store, feed, now);
   const next = moved(feed, first.catalog);
@@ -138,7 +143,8 @@ export async function currentCatalog(e2s, src, store, { owner, now }) {
 }
 
 /** The catalog `store` keeps, as `currentCatalog` answers, without a read: for an app's start. */
-export async function keptCatalog(e2s, store, { owner }) {
+export async function keptCatalog(e2s, store, { owner: given }) {
+  const owner = ownerHex(given);
   const feed = { owner, topic: TOPIC };
   const first = await kept(e2s, store, feed);
   if (!first) return null;

@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-import { load, hex, VerifyError } from '../e2s.mjs';
+import { load, bytes, hex, VerifyError } from '../e2s.mjs';
 import * as C from '../catalog.mjs';
 
 const repo = fileURLToPath(new URL('../../../', import.meta.url));
@@ -177,4 +177,16 @@ test('which entry is taken for what', () => {
   assert.equal(owner(C.newestStateEntry(c, 1)), o(2));
   assert.deepEqual([999, 1500, 1900].map((p) => owner(C.lc1Entry(c, 1, p))), [null, o(2), o(1)]);
   assert.equal(owner(C.headEntry(c, 1)), o(2));
+});
+
+test('an owner given as bytes, or in another case, keeps and follows as its hex does', async () => {
+  for (const form of [(o) => bytes(o, 20), (o) => '0x' + o.slice(2).toUpperCase(), (o) => o.slice(2)]) {
+    const store = memory();
+    const r = await C.currentCatalog(e2s, source(), store, { owner: form(meta.moved), now: 1 });
+    assert.deepEqual([r.owner, r.index, r.error], [meta.main, 6, null]);
+    assert.equal((await C.keptCatalog(e2s, store, { owner: meta.moved })).owner, meta.main);
+    // Kept: an older update is not taken for the newest.
+    const old = await C.currentCatalog(e2s, source({ drop: upTo(6) }), store, { owner: form(meta.main), now: 2 });
+    assert.equal(old.index, 6);
+  }
 });

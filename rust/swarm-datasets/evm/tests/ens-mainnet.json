@@ -229,6 +229,7 @@
   "header": {
     "baseFeePerGas": "0xdb40ef7",
     "beneficiary": "0x4838b106fce9647bdf1e7877bf73ce8b0bad5f97",
+    "difficulty": "0x0",
     "gasLimit": 59941408,
     "mixHash": "0x7e4dd51b731e71c1b26744bdf591a35233d85ce160cf586bec56afa199552b88",
     "number": 26659365,

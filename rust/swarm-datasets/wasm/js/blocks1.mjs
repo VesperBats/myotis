@@ -71,9 +71,10 @@ export class Trusted {
     e2s._call([flat], (p, n) => e2s.x.b1_summaries(this.h, p, n));
   }
 
-  /** Frees it in the module. */
+  /** Frees it in the module; nothing after a trap, whose error a caller's cleanup must not replace. */
   drop() {
     const e2s = this.reader.e2s;
+    if (e2s.trapped) return;
     e2s._call([], () => e2s.x.b1_drop(this.h));
   }
 }

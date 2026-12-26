@@ -135,6 +135,11 @@ test('the context comes from a verified header; a header without its fields is r
   assert.equal(context(withSlot, 1).slotNumber, '0xc65d40');
   evm.world(withSlot, world.chainId).close();
   assert.throws(() => context({ ...world.header, slotNumber: 'x' }, 1), TypeError);
+  // A block before the Merge: its DIFFICULTY could not be answered.
+  assert.throws(() => evm.world({ ...world.header, difficulty: 1n }, 1), EvmError);
+  assert.throws(() => context({ ...world.header, difficulty: undefined }, 1), TypeError);
+  // The chain ID in any form BigInt takes, as the other readers.
+  for (const id of [100, 100n, '100']) assert.equal(context(world.header, id).chainId, '0x64');
   // A context the module cannot read is refused.
   assert.throws(() => evm.world({ ...world.header, number: 'x' }, 1));
 });

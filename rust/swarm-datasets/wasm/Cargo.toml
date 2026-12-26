@@ -10,7 +10,7 @@ license = "Apache-2.0"
 [lib]
 # cdylib: the module for wasm32-unknown-unknown. rlib: the native tests call the same
 # exports.
-crate-type = ["cdylib", "rlib"]
+crate-type = ["cdylib"]
 
 [dependencies]
 anyhow = "1.0.104"

@@ -189,7 +189,9 @@ export class LightClient {
     return this.e2s._lc([], () => this.e2s.x.lc_save(this.h));
   }
 
+  /** Frees it in the module; nothing after a trap, whose error a caller's cleanup must not replace. */
   drop() {
+    if (this.e2s.trapped) return;
     this.e2s._lc([], () => this.e2s.x.lc_drop(this.h));
   }
 

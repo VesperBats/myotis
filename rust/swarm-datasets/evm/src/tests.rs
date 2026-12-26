@@ -505,9 +505,14 @@ fn json_in_and_out() {
     let v = json!({
         "stateRoot": hex0x(&ROOT), "number": 24_000_000, "parentHash": hex0x(&[0x11; 32]),
         "timestamp": "0x6955b900", "baseFee": "0x3b9aca00", "coinbase": hex0x(&[0x22; 20]),
-        "prevRandao": hex0x(&[0x33; 32]), "gasLimit": 60_000_000, "chainId": 1,
+        "prevRandao": hex0x(&[0x33; 32]), "gasLimit": 60_000_000, "chainId": 1, "difficulty": 0,
     });
     assert_eq!(context(&v).unwrap(), ctx());
+    let mut early = v.clone();
+    early["difficulty"] = "0x1".into();
+    assert!(context(&early).is_err(), "a block before the Merge");
+    early.as_object_mut().unwrap().remove("difficulty");
+    assert!(context(&early).is_err(), "no difficulty");
     let t = token();
     let items = items(&json!({
         "accounts": [
@@ -581,6 +586,7 @@ fn node_fixture() -> Value {
             "mixHash": hex0x(&c.prev_randao),
             "gasLimit": c.gas_limit,
             "baseFeePerGas": format!("{:#x}", c.base_fee_per_gas),
+            "difficulty": "0x0",
         },
         "chainId": c.chain_id,
         "accounts": accounts.iter().map(|(a, acct)| json!({
@@ -625,6 +631,7 @@ fn the_context_reads_the_slot_number_the_page_sends() {
         "prevRandao": format!("0x{}", "33".repeat(32)),
         "gasLimit": "0x3938700",
         "chainId": 1,
+        "difficulty": "0x0",
     });
     assert_eq!(context(&base).unwrap().slot_number, None);
     let mut null = base.clone();

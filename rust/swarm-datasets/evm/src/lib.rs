@@ -526,9 +526,15 @@ fn u64_of(v: &Value, what: &str) -> Result<u64> {
 }
 
 /// The block context from JSON: `{stateRoot, number, parentHash, timestamp, baseFee,
-/// coinbase, prevRandao, gasLimit, chainId}`, the fields of the verified header of the
-/// block (`baseFee` 0 before London), and `slotNumber` from Amsterdam on.
+/// coinbase, prevRandao, gasLimit, chainId, difficulty}`, the fields of the verified header of
+/// the block, and `slotNumber` from Amsterdam on. A block before the Merge (`difficulty` not
+/// 0) is refused: [`BlockContext`] has no field for it, and DIFFICULTY would answer 0. It has
+/// none for the blob base fee either, so BLOBBASEFEE answers the EVM's lowest fee.
 pub fn context(v: &Value) -> Result<BlockContext> {
+    ensure!(
+        uint(&v["difficulty"], "difficulty")?.is_zero(),
+        "a block before the Merge: calls are not served there"
+    );
     Ok(BlockContext {
         state_root: fixed(&v["stateRoot"], "stateRoot")?,
         block_number: u64_of(&v["number"], "number")?,

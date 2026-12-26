@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 
 import { load, bytes, hex, VerifyError } from '../e2s.mjs';
 import { Addr1, Missing, ROLES, merge } from '../addr1.mjs';
-import { searchSorted } from '../sliced.mjs';
+import { RUN_MAX, searchSorted } from '../sliced.mjs';
 
 const repo = fileURLToPath(new URL('../../../', import.meta.url));
 const wasmPath = process.env.E2S_WASM ?? `${repo}target/wasm32-unknown-unknown/wasm/myotis_swarm_wasm.wasm`;
@@ -427,4 +427,15 @@ test('a fingerprint collision: both records merged, no entry lost at a page boun
     const next = await r.entries(meta.busy.address, head, { before: page.entries.at(-1), limit: 1 });
     assert.deepEqual(slot(next.entries[0]), slot(want[at + 2]));
   }
+});
+
+test('a paged bucket that repeats one page is refused, not read to its end', async () => {
+  let reads = 0;
+  const same = async () => (reads++, { first: 0, found: [1] });
+  await assert.rejects(searchSorted(2 ** 31, same), VerifyError);
+  // The binary search's pages, then the run's.
+  assert.ok(reads <= 31 + RUN_MAX + 1, `${reads} pages read`);
+  // The longest run taken, after the page that starts below the key.
+  const run = async (i) => ({ first: i === 0 ? -1 : i <= RUN_MAX ? 0 : 1, found: [i] });
+  assert.equal((await searchSorted(100, run)).length, RUN_MAX + 1);
 });

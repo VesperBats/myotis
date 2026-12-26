@@ -10,7 +10,8 @@ license = "MIT OR Apache-2.0"
 # entropy in this crate. The oracle trait is SYNCHRONOUS by contract — the
 # async→sync bridge (blocking on the tokio snap-fetch path) lives in the I/O
 # crate that implements the trait, never here (see the SnapStateOracle docs).
-# NOT on the wasm32 canary: revm pulls `std`, so this crate is host/mobile only.
+# NOT on the no_std wasm32 canary: revm pulls `std`. rust/swarm-datasets/evm builds it for the
+# browser (wasm32-unknown-unknown, with std).
 [dependencies]
 myotis-core = { path = "../myotis-core" }
 

@@ -334,6 +334,10 @@ fn chain_table_and_file_chunks() {
     assert!(
         call(unsafe { checked_file_chunk(wire.as_ptr(), wire.len(), r.as_ptr(), 12) }).is_err()
     );
+    // Zeros after the data hash to the same address: the span says how long the leaf is.
+    wire.push(0);
+    let e = call(unsafe { checked_file_chunk(wire.as_ptr(), wire.len(), r.as_ptr(), u64::MAX) });
+    assert!(e.unwrap_err().contains("states span 11"));
 }
 
 /// The Node test's SOCs are the ones this code signs (RFC 6979 signatures are

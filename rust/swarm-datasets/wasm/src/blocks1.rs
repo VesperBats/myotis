@@ -2,8 +2,8 @@
 //! `Trusted` as a handle that drives header verification, and a body and its receipts
 //! checked against a header and handed out as JSON.
 //!
-//! Numbers that can pass 2^53 are `0x` hex strings in the JSON; `js/blocks1.mjs` turns them
-//! into `bigint`.
+//! 256-bit numbers are `0x` hex strings in the JSON, which `js/blocks1.mjs` turns into
+//! `bigint`; 64-bit ones (block numbers, times, gas) are JSON numbers.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -384,7 +384,7 @@ pub unsafe extern "C" fn blocks1_period(p: u64, ptr: *const u8, len: usize) -> i
     })())
 }
 
-/// The end record as JSON: `lastBlock`, `lastBlockHash`, `lastPeriod`, `slot` (unverified:
+/// The end record as JSON: `lastBlock`, `lastBlockHash`, `lastPeriod` (unverified:
 /// [`blocks1_check_end`] verifies it).
 ///
 /// # Safety

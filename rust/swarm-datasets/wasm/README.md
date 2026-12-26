@@ -1,7 +1,11 @@
 # The dataset readers in the browser
 
-Reads the eth2swarm datasets (Ethereum's history and state on Swarm) and checks every byte
-before it says anything. Two WebAssembly modules and the JavaScript around them:
+Reads the eth2swarm datasets (Ethereum's history and state on Swarm) and checks every record's
+signature or hash, and what it says of the chain against the chain. Some answers are only the
+publisher's signed claims, which the code says where it returns them: how far a dataset reaches
+(`origin()`, `ready()`, `published()`, `base()`), which batches pay for it (`batchList()`,
+`fill()`), tx1's `candidates()` and addr1's entries until they are checked against their
+blocks, and everything in the catalog. Two WebAssembly modules and the JavaScript around them:
 
 - `myotis_swarm_wasm.wasm` (this crate): the readers of `../reader`.
 - `myotis_swarm_evm.wasm` (`../evm`): Myotis's EVM, for `eth_call` over state read from state1.
@@ -24,6 +28,9 @@ at the commit this code was moved from. What differs:
   publisher's claims until the caller checks them against their blocks (`blocks1.mjs`). Even
   then, no block shows a `TRACE` role, and nothing shows that the list is complete: both rest
   on the publisher's word.
+
+- `evm.mjs` needs the header's `difficulty` and refuses a block before the Merge. A call that
+  reads `BLOBBASEFEE` gets the EVM's lowest fee, not the block's: do not show such an answer.
 
 A `docs/…` path in the code's comments is a file of eth2swarm at that commit.
 

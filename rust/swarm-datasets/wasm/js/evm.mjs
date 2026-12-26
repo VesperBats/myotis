@@ -28,7 +28,9 @@ export async function load(source) {
  * The module's block context from `header`, a verified header as blocks1.mjs gives it:
  * its state root, number, parent hash, timestamp, base fee, beneficiary, mixHash
  * (PREVRANDAO) and gas limit, and from Amsterdam on its slot number (EIP-7843's SLOTNUM),
- * sent only when the header has one.
+ * sent only when the header has one. Its difficulty goes along too: the module refuses a
+ * block before the Merge, whose DIFFICULTY it cannot answer. The blob base fee is not
+ * carried: a call that reads BLOBBASEFEE gets the EVM's lowest fee, not the block's.
  */
 export function context(header, chainId) {
   for (const k of ['stateRoot', 'parentHash', 'beneficiary', 'mixHash']) {
@@ -49,7 +51,8 @@ export function context(header, chainId) {
     coinbase: header.beneficiary,
     prevRandao: header.mixHash,
     gasLimit: num(header.gasLimit, 'gasLimit'),
-    chainId,
+    chainId: '0x' + BigInt(chainId).toString(16),
+    difficulty: num(header.difficulty, 'difficulty'),
     ...(header.slotNumber == null ? {} : { slotNumber: num(header.slotNumber, 'slotNumber') }),
   };
 }
@@ -66,12 +69,20 @@ export class Evm {
 
   /**
    * A world at the block of `header` (a verified header, `context()`), on chain `chainId`:
-   * it holds what calls in it were handed, until `close()`.
+   * it holds what calls in it were handed, until `close()`. Throws `EvmError` for a block
+   * the module cannot run calls at (one before the Merge).
    */
   world(header, chainId) {
     const c = context(header, chainId);
     const ctx = new TextEncoder().encode(JSON.stringify(c));
-    return new World(this, u32(this.e2s._call([ctx], (p, n) => this.#x().evm_new(p, n))), c.coinbase);
+    let h;
+    try {
+      h = u32(this.e2s._call([ctx], (p, n) => this.#x().evm_new(p, n)));
+    } catch (e) {
+      if (e.name === 'VerifyError') throw new EvmError(e.message);
+      throw e;
+    }
+    return new World(this, h, c.coinbase);
   }
 }
 
