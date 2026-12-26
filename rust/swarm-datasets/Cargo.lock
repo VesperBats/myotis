@@ -706,6 +706,7 @@ dependencies = [
  "anyhow",
  "ethswarm-format",
  "myotis-consensus",
+ "serde",
  "serde_json",
 ]
 

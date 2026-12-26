@@ -21,6 +21,9 @@ ethswarm-format = { git = "https://github.com/VesperBats/eth2swarm", rev = "28c8
 # lc1's light client.
 myotis-consensus = { path = "../../myotis-consensus" }
 anyhow = "1.0.104"
+# The catalog setting.
+serde = { version = "1.0.228", default-features = false }
+serde_json = "1.0.154"
 
 [features]
 # serde for the addr1 head record, for a caller that saves it.
@@ -31,5 +34,3 @@ serde = ["ethswarm-format/serde"]
 ethswarm-format = { git = "https://github.com/VesperBats/eth2swarm", rev = "28c87468a4e2e4e7fa5857ec73102f6916937a8a", features = ["testkit"] }
 # The reference trie for state1's synthetic bases (src/state1/synthetic.rs).
 alloy-trie = { version = "0.9.9", default-features = false }
-# The fixtures of the state1 and postage tests.
-serde_json = "1.0.154"
