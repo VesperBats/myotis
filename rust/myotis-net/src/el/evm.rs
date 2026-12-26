@@ -400,7 +400,8 @@ pub enum EnsQueryOutcome {
 
 /// Build a [`BlockContext`] from a verified head header. `chain_id` comes from the
 /// chain config (the header carries no chain id). The EIP-7843 slot number is
-/// carried as decoded; the executor refuses an Amsterdam block without one.
+/// carried as decoded; the executor refuses an Amsterdam block without one. So is
+/// `excessBlobGas`, from which BLOBBASEFEE follows.
 pub fn block_context(header: &BlockHeader, chain_id: u64) -> Result<BlockContext, String> {
     let coinbase: [u8; 20] = header
         .beneficiary
@@ -422,6 +423,7 @@ pub fn block_context(header: &BlockHeader, chain_id: u64) -> Result<BlockContext
         chain_id,
         gas_limit: header.gas_limit,
         slot_number: header.slot_number,
+        excess_blob_gas: header.excess_blob_gas,
     })
 }
 
@@ -1606,6 +1608,16 @@ mod tests {
         let mut h = BlockHeader::default();
         h.beneficiary = vec![0x11; 19]; // not 20 bytes
         assert!(block_context(&h, 1).is_err());
+    }
+
+    #[test]
+    fn block_context_carries_the_excess_blob_gas() {
+        let mut h = BlockHeader { beneficiary: vec![0x11; 20], timestamp: 1_777_637_363, ..BlockHeader::default() };
+        assert_eq!(block_context(&h, 1).unwrap().excess_blob_gas, None);
+        h.excess_blob_gas = Some(194_935_605);
+        let ctx = block_context(&h, 1).unwrap();
+        assert_eq!(ctx.excess_blob_gas, Some(194_935_605));
+        assert_eq!(ctx.blob_base_fee(), Some(17_593_154));
     }
 
     #[test]

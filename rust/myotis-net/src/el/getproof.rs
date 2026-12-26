@@ -23,7 +23,12 @@
 //! head a sibling chain replaced never answers for its number:
 //! `ExecAnchor::recent_head_at`, `ElReader::get_proof`), or the
 //! beacon-finalized
-//! block (`finalized`, or its number). Any other number is refused —
+//! block (`finalized`, or its number). Where the host runs the early head
+//! (`crate::early_head`), a block above the optimistic head that the sync
+//! committee's gossiped signatures already name, at the level the host
+//! configured, also answers for its own number and hash
+//! (`ExecAnchor::early_proof_target`); `latest` stays the optimistic head.
+//! Any other number is refused —
 //! permanently below the head, which never comes back to it; retryably above
 //! it, which the head may yet reach. No fallback to a peer's own head either,
 //! the other reads' last resort: it is a different block.

@@ -7311,7 +7311,10 @@ impl ElReader {
     /// `eth_getProof` (EIP-1186): the account's proof and one proof per storage
     /// key, every one fetched and verified at ONE root — the attested root of
     /// exactly the block `block` names, by the pin rules of
-    /// [`crate::el::getproof`] — or refused. Hedged across peers like the
+    /// [`crate::el::getproof`], or, with the early head on, an early head's
+    /// state root for that head's own number or hash while it is above the
+    /// optimistic head ([`ExecAnchor::early_proof_target`]) — or refused.
+    /// Hedged across peers like the
     /// other state reads; an attempt is the whole proof from one peer, so a
     /// peer that fails any part of it is a miss and another peer's attempt
     /// answers. Unlike those reads, there is no fallback to a peer's own head:
@@ -7361,7 +7364,9 @@ impl ElReader {
         // refused for good, as its number would be; one this node cannot place
         // at all may be ahead of the head, and stays retryable.
         if let crate::el::getproof::ProofBlock::Hash(hash) = block {
-            if self.anchor.attested_block_of(&hash).is_none() {
+            if self.anchor.attested_block_of(&hash).is_none()
+                && self.anchor.early_proof_target(None, Some(&hash)).is_none()
+            {
                 let placed = match self.lookup_block_number(&hash) {
                     Some(n) => Some(n),
                     None => self.resolve_block_hash(hash).await.ok().flatten(),
@@ -7392,12 +7397,26 @@ impl ElReader {
             },
             _ => None,
         };
+        // An early head above the optimistic head, at two thirds of the committee
+        // (`ExecAnchor::early_proof_target`), answers for its own number and
+        // hash beside the recent heads: attested for exactly that block by
+        // the sync committee's gossiped signatures, at the optimistic head's
+        // own ≥ 2/3 bar (owner's decision, 2026-12-09).
         let target = resolve_target(
             block,
             head,
             finalized,
-            |n| recent.filter(|(m, _)| *m == n).map(|(_, root)| root),
-            |hash| self.anchor.attested_block_of(hash),
+            |n| {
+                recent
+                    .filter(|(m, _)| *m == n)
+                    .map(|(_, root)| root)
+                    .or_else(|| self.anchor.early_proof_target(Some(n), None).map(|(_, root)| root))
+            },
+            |hash| {
+                self.anchor
+                    .attested_block_of(hash)
+                    .or_else(|| self.anchor.early_proof_target(None, Some(hash)))
+            },
         )?;
         // This address's own peer order, as for an account read (punicus #253).
         let peers = self.pool.snap_peers_for(&address).await;

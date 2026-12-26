@@ -51,6 +51,9 @@ discv5 = "=0.11.0"
 # in the lock via enr — no new download.
 alloy-rlp = "=0.3.17"
 snap = "=1.1.2"
+# The eth2 gossip message id (`reqresp::eth2_message_id`). The version
+# myotis-consensus already links — no new crate.
+sha2 = "0.10"
 # HTTPS for the one non-p2p source the engine reads (src/https.rs): the
 # checkpointz finalized roots a user may ask for at a STALE_ANCHOR park
 # (src/checkpointz.rs). rustls
@@ -174,6 +177,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # read HEDGING on the paused clock, so the timing invariants are asserted
 # exactly and instantly instead of by sleeping in real time.
 tokio = { version = "=1.54.1", features = ["test-util", "macros", "rt-multi-thread", "time"] }
+# Signs synthetic sync-committee messages for the early head's end-to-end test
+# (src/early_head.rs). Already in the lock via myotis-bls; `portable` like its.
+blst = { version = "0.3", features = ["portable"] }
 
 [[example]]
 name = "live_sync"
