@@ -172,6 +172,13 @@ updates:
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
       - dependency-name: "sha3"
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      # getrandom is held (owner's decision, 2026-12-26, #981) for the browser's EVM
+      # (rust/swarm-datasets/evm): it registers a refusing source for the 0.2 that k256's
+      # rand_core uses, through the `custom` feature, which 0.3 dropped, so a move cannot
+      # build. Lift it with the k256 hold. The entry counts for every directory above, so
+      # rust/myotis-net's own pin (0.4) and tor-poc's get patches only; move those by hand.
+      - dependency-name: "getrandom"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
     groups:
       cargo-patch:
         update-types: ["patch"]
