@@ -23,7 +23,7 @@ against. Do not move them out of `.claude/`, and not into `.claude/rules/`
 | do any release work: tag, version, changelog, checkpoints, bootnodes, seeds, assets, bundles | `.claude/agent/releases.md` |
 | add or bump a dependency, move a toolchain pin, touch build scripts or packaging | `.claude/agent/reproducibility.md` |
 | use a JDK API newer than Java 8 in Android-consumed code, or add HTTP         | `.claude/agent/platform.md`          |
-| add a data source, or touch roost, log-index seeds, `:tx-history`, Portal, the Swarm reader (`ant`, addr1) | `.claude/agent/data-sources.md` |
+| add a data source, or touch roost, log-index seeds, `:tx-history`, Portal, the Swarm readers (`ant`, the eth2swarm datasets, the catalog) | `.claude/agent/data-sources.md` |
 | work on, or come across, a security issue that is not public yet             | `.claude/agent/security-fixes.md`    |
 
 ## Build & Run
@@ -303,7 +303,8 @@ Full text, including the complete minSdk 29 JDK-API budget: `.claude/agent/platf
   the addr1 index on Swarm is a list of candidates, each shown verified only
   after a check against verified chain data (contradicted if the check fails);
   its completeness and its `TRACE` entries
-  rest on the importer key the user configured. Scope and limits:
+  rest on the importer, the catalog's or the one the user configured, and for
+  blocks not final yet on the head publisher. Scope and limits:
   `.claude/agent/data-sources.md`.
 - **A parameter that can change the answer must be APPLIED or REFUSED — never
   accepted and silently ignored.** When refusing, use a PERMANENT error code
@@ -314,17 +315,29 @@ Full text, including the complete minSdk 29 JDK-API budget: `.claude/agent/platf
 
 Full text of the rule, the carve-outs and their boundaries: `.claude/agent/data-sources.md`.
 
-- the only sources for data are devp2p and libp2p calling a local client via http may only be used for debugging purposes it is not an option for production
+- the only sources for data are devp2p, libp2p and Swarm; calling a local client via http may only be used for debugging purposes, it is not an option for production
+- Data from Swarm must be verifiable through the light client, whose updates may
+  come from Swarm (lc1) or from libp2p (owner's decision, 2026-12-26): the Rust
+  engine answers from it only after checking it against a block that the light
+  client or, for an older block, another trust anchor verified, and falls back to p2p where Swarm is stale, lacks the data or fails
+  the check. For the latest data, stale means more than 60 seconds old; a client
+  can shorten that limit, never lengthen it. `latest` is one block for every
+  method and never goes back because the source changed. Data missing on Swarm is never an
+  answer. The engine's bound on the anchor's age holds for lc1 too. The catalog
+  (a feed; default in the release, replaceable at run time) says where the
+  datasets are and makes nothing verified. No release reads from Swarm by default
+  before `ant` is audited for panics a peer can cause.
 - Four bounded carve-outs exist, each an owner's decision: `roost` may relay
   *self-verifying* consensus objects from a local beacon node, the log index
   may serve a seeded history of a root-committing protocol, at a
   `STALE_ANCHOR` park the user may re-anchor on a fresh checkpoint that every
   answering checkpoint-sync server names, and the Rust engine may read the
-  addr1 address index from Swarm through an embedded light node (`ant`, over
+  addr1 address index, whose completeness cannot be verified, from Swarm. Every
+  read from Swarm goes through an embedded light node (`ant`, over
   libp2p, outbound only and with pinned IP bootnodes, no DNS; shipped on desktop and
   Android, not iOS; vendored with a patch series; in production never a Swarm HTTP
-  API, and never a gateway), every chunk checked and every entry a candidate until
-  verified; a daily workflow watches upstream ant and reports to the owner, who
+  API, and never a gateway), every chunk checked; an address index entry is a
+  candidate until verified. A daily workflow watches upstream ant and reports to the owner, who
   decides on re-vendoring and a release (owner's decision, 2026-11-24). None widens by analogy — anything outside
   their stated boundaries needs its own decision.
 - **TrueBlocks Unchained Index mainnet publishing appears stalled**; the
