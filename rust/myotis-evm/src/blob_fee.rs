@@ -3,10 +3,11 @@
 //! update fraction of the fork the block's timestamp falls in (EIP-7840's blob
 //! schedule) and the network's minimum.
 //!
-//! The schedules and the test vectors are those of `eth_blobBaseFee`
-//! (`BlobFees.kt` in `:jsonrpc-server`, which names their sources) and of the
-//! Java engine (`BlobBaseFee.java` in `:myotis-evm`): keep the three in step
-//! whenever a fork changes the fraction.
+//! The schedules are those of `eth_blobBaseFee` (`BlobFees.kt` in
+//! `:jsonrpc-server`, which names their sources) and of the Java engine
+//! (`BlobBaseFee.java` in `:myotis-evm`). A fork that changes the fraction goes
+//! into all three, with a block in `rust/testdata/evm/blob-base-fees.txt`, which
+//! the tests of all three read.
 
 use revm::primitives::U256;
 
@@ -68,35 +69,20 @@ fn fake_exponential(factor: u64, numerator: u64, denominator: u64) -> Option<u12
 mod tests {
     use super::*;
 
-    /// Real blocks: `(chain, block, timestamp, excessBlobGas, fee)`, the fee being
-    /// the `baseFeePerBlobGas` a full node's `eth_feeHistory` answered
-    /// (`BlobFeesTest.kt` says which nodes).
-    const VECTORS: [(u64, u64, u64, u64, u128); 18] = [
-        (1, 22_000_000, 1_741_410_875, 22_151_168, 761),
-        (1, 22_300_000, 1_745_028_923, 58_195_968, 37_202_675),
-        (1, 23_600_000, 1_760_735_723, 1_966_080, 1),
-        (1, 23_940_000, 1_764_855_107, 76_677_072, 4_465_024),
-        (1, 23_980_000, 1_765_341_539, 134_563_573, 10_046_639),
-        (1, 24_000_000, 1_765_584_371, 117_695_473, 1_331_338),
-        (1, 24_200_000, 1_767_996_347, 170_475_583, 2_168_784),
-        (1, 25_000_000, 1_777_637_363, 194_935_605, 17_593_154),
-        (11_155_111, 5_500_000, 1_710_621_432, 80_216_064, 27_234_271_276),
-        (11_155_111, 9_000_000, 1_755_386_580, 88_866_816, 50_930_759),
-        (11_155_111, 9_200_000, 1_757_828_772, 123_207_680, 48_438_838_333),
-        (11_155_111, 11_000_000, 1_780_724_904, 233_457_503, 475_467_791),
-        (11_155_111, 11_800_000, 1_790_592_324, 208_534_403, 56_335_511),
-        (11_155_111, 12_050_000, 1_793_644_908, 198_006_004, 22_880_417),
-        (100, 49_080_000, 1_793_666_620, 0, 1_000_000_000),
-        (10_200, 8_098_977, 1_707_210_330, 131_072, 1_124_999_975),
-        (10_200, 8_098_988, 1_707_210_385, 262_144, 1_265_624_944),
-        (10_200, 23_837_766, 1_793_781_760, 0, 1_000_000_000),
-    ];
+    /// Real blocks and a full node's fee for each, shared by the tests of all
+    /// three tables (the file says where they come from).
+    const VECTORS: &str = include_str!("../../testdata/evm/blob-base-fees.txt");
 
     #[test]
     fn the_fee_is_a_full_nodes_in_every_era() {
-        for (chain, block, time, excess, fee) in VECTORS {
-            assert_eq!(blob_base_fee(chain, time, excess), Some(fee), "chain {chain} block {block}");
+        let mut blocks = 0;
+        for line in VECTORS.lines().filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            let v: Vec<u64> = line.split(' ').map(|n| n.parse().unwrap()).collect();
+            let [chain, _block, time, excess, fee] = v[..] else { panic!("{line}") };
+            assert_eq!(blob_base_fee(chain, time, excess), Some(fee.into()), "{line}");
+            blocks += 1;
         }
+        assert!(blocks >= 20, "{blocks} blocks");
     }
 
     #[test]

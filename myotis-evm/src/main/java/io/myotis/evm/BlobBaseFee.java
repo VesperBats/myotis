@@ -10,10 +10,10 @@ import java.math.BigInteger;
  * update fraction of the fork the block's timestamp falls in (EIP-7840's blob schedule)
  * and the network's minimum.
  *
- * <p>The twin of the Rust engine's {@code blob_fee.rs}. The schedules and the test
- * vectors are those of {@code eth_blobBaseFee} ({@code BlobFees.kt} in
- * {@code :jsonrpc-server}, which names their sources): keep the three in step whenever a
- * fork changes the fraction.
+ * <p>The twin of the Rust engine's {@code blob_fee.rs}. The schedules are those of
+ * {@code eth_blobBaseFee} ({@code BlobFees.kt} in {@code :jsonrpc-server}, which names
+ * their sources). A fork that changes the fraction goes into all three, with a block in
+ * {@code rust/testdata/evm/blob-base-fees.txt}, which the tests of all three read.
  */
 final class BlobBaseFee {
 

@@ -7,8 +7,9 @@
 //! ```text
 //! { "format":   "myotis-evm-fixture/1",
 //!   "meta":     { provenance, synthetic keys — free-form },
-//!   "block":    { hash, number, stateRoot, timestamp, baseFeePerGas, gasLimit,
-//!                 coinbase, prevRandao, chainId, slotNumber },
+//!   "block":    { hash, number, parentHash, stateRoot, timestamp, baseFeePerGas,
+//!                 gasLimit, coinbase, prevRandao, chainId, slotNumber,
+//!                 excessBlobGas },
 //!   "request":  { the eth_estimateGas call object, as a wallet sends it },
 //!   "stateOverride": { "0x<address>": { "balance": "<quantity>" } },
 //!   "measured": { numbers the recorder measured — free-form },

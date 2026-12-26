@@ -79,4 +79,7 @@ kotlin {
 
 tasks.withType<Test>().configureEach {
     useJUnitPlatform()
+    // BlobFeesTest reads it: an edit there must re-run the test.
+    inputs.file(rootProject.file("rust/testdata/evm/blob-base-fees.txt"))
+        .withPropertyName("blobBaseFees").withPathSensitivity(PathSensitivity.NONE)
 }

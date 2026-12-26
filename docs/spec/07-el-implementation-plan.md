@@ -450,7 +450,10 @@ Spec: README §5.3, doc 04 §2. Highlights per PR-sized chunk:
      (`BlobFees.kt`), pinned by full-node vectors in every era, and refusing a
      chain it has no schedule for. A new BPO fork still needs its entry added
      there and in the two engines' own tables, which `BLOBBASEFEE` reads:
-     `rust/myotis-evm/src/blob_fee.rs` and `:myotis-evm`'s `BlobBaseFee.java`.)*
+     `rust/myotis-evm/src/blob_fee.rs` and `:myotis-evm`'s `BlobBaseFee.java`.
+     The tests of all three read one vector file,
+     `rust/testdata/evm/blob-base-fees.txt`: a block added there for the new
+     fork fails each table that lacks it.)*
    - **Landed (chunk 3): the sent-tx watch + pending overlay** (ABI v19,
      `nativePendingNonceOverlay` + `myotis_pending_nonce_overlay`): `el/sent_tx.rs`
      twins the Java `SentTxTracker`/`PendingNonceTracker` exactly (180 s watch TTL,

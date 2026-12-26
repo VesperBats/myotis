@@ -16,7 +16,8 @@ package io.myotis.jsonrpc
  * `eth_feeHistory` `baseFeePerBlobGas` in every era (`BlobFeesTest`).
  *
  * The engines keep the same schedules for the `BLOBBASEFEE` opcode: a new fork's entry
- * goes into `rust/myotis-evm/src/blob_fee.rs` and `:myotis-evm`'s `BlobBaseFee.java` too.
+ * goes into `rust/myotis-evm/src/blob_fee.rs` and `:myotis-evm`'s `BlobBaseFee.java` too,
+ * and a block of it into `rust/testdata/evm/blob-base-fees.txt`, which all three tests read.
  */
 internal object BlobFees {
 

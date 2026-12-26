@@ -73,8 +73,8 @@ pub(crate) struct RequestInspector<'a> {
     /// Set for a block from Cancun on whose blob base fee is not known: a run
     /// that reads BLOBBASEFEE sets the flag and stops, and is refused
     /// ([`EvmError::BlobBaseFeeUnknown`]). `None` where the fee is known, before
-    /// Cancun (an invalid opcode there), and in a simulation, whose recorder
-    /// has its own refusal.
+    /// Cancun (an invalid opcode there), and in a simulation, where the
+    /// recorder refuses it in the calls (not in the system calls).
     pub(crate) blob_fee_read: Option<&'a std::cell::Cell<bool>>,
 }
 
