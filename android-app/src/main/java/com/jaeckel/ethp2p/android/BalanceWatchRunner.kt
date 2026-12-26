@@ -162,6 +162,14 @@ object BalanceWatchRunner {
 
         override suspend fun receipts(number: Long): String? =
             runInterruptible(Dispatchers.IO) { h.reads()?.getBlockReceipts("0x" + number.toString(16)) }
+
+        // The addr1 address index on Swarm (#899): null where this engine has no reader; the
+        // engine refuses without an importer key for the chain (Settings → Watch) or under Tor.
+        override suspend fun history(address: String, optionsJson: String): String? {
+            val reads = h.reads() ?: return null
+            if (!reads.supportsAddressHistory()) return null
+            return runInterruptible(Dispatchers.IO) { reads.addressHistoryJson(address, optionsJson) }
+        }
     }
 
     private fun notify(c: Context, network: String, changes: List<WatchChange>) {

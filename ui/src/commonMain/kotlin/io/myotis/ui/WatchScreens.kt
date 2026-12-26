@@ -41,6 +41,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import kotlinx.datetime.TimeZone
 
@@ -49,6 +51,8 @@ internal const val WATCH_ADDRESS_TAG = "watch-address"
 internal const val WATCH_LABEL_TAG = "watch-label"
 internal const val WATCH_ADD_TAG = "watch-add"
 internal const val WATCH_CHECK_TAG = "watch-check"
+internal const val WATCH_INDEX_KEY_TAG = "watch-index-key"
+internal const val WATCH_INDEX_SAVE_TAG = "watch-index-save"
 
 /**
  * The Watch tab: the selected network's watched addresses with their last verified
@@ -237,6 +241,114 @@ internal fun WatchTab(
                 )
             }
         }
+
+        // ---- The address index (experimental) ----
+        if (settings.supportsAddressIndex()) {
+            HorizontalDivider()
+            AddressIndexSection(controller, settings, network)
+        }
+    }
+}
+
+/**
+ * The importer key of the addr1 address index the watch searches on [network] when a change's
+ * gap is wider than its block scan. On mainnet the live index's key is the default
+ * ([BalanceWatch.defaultAddressIndexImporter]); the user may name another publisher they trust,
+ * or turn the search off.
+ */
+@Composable
+private fun AddressIndexSection(controller: NodeController, settings: Settings, network: String) {
+    val scope = rememberCoroutineScope()
+    var stored by remember(network) { mutableStateOf(settings.addressIndexImporter(network)) }
+    var key by remember(network) { mutableStateOf(stored) }
+    var message by remember(network) { mutableStateOf<String?>(null) }
+    var isError by remember(network) { mutableStateOf(false) }
+    var saving by remember(network) { mutableStateOf(false) }
+    val default = BalanceWatch.defaultAddressIndexImporter(network)
+    fun save(value: String) {
+        val v = value.trim()
+        if (v.isNotEmpty() && BalanceWatch.normalizeAddress(v) == null) {
+            message = "Enter the importer's address: 0x followed by 40 hex digits, or leave it empty."
+            isError = true
+            return
+        }
+        if (v.isNotEmpty() && !Eip55.isValid(v)) {
+            message = "That key fails its checksum (EIP-55) — check it for a typo."
+            isError = true
+            return
+        }
+        val normalized = if (v.isEmpty()) "" else BalanceWatch.normalizeAddress(v)!!
+        val previous = stored
+        saving = true
+        scope.launch {
+            // The push may load the engine or wait for a network's boot: off the UI thread.
+            settings.setAddressIndexImporter(network, normalized)
+            val refused = withContext(Dispatchers.Default) { controller.applyAddressIndex() }
+            if (refused != null) {
+                // Not taken: keep what the engine still runs on, so the field never shows a
+                // key that is not searched.
+                settings.setAddressIndexImporter(network, previous)
+                withContext(Dispatchers.Default) { controller.applyAddressIndex() }
+            } else {
+                stored = normalized
+                key = normalized
+            }
+            isError = refused != null
+            message = refused ?: when {
+                normalized.isEmpty() -> "Off: changes are searched in the newest blocks only."
+                settings.torEnabled() ->
+                    "Saved. Tor routing is on, so the index is not read until you turn Tor routing off."
+                else -> "Saved: the next change wider than the block scan is searched in this importer's index."
+            }
+            saving = false
+        }
+    }
+    Text("Address index (experimental)", style = MaterialTheme.typography.titleMedium)
+    Text(
+        "When a balance changed over more blocks than the check scans, Myotis can ask the addr1 " +
+            "address index on Swarm which of those blocks name the address, and check each of them " +
+            "against the block's own verified data. The importer key is the address that signs the " +
+            "index: whether the index names every block rests on its publisher. " +
+            (if (default.isNotEmpty()) "The default is the live mainnet index the explorer on Swarm reads. " else "") +
+            "Enter another publisher's key, or turn it off to search the newest blocks only.",
+        style = MaterialTheme.typography.bodySmall,
+    )
+    Text(
+        "Privacy: the lookups tell the Swarm nodes Myotis asks roughly which addresses you watch. " +
+            "The index is not read while Tor routing is on.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    OutlinedTextField(
+        value = key,
+        onValueChange = { key = it.trim(); message = null },
+        label = { Text("Importer key (0x…)") },
+        singleLine = true,
+        isError = isError && message != null,
+        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, imeAction = ImeAction.Done),
+        modifier = Modifier.fillMaxWidth().testTag(WATCH_INDEX_KEY_TAG),
+    )
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Button(
+            onClick = { save(key) },
+            enabled = key != stored && !saving,
+            modifier = Modifier.testTag(WATCH_INDEX_SAVE_TAG),
+        ) { Text("Save") }
+        if (stored.isNotEmpty()) {
+            Spacer(Modifier.width(8.dp))
+            TextButton(onClick = { save("") }, enabled = !saving) { Text("Turn off") }
+        }
+        if (default.isNotEmpty() && stored != default) {
+            Spacer(Modifier.width(8.dp))
+            TextButton(onClick = { save(default) }, enabled = !saving) { Text("Use the default") }
+        }
+    }
+    message?.let {
+        Text(
+            it,
+            style = MaterialTheme.typography.bodySmall,
+            color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 

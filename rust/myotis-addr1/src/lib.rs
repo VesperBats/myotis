@@ -1,9 +1,11 @@
 //! The addr1 address index on Swarm, as Myotis reads it (sans-I/O).
 //!
-//! The format is eth2swarm's `docs/address-index.md` at commit `a1b3923`
-//! (<https://github.com/biafra23/eth2swarm>, branch `feature/address-index`), the revision the
-//! data-source carve-out names (`.claude/agent/data-sources.md`, Swarm reads of the address
-//! index). This crate holds what a reader needs and nothing that touches the network:
+//! The format is eth2swarm's `docs/address-index.md` at commit `379cf0c`
+//! (<https://github.com/VesperBats/eth2swarm>, branch `feature/explorer-week`), the revision the
+//! live Swarm-mainnet index is written by and the data-source carve-out names
+//! (`.claude/agent/data-sources.md`, Swarm reads of the address index). Its record encodings
+//! and known answers are those of the earlier pin, `a1b3923`, which the golden fixture was
+//! exported with. This crate holds what a reader needs and nothing that touches the network:
 //!
 //! - [`records`]: the identifiers and the binary records (`HeadRecord`, `SliceRecord`,
 //!   `BucketRecord`, address records, spill and bucket pages), decoded strictly: anything an
