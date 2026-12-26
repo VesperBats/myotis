@@ -288,6 +288,9 @@ fn a_feed_moved_to_and_not_read_yet_is_tried_hourly() {
     let mut c = Catalogs::new(Source::Feed(A), []);
     s.update(&mut c, T);
     assert!(!c.due(T + HOURLY - 1, false) && c.due(T + HOURLY, false));
+    let saved: Vec<_> = c.kept().map(|(o, k)| (*o, k.clone())).collect();
+    let again = Catalogs::new(Source::Feed(A), saved);
+    assert!(!again.due(T + 60, false) && again.due(T + HOURLY, false));
     s.publish(B, 0, T, file(T, Value::Null, json!([])));
     s.update(&mut c, T + HOURLY);
     assert_eq!(index_of(&c), Some((B, 0)));
@@ -568,24 +571,39 @@ fn what_a_miss_is_about_is_said() {
     let tx1 = |status: &str, first: u64, last: Value| {
         entry("tx1", 1, status, json!({"first": first, "last": last}))
     };
-    let covered = |entries: &[Value]| View::new(&catalog(entries), 1, T).covered(Dataset::Tx1);
-    let closed = [
+    let c = catalog(&[
         tx1("ended", 50, json!(60)),
         tx1("ended", 10, json!(20)),
         tx1("retiring", 21, json!(30)),
         tx1("ended", 12, json!(15)),
         tx1("ended", 80, Value::Null),
-    ];
-    assert_eq!(covered(&closed), [(10, Some(30)), (50, Some(60))]);
-    let mut all = closed.to_vec();
-    all.push(tx1("live", 55, Value::Null));
-    all.push(tx1("ended", 70, json!(75)));
-    assert_eq!(covered(&all), [(10, Some(30)), (50, None)]);
-    assert_eq!(covered(&[]), []);
+        // Two that grow, each as far as it has got, one of them over a finished range.
+        tx1("live", 55, Value::Null),
+        tx1("live", 0, Value::Null),
+        entry(
+            "state1",
+            2,
+            "live",
+            json!({"base": 5,
+            "versions": {"accounts": true, "storage": true}}),
+        ),
+    ]);
+    let v = View::new(&c, 1, T);
+    let covered = v.covered(Dataset::Tx1).unwrap();
+    assert_eq!(covered.ranges, [(10, 30), (50, 60)]);
+    let growing: Vec<_> = covered.growing.iter().map(|(first, _)| *first).collect();
+    assert_eq!(growing, [55, 0]);
+    let none = v.covered(Dataset::Addr1).unwrap();
+    assert!(none.ranges.is_empty() && none.growing.is_empty());
+    for d in [Dataset::State1, Dataset::Lc1, Dataset::Head] {
+        assert_eq!(v.covered(d), None);
+    }
     // The shipped tx1 starts late: an older hash is not missing, it is not covered.
     let shipped = parse(DEFAULT_FILE).unwrap();
     let v = View::new(&shipped, 1, shipped.updated);
-    assert_eq!(v.covered(Dataset::Tx1), [(26_570_368, None)]);
+    let covered = v.covered(Dataset::Tx1).unwrap();
+    assert!(covered.ranges.is_empty());
+    assert_eq!(covered.growing[0].0, 26_570_368);
 }
 
 #[test]

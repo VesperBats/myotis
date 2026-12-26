@@ -15,6 +15,17 @@ pub enum Part {
     Code,
 }
 
+/// The blocks that entries cover ([`View::covered`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Covered<'a> {
+    /// The first and the last block of each range that is complete, in order and apart.
+    pub ranges: Vec<(u64, u64)>,
+    /// The entries that still grow, with their first block. Each covers what is up to the
+    /// block that it has got to, which only its own records say: one that is ahead says
+    /// nothing of another.
+    pub growing: Vec<(u64, &'a Entry)>,
+}
+
 /// A catalog's entries for one chain, as they stand at a time.
 ///
 /// Every answer is where to look, by the publisher's claim. Where an entry and the dataset's
@@ -78,35 +89,36 @@ impl<'a> View<'a> {
             || self.catalog.skipped.iter().any(|s| s.starts_with(&skipped))
     }
 
-    /// The blocks that the [`Self::entries`] of blocks1, tx1 or addr1 cover, as ranges of a
-    /// first and a last block, in order and apart. A miss, or a list, says nothing of any other
-    /// block: name those as not covered. Without a last block it is as far as the live entry
-    /// has got, which only its own records say. An entry that is not live and does not say
-    /// where it ended adds nothing here, though it is worth a read.
-    pub fn covered(&self, dataset: Dataset) -> Vec<(u64, Option<u64>)> {
-        let mut all: Vec<_> = self
-            .entries(dataset)
-            .into_iter()
-            .filter(|e| !open_end(e))
-            .filter_map(|e| match e.coverage {
-                Coverage::Blocks { first, last } => Some((first, last)),
-                _ => None,
-            })
-            .collect();
-        all.sort();
-        let mut out: Vec<(u64, Option<u64>)> = vec![];
-        for (first, last) in all {
-            match out.last_mut() {
-                // It goes on without an end.
-                Some((_, None)) => break,
-                Some((_, end @ Some(_))) if end.is_some_and(|e| first <= e.saturating_add(1)) => {
-                    // No end is later than any.
-                    *end = last.and_then(|l| end.map(|e| e.max(l)));
+    /// The blocks that the [`Self::entries`] of blocks1, tx1 or addr1 cover; `None` for the
+    /// other datasets, whose entries are no ranges of blocks. A miss, or a list, says nothing
+    /// of any other block: name those as not covered. An entry that is not live and does not
+    /// say where it ended adds nothing here, though it is worth a read.
+    pub fn covered(&self, dataset: Dataset) -> Option<Covered<'a>> {
+        if !matches!(dataset, Dataset::Blocks1 | Dataset::Tx1 | Dataset::Addr1) {
+            return None;
+        }
+        let (mut closed, mut growing) = (vec![], vec![]);
+        for e in self.entries(dataset) {
+            match e.coverage {
+                Coverage::Blocks {
+                    first,
+                    last: Some(last),
+                } => closed.push((first, last)),
+                Coverage::Blocks { first, last: None } if e.status == Status::Live => {
+                    growing.push((first, e));
                 }
-                _ => out.push((first, last)),
+                _ => {}
             }
         }
-        out
+        closed.sort();
+        let mut ranges: Vec<(u64, u64)> = vec![];
+        for (first, last) in closed {
+            match ranges.last_mut() {
+                Some((_, end)) if first <= end.saturating_add(1) => *end = last.max(*end),
+                _ => ranges.push((first, last)),
+            }
+        }
+        Some(Covered { ranges, growing })
     }
 
     /// The blocks1 entry that holds block `n`. One that is not live and does not say where it

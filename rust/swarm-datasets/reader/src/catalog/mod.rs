@@ -17,7 +17,7 @@ mod choose;
 mod read;
 mod setting;
 
-pub use choose::{Part, View};
+pub use choose::{Covered, Part, View};
 pub use read::{Answer, FeedRead, Kept, Need};
 
 use crate::alloy_primitives::{Address, address};
@@ -172,7 +172,8 @@ impl Catalogs {
         &self.source
     }
 
-    /// Changes the setting at once. What was read of other feeds stays kept, unused.
+    /// Changes the setting at once. What was read of other feeds stays kept,
+    /// unused, but only of the last few ([`Self::kept`]).
     pub fn set_source(&mut self, source: Source) {
         if source != self.source {
             self.source = source;
@@ -180,7 +181,8 @@ impl Catalogs {
         }
     }
 
-    /// What to save, by the feed's owner.
+    /// What to save, by the feed's owner: the feed set, the one it moved to, the default, and
+    /// of the others the few read last. A feed that is dropped starts again as an unknown one.
     pub fn kept(&self) -> impl Iterator<Item = (&Address, &Kept)> {
         self.kept.iter()
     }
@@ -223,11 +225,13 @@ impl Catalogs {
         if self.tried.is_some_and(|t| within(t, HOURLY)) {
             return false;
         }
-        if (self.next_of(owner)).is_some_and(|next| !self.kept.contains_key(&next)) {
-            return true;
-        }
+        // A move not made yet is tried again as after a read that failed. (`tried` is not
+        // saved: after a start the last read of the feed set stands for it.)
+        let next = self.next_of(owner);
+        let moving = next.is_some_and(|next| !self.kept.contains_key(&next));
+        let wait = if missing || moving { HOURLY } else { DAILY };
         let at = self.current().and_then(|c| c.at);
-        !at.is_some_and(|t| within(t, if missing { HOURLY } else { DAILY }))
+        !at.is_some_and(|t| within(t, wait))
     }
 
     /// The read of the feed set, from the newest update known on; `None` without a feed.
