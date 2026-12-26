@@ -320,8 +320,10 @@ Full text of the rule, the carve-outs and their boundaries: `.claude/agent/data-
   engine answers from it only after checking it against a block the light client
   verified, and falls back to p2p where Swarm is stale, lacks the data or fails
   the check. For the latest data, stale means more than 60 seconds old; a client
-  can change that limit, and every answer names its block. Data missing on Swarm
-  is never an answer.
+  can shorten that limit, never lengthen it. Data missing on Swarm is never an
+  answer. The engine's bound on the anchor's age holds for lc1 too. The catalog
+  (a feed; default in the release, replaceable at run time) says where the
+  datasets are and makes nothing verified.
 - Four bounded carve-outs exist, each an owner's decision: `roost` may relay
   *self-verifying* consensus objects from a local beacon node, the log index
   may serve a seeded history of a root-committing protocol, at a

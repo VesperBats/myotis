@@ -91,6 +91,9 @@
   client verified. The light client's updates may come from Swarm (eth2swarm's
   lc1 dataset) or from libp2p: the same rules check both, from the same trust
   anchor. No publisher on Swarm is trusted for an answer.
+  - **Every chunk is checked before use**: a content-addressed chunk against its
+    address, a SOC against its address (`keccak256(identifier ‖ owner)`) and its
+    signature by the owner's key.
   - **How each dataset is checked.** lc1: by the light client's own rules, the
     sync committee signatures included; it never supplies the trust anchor.
     blocks1: a header by its link to a block the light client verified, by a
@@ -105,27 +108,34 @@
     slot does not exist is an answer.
   - **Swarm first, then p2p.** Where Swarm is stale, lacks the data, does not
     answer, or delivers something that fails its check, the engine asks devp2p
-    or libp2p. If p2p has none either, the answer is an error.
+    or libp2p. If p2p has none either, it answers as it does without Swarm.
   - **Stale** is a matter of requests for the latest data only: Swarm is stale
     when the newest block it can answer from is more than 60 seconds old, by
-    that block's timestamp. A client can set another limit at run time, a longer
-    one included. Every answer names its block, so an older one is never
-    passed off as the head's. A request for a given block has no staleness:
-    Swarm has that block or it does not. An index (tx1, addr1) that ends before
-    the head still answers for the blocks it covers; the newer ones come from
-    the head's records on Swarm or from p2p, and what neither covers is named as
-    a gap.
+    that block's timestamp. A client that prefers p2p data can set a shorter
+    limit at run time, down to 0 (p2p only for the latest data), never a longer
+    one. An answer names its block; where the response has no field for it (most
+    JSON-RPC reads), `latest` is one and the same block for every method, the one
+    `eth_blockNumber` reports. A request for a given block has no staleness:
+    Swarm has that block or it does not.
+  - **An index that ends before the head** (tx1, addr1) still answers for the
+    blocks it covers. The newer blocks come from eth2swarm's `head` dataset
+    (blocks and address entries not final yet) or from p2p. What neither covers
+    is a named gap in an address's history. For a transaction looked up by its
+    hash it is `null`, as today: not found by this node, which does not say that
+    the transaction does not exist.
   - **The anchor's age.** The engine's bound holds for lc1 as it does for
     libp2p: an anchor older than 13 sync committee periods on mainnet and
-    Sepolia, or 3 on Gnosis, is refused unless the app explicitly sets another
-    bound.
+    Sepolia, 3 on Gnosis or 1 on Chiado is refused, unless the app explicitly
+    sets another bound or passes on the user's consent to continue, as at a
+    `STALE_ANCHOR` park.
   - **The catalog locates.** The list of datasets and their publishers is read
     from a feed on Swarm, checked against the feed owner's signature. The
     release ships the default feed, which an app can replace or turn off at run
     time. The catalog never makes data verified. Only for the address index does
     it also choose whose word counts, the importer's (below).
   - **Without the embedded Swarm node** (the Java and Go engines, iOS, a build
-    without `ant`) and while Tor routing is on, the engine uses p2p only.
+    without `ant`) and while Tor routing is on, the engine uses p2p only; the
+    address history is refused there (below).
   - Other data on Swarm that cannot be checked this way needs its own decision.
     There is one so far, the address index below. Its first two points (the
     embedded node, who watches ant) hold for every read from Swarm.
@@ -253,7 +263,8 @@
     through Tor, so its requests would carry the user's IP past the Tor
     setting) refuse the address history with the permanent `-32602`: never an
     empty list, never a reader of their own.
-  - **What may be read**, in the spec's terms: `HeadRecord`s (the head feed's
+  - **What may be read**, besides the `head` dataset's address entries for blocks
+    not final yet, in the spec's terms: `HeadRecord`s (the head feed's
     updates and the origin), `SliceRecord`s (slice descriptors) and
     `BucketRecord`s (buckets, inline or paged), all SOCs of the importer; and
     the content-addressed spill files and bucket pages files they reference.
