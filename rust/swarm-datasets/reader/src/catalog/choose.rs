@@ -20,9 +20,9 @@ pub enum Part {
 pub struct Covered<'a> {
     /// The first and the last block of each range that is complete, in order and apart.
     pub ranges: Vec<(u64, u64)>,
-    /// The entries that still grow, with their first block. Each covers what is up to the
-    /// block that it has got to, which only its own records say: one that is ahead says
-    /// nothing of another.
+    /// The entries that still grow, all the live ones, with their first block. Each covers what
+    /// is up to the block that it has got to, which only its own records say, never a `last`
+    /// in the catalog: one that is ahead says nothing of another.
     pub growing: Vec<(u64, &'a Entry)>,
 }
 
