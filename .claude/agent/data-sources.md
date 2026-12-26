@@ -42,8 +42,8 @@
 - **And one more (owner's decision, 2026-11-19):** the entries of an address's
   history read from the addr1 index on Swarm are candidates; each is shown as
   verified only after it is checked against verified chain data, and the
-  list's completeness (and `TRACE` entries) rests on the importer whose key
-  the user configured. Scope and limits: the carve-out under *Data sources*.
+  list's completeness (and `TRACE` entries) rests on the importer, the catalog's
+  or the one the user configured. Scope and limits: the carve-out under *Data sources*.
 - **The bundled checkpoint table (owner's decision D1, 2026-11-20;
   docs/ideas/deep-block-verification.md), Rust engine.** Per network,
   the hash of every 1024th block (entry i = block i*1024) from genesis
@@ -84,7 +84,39 @@
   client will spin on it.
 
 ## Data sources
-- the only sources for data are devp2p and libp2p calling a local client via http may only be used for debugging purposes it is not an option for production
+- the only sources for data are devp2p, libp2p and Swarm; calling a local client via http may only be used for debugging purposes, it is not an option for production
+- **Data from Swarm must be verifiable through the light client (owner's
+  decision, 2026-12-26).** The Rust engine MAY answer from data it read on
+  Swarm once it has checked that data, on the device, against a block its light
+  client verified. The light client's updates may come from Swarm (eth2swarm's
+  lc1 dataset) or from libp2p: the same rules check both, from the same trust
+  anchor. No publisher on Swarm is trusted for an answer.
+  - **How each dataset is checked.** lc1: by the light client's own rules, the
+    sync committee signatures included; it never supplies the trust anchor.
+    blocks1: a header by its link to a block the light client verified or, for
+    an older block, to the checkpoint table (*Trust*); bodies and receipts
+    against the roots in that header. state1: accounts, slots and code by proof
+    against such a header's state root. tx1: it only says where a transaction
+    is, and the answer is the transaction found in the verified block.
+  - **Not found is not an answer.** That a dataset lacks something proves
+    nothing: a hash missing from tx1 is never reported as a transaction that
+    does not exist.
+  - **Swarm first, then p2p.** Where Swarm is stale, lacks the data, does not
+    answer, or delivers something that fails its check, the engine asks devp2p
+    or libp2p. An older answer is never passed off as the latest. If p2p has
+    none either, the answer is an error.
+  - **The anchor's age.** Following lc1 from an anchor older than 13 sync
+    committee periods on mainnet, or 3 on Gnosis, is refused unless the app
+    explicitly overrides it.
+  - **The catalog only locates.** The list of datasets and their publishers
+    ships with a default, which an app can replace or turn off at run time. It
+    never makes data verified.
+  - **Without the embedded Swarm node** (the Java and Go engines, iOS, a build
+    without `ant`) and while Tor routing is on, the engine uses p2p only.
+  - Data on Swarm that cannot be checked this way needs its own decision. There
+    is one so far, the address index below, whose first three points (the
+    embedded node, who watches ant, where the reader runs) hold for every read
+    from Swarm.
 - **Carve-out for myotis-operated serving infrastructure (owner's decision,
   2026-08-08).** The rule above governs the **wallet**. `roost`, the dedicated
   light-client server (`rust/roost`, docs/design-history/lc-server-design.md), MAY source
@@ -172,11 +204,11 @@
   trust it does count.
 - **Carve-out for Swarm reads of the address index (owner's decision,
   2026-11-19, the tracer bullet of docs/ideas/address-history-plan.md).** The
-  Rust engine MAY read the published addr1 address index from Swarm, and
-  nothing else from it. The format is eth2swarm's `docs/address-index.md` at
-  commit `a1b3923` (https://github.com/biafra23/eth2swarm, branch
-  `feature/address-index`); a later revision of the format needs this rule
-  read again, it is not covered by it automatically.
+  Rust engine MAY read the published addr1 address index from Swarm, although
+  only its entries can be verified, not that the list is complete. The format is
+  eth2swarm's `docs/address-index.md` at the commit the reader names; a later
+  revision of the format needs this rule read again, it is not covered by it
+  automatically.
   - **The reader is an embedded Swarm light node**: `ant`
     (https://github.com/freedom-hq/ant), linked into the engine, which reaches
     Swarm over libp2p. In production never a separate Swarm process or a local
@@ -205,7 +237,7 @@
     owner. The owner, acting on it, decides on re-vendoring and on a release; the
     workflow never re-vendors and never closes the issue.
   - **Only where the reader runs.** Any engine or build without it (the Java
-    and Go engines; a Rust engine built without `ant`; iOS), the Rust engine without a configured importer key, and
+    and Go engines; a Rust engine built without `ant`; iOS), the Rust engine without an importer for the chain, and
     the Rust engine while Tor routing is on (the embedded node does not route
     through Tor, so its requests would carry the user's IP past the Tor
     setting) refuse the address history with the permanent `-32602`: never an
@@ -234,20 +266,16 @@
     rests on its publisher's; the answer says which block range rests on
     which importer key and names every range nobody covered as a gap, never a
     shorter list.
-  - **Whose index**: for this first version the importer key is configured at
-    runtime by the user (an experimental setting, labelled as trusting that
-    importer), not pinned in a release; a pinned key, a key rotation and what
-    follows a contradicted entry beyond showing it (stop trusting the key,
-    warn, report) are open (D3/D4 of the plan).
+  - **Whose index**: the catalog's importers, or the one the user configured
+    (owner's decision, 2026-12-25); every answer names them. A key
+    rotation, and what follows a contradicted entry beyond showing it (stop
+    trusting the key, warn, report), are open (D3/D4 of the plan).
 
-  Three boundaries this carve-out does **not** cross:
-  - **The address index only.** Block bodies, receipts, state or any other
-    data on Swarm needs its own decision, even when the same embedded node
-    could fetch it.
+  Two boundaries this carve-out does **not** cross:
   - **The history list only.** The address history may list entries that are
     still unverified, labelled as such. No other read the engine serves (an
-    account, a log, a block, a receipt) is answered from Swarm, or steered by
-    the index in which blocks it fetches or skips: a log-index backfill or a
+    account, a log, a block, a receipt) is answered from the index, or steered by
+    it in which blocks it fetches or skips: a log-index backfill or a
     transaction lookup that used it would make its completeness rest on the
     importer, in a method with no field to say so.
   - **Not a decision on the TrueBlocks plan below** (D5 of the plan stays
