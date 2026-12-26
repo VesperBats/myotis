@@ -593,8 +593,12 @@ fn what_a_miss_is_about_is_said() {
     assert_eq!(covered.ranges, [(10, 30), (50, 60)]);
     let growing: Vec<_> = covered.growing.iter().map(|(first, _)| *first).collect();
     assert_eq!(growing, [55, 0]);
-    let c = catalog(&[entry("blocks1", 3, "live", json!({"first": 5, "last": 9}))]);
-    assert_eq!(owner(View::new(&c, 1, T).block(10)), Some(3));
+    // Where to look, `last` decides all the same: another entry may have what comes after.
+    let c = catalog(&[
+        entry("blocks1", 3, "live", json!({"first": 0, "last": 199})),
+        entry("blocks1", 4, "live", json!({"first": 200, "last": null})),
+    ]);
+    assert_eq!(owner(View::new(&c, 1, T).block(250)), Some(4));
     let none = v.covered(Dataset::Addr1).unwrap();
     assert!(none.ranges.is_empty() && none.growing.is_empty());
     for d in [Dataset::State1, Dataset::Lc1, Dataset::Head] {
