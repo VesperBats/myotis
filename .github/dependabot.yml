@@ -125,7 +125,9 @@ updates:
     ignore:
       # The eth2swarm datasets' format crate, from git at a pinned commit: moved by hand,
       # with the readers that use it (rust/swarm-datasets/reader/Cargo.toml).
-      # The alloy crates in that lock come through it, so they move with it too.
+      # The alloy crates in that lock come through it and through myotis-evm. The browser's EVM
+      # (evm/Cargo.toml) names alloy-primitives for the type myotis-evm takes: a major version
+      # other than myotis-evm's does not compile. alloy-trie is the reader's own, for its tests.
       - dependency-name: "ethswarm-format"
       # k256 0.14 is held (owner's decision, 2026-11-14, #834, #844). Only
       # myotis-core pins k256 directly; alloy, revm, discv5 (via enr) and
@@ -169,6 +171,13 @@ updates:
       - dependency-name: "sha2"
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
       - dependency-name: "sha3"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      # getrandom is held (owner's decision, 2026-12-26, #981) for the browser's EVM
+      # (rust/swarm-datasets/evm): it registers a refusing source for the 0.2 that k256's
+      # rand_core uses, through the `custom` feature, which 0.3 dropped, so a move cannot
+      # build. Lift it with the k256 hold. The entry counts for every directory above, so
+      # rust/myotis-net's own pin (0.4) and tor-poc's get patches only; move those by hand.
+      - dependency-name: "getrandom"
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
     groups:
       cargo-patch:

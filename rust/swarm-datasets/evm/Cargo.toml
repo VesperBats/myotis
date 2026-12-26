@@ -1,0 +1,29 @@
+[package]
+name = "myotis-swarm-evm"
+version = "0.0.0"
+publish = false
+edition = "2024"
+rust-version = "1.99"
+description = "Myotis's EVM for the browser, over state the page proved from state1: a WebAssembly module of its own"
+license = "Apache-2.0"
+
+[lib]
+# No rlib beside it: that switches LTO off.
+crate-type = ["cdylib"]
+
+[dependencies]
+# Its Bytes, the type of myotis-evm's code cache (revm's own).
+alloy-primitives = { version = "1.7.3", default-features = false }
+anyhow = "1.0.104"
+# The EVM (revm behind a SnapStateOracle), and its trie constants and keccak256.
+myotis-core = { path = "../../myotis-core" }
+myotis-evm = { path = "../../myotis-evm" }
+serde_json = "1.0.154"
+
+# k256's rand_core asks getrandom 0.2 for entropy, which has no source on
+# wasm32-unknown-unknown without JavaScript. The module needs none (a view call signs
+# nothing): `custom` with a source that always refuses (src/lib.rs), so the module still
+# imports nothing.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+# It stays on 0.2 while rand_core asks 0.2: `custom` is gone in 0.3.
+getrandom = { version = "0.2", features = ["custom"] }

@@ -1,0 +1,22 @@
+[package]
+name = "myotis-swarm-wasm"
+version = "0.0.0"
+publish = false
+edition = "2024"
+rust-version = "1.99"
+description = "The readers of the eth2swarm datasets as a WebAssembly module for the browser; js/ wraps it"
+license = "Apache-2.0"
+
+[lib]
+# The module for wasm32-unknown-unknown. No rlib beside it: that switches LTO off. The native
+# tests are inside the crate and call the same exports.
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow = "1.0.104"
+myotis-swarm-reader = { path = "../reader" }
+serde_json = "1.0.154"
+
+[dev-dependencies]
+# Signs the test records' SOCs (the module itself only recovers signers).
+k256 = { version = "0.13.4", features = ["ecdsa"] }

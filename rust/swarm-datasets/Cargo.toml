@@ -4,7 +4,7 @@
 # does not link them.
 [workspace]
 resolver = "3"
-members = ["reader"]
+members = ["evm", "reader", "wasm"]
 
 # The tests hash and rebuild tries, which takes many minutes without optimization.
 [profile.dev.package]
@@ -14,3 +14,14 @@ sha2 = { opt-level = 3 }
 alloy-primitives = { opt-level = 3 }
 ethswarm-format = { opt-level = 1 }
 myotis-swarm-reader = { opt-level = 1 }
+
+# The browser's modules, each by a cargo build of its own (one build of both would unify
+# their shared dependencies' features): `cargo build -p myotis-swarm-wasm --target
+# wasm32-unknown-unknown --profile wasm`, then the same with `-p myotis-swarm-evm`. Small and
+# self-contained: whole-program LTO, no unwinding.
+[profile.wasm]
+inherits = "release"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

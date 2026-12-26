@@ -96,6 +96,8 @@ jobs:
           # The workbook's starter/ is compared with solution/ by the next step.
           for manifest in rust/roost/Cargo.toml rust/tor-poc/Cargo.toml \
                           rust/swarm-datasets/reader/Cargo.toml \
+                          rust/swarm-datasets/wasm/Cargo.toml \
+                          rust/swarm-datasets/evm/Cargo.toml \
                           docs/tour/workbook/solution/Cargo.toml; do
             got=$(read_floor "$manifest")
             echo "$manifest: ${got:-none} (workspace: $floor)"

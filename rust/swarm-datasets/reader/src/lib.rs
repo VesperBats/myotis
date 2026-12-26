@@ -15,7 +15,7 @@
 
 // Re-exported so dependents name the same types.
 pub use ethswarm_format::{alloy_consensus, alloy_eips, alloy_primitives, alloy_rlp};
-pub use ethswarm_format::{bmt, chain, file, format, soc};
+pub use ethswarm_format::{bmt, chain, feed, file, format, manifest, soc};
 
 pub mod addr;
 pub mod blocks1;
