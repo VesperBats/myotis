@@ -206,7 +206,8 @@ public interface ChainHandle {
 
     /**
      * The name resolution surface, or {@code null} when this network has no name
-     * registry (see {@link NetworkInfo#hasEns()}). ENS-shaped on every chain: on Gnosis
+     * registry (see {@link NetworkInfo#hasEns()}). ENS-shaped on every chain: mainnet
+     * also serves {@code .wei} and {@code .gwei} names (Sepolia {@code .gwei}); on Gnosis
      * it serves Genome's {@code .gno} names, and refuses any other name.
      */
     EnsApi ens();

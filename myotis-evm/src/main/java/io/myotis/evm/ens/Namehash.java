@@ -59,7 +59,13 @@ public final class Namehash {
         // Most production names are already canonical lowercase ASCII; documenting
         // the simplification here so the gap is visible.
         String lower = name.toLowerCase(java.util.Locale.ROOT);
-        String[] labels = lower.split("\\.", -1);
+        return ofLabels(lower.split("\\.", -1), root);
+    }
+
+    /** The recurrence over {@code labels} exactly as given: no case folding, for a name
+     *  service whose normalisation is not ENS's. */
+    public static byte[] ofLabels(String[] labels, byte[] root) {
+        CryptoProviders.ensureRegistered();
         byte[] node = root.clone();
         for (int i = labels.length - 1; i >= 0; i--) {
             byte[] labelHash = Hash.keccak256(

@@ -5,6 +5,11 @@ package io.myotis.api;
  * second-level name, the BaseRegistrar, read directly (no resolver involved), each
  * seen through the chain's NameWrapper where it is the holder.
  *
+ * <p>A {@code .wei} or {@code .gwei} name has one contract for all of it: its token owner
+ * is both registrant and manager (a subname's owner only manager), the resolver is that
+ * contract, and anyone may renew within the grace period. Once such a name lapses only
+ * {@code expiresAt} and {@code gracePeriodSeconds} are left, every address null.
+ *
  * <p>The record convention of every ENS read: a successful "nothing on chain for this
  * name" is every address null and both times -1 with {@code error == null}; a read
  * that failed carries its error. Whether a {@code .eth} name is taken is a question

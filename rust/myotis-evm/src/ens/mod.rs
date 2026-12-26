@@ -17,6 +17,9 @@
 //! "no record"); the HOST drives the gateway — HTTP stays outside this crate —
 //! and re-enters through [`ccip_callback`] (EL-C-5-3).
 //!
+//! `.wei` and `.gwei` names are not in ENS: each service's own contract answers for
+//! them ([`name_nft`]), chosen by the name before the chain's tree is asked.
+//!
 //! Both engines fail closed: a NON-revert failure (state unavailable, halt)
 //! during the walk or the `supportsInterface` probe propagates — as
 //! [`EnsError::Call`] here, as a failed future from the Java `walkResolver` /
@@ -25,8 +28,11 @@
 
 mod abi;
 mod name;
+mod name_nft;
 
 pub use name::{dns_encode, namehash, namehash_from};
+pub use name_nft::{is_name_nft, GWEI_NOT_HERE, NO_SUCH_RECORD_KIND, WEI_MAINNET_ONLY};
+use name_nft::NameNft;
 
 use crate::block::BlockContext;
 use crate::error::EvmError;
@@ -217,11 +223,42 @@ pub fn refusal(chain_id: u64, name: Option<&str>) -> Option<EnsError> {
         Ok(ns) => ns,
         Err(refused) => return Some(refused),
     };
+    if let Some(Err(refused)) = name.map(|n| NameNft::serving(chain_id, n)) {
+        return Some(refused);
+    }
     match name {
         Some(n) if !ns.serves(n) => Some(EnsError::Unsupported(ONLY_GNO_NAMES)),
         Some(_) => None,
         None if !ns.serves_reverse() => Some(EnsError::Unsupported(NO_GNO_REVERSE)),
         None => None,
+    }
+}
+
+/// [`refusal`] for the records only ENS's resolvers have (`pubkey`, `ABI`,
+/// `dnsRecord`, `interfaceImplementer`): a `.wei` or `.gwei` name is refused, since
+/// "no record" would read as one its owner left unset.
+pub fn ens_only_record_refusal(chain_id: u64, name: &str) -> Option<EnsError> {
+    refusal(chain_id, Some(name)).or_else(|| {
+        matches!(NameNft::serving(chain_id, name), Ok(Some(_)))
+            .then_some(EnsError::Unsupported(NO_SUCH_RECORD_KIND))
+    })
+}
+
+/// `name`'s node for a record call, in the tree that decides it: its own contract's
+/// for `.wei` / `.gwei`, else the chain's.
+fn record_node(caller: &dyn EthCaller, name: &str) -> Result<[u8; 32], EnsError> {
+    let chain_id = caller.chain_id();
+    match NameNft::serving(chain_id, name)? {
+        Some(_) => NameNft::node(name),
+        None => Namespace::of_chain(chain_id)?.node(name),
+    }
+}
+
+/// [`record_node`] for a record only ENS's resolvers have.
+fn ens_only_record_node(caller: &dyn EthCaller, name: &str) -> Result<[u8; 32], EnsError> {
+    match ens_only_record_refusal(caller.chain_id(), name) {
+        Some(refused) => Err(refused),
+        None => record_node(caller, name),
     }
 }
 
@@ -398,7 +435,7 @@ pub fn resolve_address(
     caller: &dyn EthCaller,
     name: &str,
 ) -> Result<Option<[u8; 20]>, EnsError> {
-    let node = Namespace::of_chain(caller.chain_id())?.node(name)?;
+    let node = record_node(caller, name)?;
     let inner = abi::encode_call_bytes32("addr(bytes32)", &node);
     let Some(raw) = resolve_record(caller, name, &inner)? else {
         return Ok(None);
@@ -429,6 +466,9 @@ pub fn resolve_ownership(
     caller: &dyn EthCaller,
     name: &str,
 ) -> Result<Option<EnsOwnership>, EnsError> {
+    if let Some(nft) = NameNft::serving(caller.chain_id(), name)? {
+        return nft.ownership(caller, name);
+    }
     // The record reads' own validation (an empty label, more than one trailing dot)
     // and their node: namehash lowercases as it hashes, and keeps a trailing dot as
     // an empty label — so "x.eth." is the three-label node the records look at, not
@@ -654,7 +694,7 @@ pub fn resolve_text(
     name: &str,
     key: &str,
 ) -> Result<Option<String>, EnsError> {
-    let node = Namespace::of_chain(caller.chain_id())?.node(name)?;
+    let node = record_node(caller, name)?;
     let inner = abi::encode_call_bytes32_string("text(bytes32,string)", &node, key);
     let Some(raw) = resolve_record(caller, name, &inner)? else {
         return Ok(None);
@@ -668,7 +708,7 @@ pub fn resolve_contenthash(
     caller: &dyn EthCaller,
     name: &str,
 ) -> Result<Option<Vec<u8>>, EnsError> {
-    let node = Namespace::of_chain(caller.chain_id())?.node(name)?;
+    let node = record_node(caller, name)?;
     let inner = abi::encode_call_bytes32("contenthash(bytes32)", &node);
     let Some(raw) = resolve_record(caller, name, &inner)? else {
         return Ok(None);
@@ -683,7 +723,7 @@ pub fn resolve_multicoin(
     name: &str,
     coin_type: u64,
 ) -> Result<Option<Vec<u8>>, EnsError> {
-    let node = Namespace::of_chain(caller.chain_id())?.node(name)?;
+    let node = record_node(caller, name)?;
     let inner = abi::encode_call_bytes32_u64("addr(bytes32,uint256)", &node, coin_type);
     let Some(raw) = resolve_record(caller, name, &inner)? else {
         return Ok(None);
@@ -697,7 +737,7 @@ pub fn resolve_pubkey(
     caller: &dyn EthCaller,
     name: &str,
 ) -> Result<Option<([u8; 32], [u8; 32])>, EnsError> {
-    let node = Namespace::of_chain(caller.chain_id())?.node(name)?;
+    let node = ens_only_record_node(caller, name)?;
     let inner = abi::encode_call_bytes32("pubkey(bytes32)", &node);
     let Some(raw) = resolve_record(caller, name, &inner)? else {
         return Ok(None);
@@ -713,7 +753,7 @@ pub fn resolve_abi(
     name: &str,
     content_types: u64,
 ) -> Result<Option<(u64, Vec<u8>)>, EnsError> {
-    let node = Namespace::of_chain(caller.chain_id())?.node(name)?;
+    let node = ens_only_record_node(caller, name)?;
     let inner = abi::encode_call_bytes32_u64("ABI(bytes32,uint256)", &node, content_types);
     let Some(raw) = resolve_record(caller, name, &inner)? else {
         return Ok(None);
@@ -731,7 +771,7 @@ pub fn resolve_dns_record(
     dns_name: &str,
     resource: u16,
 ) -> Result<Option<Vec<u8>>, EnsError> {
-    let node = Namespace::of_chain(caller.chain_id())?.node(name)?;
+    let node = ens_only_record_node(caller, name)?;
     let wire = dns_encode(dns_name)?;
     let inner = abi::encode_call_bytes32_bytes_u64(
         "dnsRecord(bytes32,bytes,uint16)",
@@ -752,7 +792,7 @@ pub fn resolve_interface_implementer(
     name: &str,
     interface_id: [u8; 4],
 ) -> Result<Option<[u8; 20]>, EnsError> {
-    let node = Namespace::of_chain(caller.chain_id())?.node(name)?;
+    let node = ens_only_record_node(caller, name)?;
     let inner = abi::encode_call_bytes32_bytes4(
         "interfaceImplementer(bytes32,bytes4)",
         &node,
@@ -861,6 +901,11 @@ pub fn verify_reverse_claim(
     address: [u8; 20],
     claimed: String,
 ) -> Result<Option<String>, EnsError> {
+    // An ENS reverse record names an ENS name; a .wei or .gwei claim is not one, and
+    // ENS clients show none.
+    if is_name_nft(&claimed) {
+        return Ok(None);
+    }
     match resolve_address(caller, &claimed) {
         Ok(Some(fwd)) if fwd == address => Ok(Some(claimed)),
         Ok(_) | Err(EnsError::InvalidName(_)) => Ok(None),
@@ -936,6 +981,9 @@ fn resolve_record(
     name: &str,
     inner_call: &[u8],
 ) -> Result<Option<Vec<u8>>, EnsError> {
+    if let Some(nft) = NameNft::serving(caller.chain_id(), name)? {
+        return nft.record(caller, inner_call);
+    }
     // DNS-encode BEFORE the walk (Java `dispatchResolve` ordering): a malformed
     // name (empty / oversized label) is always an InvalidName error — never a
     // "no record" — even when the walk would find no resolver or the legacy
@@ -1174,6 +1222,109 @@ mod tests {
 
     fn gno(name: &str) -> [u8; 32] {
         namehash_from(&GENOME_ROOT, name)
+    }
+
+    /// A mainnet `NameNFT` at `contract` holding `node`, active or lapsed, that fails
+    /// the test on a call to any other contract.
+    fn name_nft(contract: [u8; 20], node: [u8; 32], active: bool, expires: u64) -> MockCaller {
+        MockCaller::new().on(move |t, cd| {
+            assert_eq!(t, contract, "only the name's own contract is asked");
+            if cd[4..36] != node {
+                return Some(Ok(vec![0u8; 32]));
+            }
+            Some(match sel(cd) {
+                x if x == abi::selector("addr(bytes32)") => {
+                    Ok(addr_word(if active { VITALIK } else { [0u8; 20] }))
+                }
+                x if x == abi::selector("ownerOf(uint256)") => Ok(addr_word(RESOLVER)),
+                x if x == abi::selector("expiresAt(uint256)") => {
+                    let mut w = vec![0u8; 32];
+                    w[24..].copy_from_slice(&expires.to_be_bytes());
+                    Ok(w)
+                }
+                other => panic!("unexpected call {other:02x?}"),
+            })
+        })
+    }
+
+    #[test]
+    fn name_nft_nodes_match_the_contracts() {
+        let hex = |n: [u8; 32]| n.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        // The contracts' WEI_NODE and GWEI_NODE constants.
+        assert_eq!(hex(namehash("wei")), "a82820059d5df798546bcc2985157a77c3eef25eba9ba01899927333efacbd6f");
+        assert_eq!(hex(namehash("gwei")), "cca9c7f2dbe2808af0de2982fc84314bfa68a82a6a60ad5cd757f91a233d7d7f");
+        assert_eq!(NameNft::node("Sub.Alice.GWEI.").unwrap(), namehash("sub.alice.gwei"));
+        // Only ASCII is lowercased: these are two tokens there, one name in ENS.
+        assert_ne!(NameNft::node("É.gwei").unwrap(), NameNft::node("é.gwei").unwrap());
+        assert_eq!(NameNft::node("é.gwei").unwrap(), namehash("é.gwei"));
+        assert!(NameNft::node(&format!("{}.wei", "a".repeat(255))).is_ok());
+        for bad in [format!("{}.wei", "a".repeat(256)), "a..wei".into(), "a.wei..".into()] {
+            assert!(matches!(NameNft::node(&bad), Err(EnsError::InvalidName(_))), "{bad}");
+        }
+    }
+
+    #[test]
+    fn wei_and_gwei_names_are_read_from_their_own_contract() {
+        for (name, contract) in [("Alice.wei", name_nft::WNS), ("alice.GWEI", name_nft::GNS)] {
+            let node = namehash(name);
+            let caller = name_nft(contract, node, true, 2_000);
+            assert_eq!(resolve_address(&caller, name).unwrap(), Some(VITALIK), "{name}");
+            assert_eq!(
+                resolve_ownership(&caller, name).unwrap(),
+                Some(EnsOwnership {
+                    registrant: Some(RESOLVER),
+                    manager: Some(RESOLVER),
+                    wrapped: false,
+                    resolver: Some(contract),
+                    expires_at: Some(2_000),
+                    grace_period: Some(7_776_000),
+                })
+            );
+            assert_eq!(resolve_address(&caller, &format!("un.{name}")).unwrap(), None);
+        }
+        let sepolia = name_nft(name_nft::GNS, namehash("a.gwei"), true, 1).on_chain(11_155_111);
+        assert_eq!(resolve_address(&sepolia, "a.gwei").unwrap(), Some(VITALIK));
+    }
+
+    #[test]
+    fn a_lapsed_name_nft_has_an_expiry_and_no_holder() {
+        // ownerOf still names the last holder; the contract's own rule says inactive.
+        let lapsed = name_nft(name_nft::GNS, namehash("a.gwei"), false, 2_000);
+        assert_eq!(resolve_address(&lapsed, "a.gwei").unwrap(), None);
+        let o = resolve_ownership(&lapsed, "a.gwei").unwrap().unwrap();
+        assert_eq!((o.registrant, o.manager, o.resolver, o.expires_at), (None, None, None, Some(2_000)));
+        // A dead subname has no expiry of its own to show.
+        let dead = name_nft(name_nft::GNS, namehash("s.a.gwei"), false, 0);
+        assert_eq!(resolve_ownership(&dead, "s.a.gwei").unwrap(), None);
+        // A live one has a manager and no registrant.
+        let live = name_nft(name_nft::GNS, namehash("s.a.gwei"), true, 0);
+        let o = resolve_ownership(&live, "s.a.gwei").unwrap().unwrap();
+        assert_eq!((o.registrant, o.manager, o.expires_at), (None, Some(RESOLVER), None));
+    }
+
+    #[test]
+    fn name_nft_queries_nobody_can_answer_are_refused() {
+        let unsupported = |why| Some(EnsError::Unsupported(why));
+        assert_eq!(refusal(1, Some("a.wei")), None);
+        assert_eq!(refusal(11_155_111, Some("a.gwei")), None);
+        assert_eq!(refusal(11_155_111, Some("a.wei")), unsupported(WEI_MAINNET_ONLY));
+        assert_eq!(refusal(17_000, Some("a.gwei")), unsupported(GWEI_NOT_HERE));
+        assert_eq!(refusal(100, Some("a.gwei")), unsupported(ONLY_GNO_NAMES));
+        assert_eq!(refusal(10_200, Some("a.gwei")), unsupported(NO_NAME_SERVICE));
+        assert_eq!(ens_only_record_refusal(1, "a.gwei"), unsupported(NO_SUCH_RECORD_KIND));
+        assert_eq!(ens_only_record_refusal(1, "a.eth"), None);
+        let none = MockCaller::new().on(|_, _| panic!("a refused query reads nothing"));
+        let refused = EnsError::Unsupported(NO_SUCH_RECORD_KIND);
+        assert_eq!(resolve_pubkey(&none, "a.wei").unwrap_err(), refused);
+        assert_eq!(resolve_abi(&none, "a.wei", 1).unwrap_err(), refused);
+        assert_eq!(resolve_dns_record(&none, "a.wei", "a.com", 1).unwrap_err(), refused);
+        assert_eq!(resolve_interface_implementer(&none, "a.wei", [1; 4]).unwrap_err(), refused);
+        // Only the last label decides, and a bare TLD is no name of the service.
+        for ens in ["wei", "gwei", ".wei", "wei.eth", "gwei.xyz", "xwei"] {
+            assert!(!is_name_nft(ens), "{ens}");
+        }
+        // An ENS reverse record cannot claim one, whatever it resolves to.
+        assert_eq!(verify_reverse_claim(&none, VITALIK, "a.gwei".into()).unwrap(), None);
     }
 
     #[test]

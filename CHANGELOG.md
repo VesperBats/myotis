@@ -49,6 +49,11 @@ its trust anchors and release checks.
   stored `blockHash`. Until then such a log leaves the field out; a block
   before Gnosis Chain's merge (an AuRa header) stays undated. Myotis never
   guesses a date.
+- `.wei` (Wei Name Service, mainnet) and `.gwei` (Gwei Name Service, mainnet
+  and Sepolia) names, on the Java and Rust engines. They are not in ENS: each
+  is read from its own contract against verified state, with address, coin
+  address, text, contenthash and ownership. The record types those contracts
+  lack are refused, and a reverse lookup still answers ENS names only.
 
 ### Changed
 

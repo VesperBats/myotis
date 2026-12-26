@@ -5,6 +5,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Test
+import org.junit.Assert.assertTrue
 
 /** ENSIP-7 contenthash decoding, against the spec's own examples and constructed vectors. */
 class EnsContenthashTest {
@@ -128,5 +129,27 @@ class EnsContenthashTest {
         assertNotNull(nameNetworkMismatch("mainnet", "levvv.gno"))
         assertEquals("Genome (.gno)", nameServiceTitle("levvv.gno"))
         assertEquals("ENS", nameServiceTitle("vitalik.eth"))
+    }
+
+    @Test
+    fun weiAndGweiNamesAreCheckedAgainstTheirChains() {
+        assertNull(nameNetworkMismatch("mainnet", "alice.wei"))
+        assertNull(nameNetworkMismatch("mainnet", "sub.Alice.gwei."))
+        assertNull(nameNetworkMismatch("sepolia", "alice.gwei"))
+        assertNotNull(nameNetworkMismatch("sepolia", "alice.wei"))
+        // Pointed at the network they live on, not at .gno names.
+        for (name in listOf("alice.wei", "alice.gwei")) {
+            assertTrue(name, "mainnet" in nameNetworkMismatch("gnosis", name)!!)
+        }
+        assertEquals("Wei Name Service (.wei)", nameServiceTitle("alice.wei"))
+        assertEquals("Gwei Name Service (.gwei)", nameServiceTitle("Alice.GWEI"))
+        assertEquals("ENS", nameServiceTitle("gwei.eth"))
+        assertNull(ensGatewayUrl("alice.gwei"))
+        // A Cyrillic а and a zero-width space are somebody else's names; ENS is not judged here.
+        assertNotNull(lookAlikeCaution("\u0430lice.gwei"))
+        assertNotNull(lookAlikeCaution("ali\u200bce.wei"))
+        assertNull(lookAlikeCaution("alice.gwei"))
+        assertNull(lookAlikeCaution("\u0430lice.eth"))
+        assertTrue(ensExpiryLine(100, 7_776_000, 200, TimeZone.UTC, anyoneRenews = true).endsWith("anyone can renew it for its holder"))
     }
 }

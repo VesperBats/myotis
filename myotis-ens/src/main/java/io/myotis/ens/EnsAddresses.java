@@ -105,6 +105,18 @@ public final class EnsAddresses {
     public static final Address HOLESKY_UNIVERSAL_RESOLVER =
             Address.fromHex("0x9b37980C10bc0A31Bb61d740De46444853fe2359");
 
+    // ---- .wei and .gwei: name services outside ENS (NameNft) -------------
+
+    /** The Wei Name Service, mainnet only (z0r0z/wei-names; {@code name()} = "Wei Name
+     *  Service" on chain, no code there on Sepolia, 2026-12-24). */
+    public static final Address WNS =
+            Address.fromHex("0x0000000000696760E15f265e828DB644A0c242EB");
+
+    /** The Gwei Name Service, the same address on mainnet and Sepolia (lucadonnoh/gwei-names;
+     *  {@code name()} = "Gwei Name Service" on both, 2026-12-24). */
+    public static final Address GNS =
+            Address.fromHex("0x9D51D507BC7264d4fE8Ad1cf7Fe191933A0a81d6");
+
     // ---- Gnosis Chain (chainId 100): Genome .gno names -------------------
 
     /**
