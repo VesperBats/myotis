@@ -18,9 +18,14 @@ at the commit this code was moved from. What differs:
 
 - The module files have the names above, not `ethswarm_wasm.wasm` and `ethswarm_evm.wasm`.
 - `lc1.mjs`'s `checkSummaries` also takes `now` (unix seconds), and `LightClient`'s
-  `applyUpdate` and `checkSummaries` take the clock's slot: an object signed after it is refused.
+  methods take the clock's slot, `applyUpdate(period, nowSlot, ssz)` and
+  `checkSummaries(period, nowSlot, object)`: an object signed after it is refused.
 - `Addr1.verify` is planned there and not written: an address's entries are the index
-  publisher's claims until the caller checks them against their blocks (`blocks1.mjs`).
+  publisher's claims until the caller checks them against their blocks (`blocks1.mjs`). Even
+  then, no block shows a `TRACE` role, and nothing shows that the list is complete: both rest
+  on the publisher's word.
+
+A `docs/…` path in the code's comments is a file of eth2swarm at that commit.
 
 ## Build and test
 
@@ -40,4 +45,7 @@ Moved from eth2swarm (`crates/wasm`, `crates/evm`, `testdata/`) at commit
 0a84f94bcf8cbfb2055166256575399d74cd0933. `tests/*-store.bin` and `tests/blocks1-mainnet*.bin`
 are datasets that eth2swarm's own writers made, and `testdata/` its reader vectors: they cannot
 be made again here. They show that this reader reads what the publisher writes; after a change
-of the format, copy them again from eth2swarm.
+of the format, copy them again from eth2swarm. The others are made here:
+`E2S_REGENERATE=1 cargo test -p myotis-swarm-wasm` writes `tests/lc1*-socs.bin`, and the same
+with `-p myotis-swarm-evm` writes `../evm/tests/world.json`. `../evm/tests/ens-mainnet.json` was
+recorded from a node (`../evm/src/ens_tests.rs`).

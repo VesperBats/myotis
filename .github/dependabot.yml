@@ -127,7 +127,7 @@ updates:
       # with the readers that use it (rust/swarm-datasets/reader/Cargo.toml).
       # The alloy crates in that lock come through it and through myotis-evm. The browser's EVM
       # (evm/Cargo.toml) names alloy-primitives for the type myotis-evm takes: a major version
-      # other than myotis-evm's does not compile.
+      # other than myotis-evm's does not compile. alloy-trie is the reader's own, for its tests.
       - dependency-name: "ethswarm-format"
       # k256 0.14 is held (owner's decision, 2026-11-14, #834, #844). Only
       # myotis-core pins k256 directly; alloy, revm, discv5 (via enr) and
