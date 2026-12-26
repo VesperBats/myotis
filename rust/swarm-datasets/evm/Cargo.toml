@@ -8,6 +8,7 @@ description = "Myotis's EVM for the browser, over state the page proved from sta
 license = "Apache-2.0"
 
 [lib]
+# No rlib beside it: that switches LTO off.
 crate-type = ["cdylib"]
 
 [dependencies]

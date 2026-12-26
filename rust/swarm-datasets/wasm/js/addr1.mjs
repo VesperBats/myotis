@@ -146,7 +146,7 @@ export class Addr1 extends SlicedIndex {
       let lo = 0;
       let hi = pages;
       while (lo < hi) {
-        const mid = (lo + hi) >> 1;
+        const mid = Math.floor((lo + hi) / 2); // not `>> 1`, as in `searchSorted`
         if (older((await page(mid))[0], before)) lo = mid + 1;
         else hi = mid;
       }

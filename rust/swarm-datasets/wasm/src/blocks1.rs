@@ -2,8 +2,9 @@
 //! `Trusted` as a handle that drives header verification, and a body and its receipts
 //! checked against a header and handed out as JSON.
 //!
-//! 256-bit numbers are `0x` hex strings in the JSON, which `js/blocks1.mjs` turns into
-//! `bigint`; 64-bit ones (block numbers, times, gas) are JSON numbers.
+//! Numbers that can pass 2^53 are `0x` hex strings in the JSON (`big`), which `js/blocks1.mjs`
+//! turns into `bigint`: amounts, prices, nonces, chain IDs, a withdrawal's fields. Block
+//! numbers, times and gas are JSON numbers.
 
 use std::cell::RefCell;
 use std::collections::HashMap;

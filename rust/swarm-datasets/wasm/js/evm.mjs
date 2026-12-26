@@ -47,7 +47,7 @@ export function context(header, chainId) {
     number: num(header.number, 'number'),
     parentHash: header.parentHash,
     timestamp: num(header.timestamp, 'timestamp'),
-    baseFee: num(header.baseFeePerGas ?? 0n, 'baseFeePerGas'),
+    baseFee: num(header.baseFeePerGas, 'baseFeePerGas'),
     coinbase: header.beneficiary,
     prevRandao: header.mixHash,
     gasLimit: num(header.gasLimit, 'gasLimit'),

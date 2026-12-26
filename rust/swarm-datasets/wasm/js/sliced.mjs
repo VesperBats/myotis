@@ -175,7 +175,8 @@ export async function searchSorted(pages, at) {
   let lo = 0;
   let hi = pages;
   while (lo < hi) {
-    const mid = (lo + hi) >> 1;
+    // Not `>> 1`: a record's page count is a u32, and that shift is signed 32-bit.
+    const mid = Math.floor((lo + hi) / 2);
     if ((await page(mid)).first < 0) lo = mid + 1;
     else hi = mid;
   }

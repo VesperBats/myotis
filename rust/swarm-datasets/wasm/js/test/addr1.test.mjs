@@ -430,11 +430,18 @@ test('a fingerprint collision: both records merged, no entry lost at a page boun
 });
 
 test('a paged bucket that repeats one page is refused, not read to its end', async () => {
-  let reads = 0;
-  const same = async () => (reads++, { first: 0, found: [1] });
-  await assert.rejects(searchSorted(2 ** 31, same), VerifyError);
-  // The binary search's pages, then the run's.
-  assert.ok(reads <= 31 + RUN_MAX + 1, `${reads} pages read`);
+  // The most pages a record can name (a u32), every one starting with the key, or below it.
+  const pages = 2 ** 32 - 1;
+  const read = [];
+  const all = (first) => async (i) => (read.push(i), { first, found: [i] });
+  await assert.rejects(searchSorted(pages, all(0)), VerifyError);
+  // The binary search's 32 pages, the last of them page 0, then the run's.
+  assert.equal(read[0], 2 ** 31 - 1);
+  assert.ok(read.length > 32 && read.length <= 32 + RUN_MAX, `${read.length} pages read`);
+  assert.ok(read.every((i) => i >= 0 && i < pages));
+  read.length = 0;
+  assert.deepEqual(await searchSorted(pages, all(-1)), [pages - 1]);
+  assert.ok(read.length <= 32 && read.every((i) => i >= 0 && i < pages));
   // The longest run taken, after the page that starts below the key.
   const run = async (i) => ({ first: i === 0 ? -1 : i <= RUN_MAX ? 0 : 1, found: [i] });
   assert.equal((await searchSorted(100, run)).length, RUN_MAX + 1);

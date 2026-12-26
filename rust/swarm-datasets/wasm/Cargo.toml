@@ -8,8 +8,8 @@ description = "The readers of the eth2swarm datasets as a WebAssembly module for
 license = "Apache-2.0"
 
 [lib]
-# cdylib: the module for wasm32-unknown-unknown. rlib: the native tests call the same
-# exports.
+# The module for wasm32-unknown-unknown. No rlib beside it: that switches LTO off. The native
+# tests are inside the crate and call the same exports.
 crate-type = ["cdylib"]
 
 [dependencies]

@@ -13,6 +13,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { load, hex, VerifyError } from '../e2s.mjs';
+import { Trusted } from '../blocks1.mjs';
 import { sync, checkSummaries, readObject, head, KIND, Stale, Missing } from '../lc1.mjs';
 
 const repo = fileURLToPath(new URL('../../../', import.meta.url));
@@ -236,4 +237,19 @@ test('a file longer than an object of its kind is refused before it is fetched',
   assert.throws(() => e2s.lc1Record(payload, KIND.update, 1925), /more than the 65536/);
   new DataView(payload.buffer).setUint32(18, 30000);
   assert.equal(e2s.lc1Record(payload, KIND.update, 1925).length, 30000);
+});
+
+test('after a trap, drop() is silent, so that a cleanup does not replace the error', async () => {
+  // A module of its own, marked trapped with a client open.
+  const own = await load(readFileSync(wasmPath));
+  const client = own.bootstrap(
+    1,
+    '0x8fca0358556a29306b47583d45af54a87f230875c810282a7586a8ba676ccd3d',
+    testdata('bootstrap-mainnet-0x8fca0358.ssz'),
+  );
+  const trusted = new Trusted({ e2s: own }, 0, 0, null);
+  own.trapped = 'a test';
+  assert.doesNotThrow(() => client.drop());
+  assert.doesNotThrow(() => trusted.drop());
+  assert.throws(() => client.state(), /trapped earlier/);
 });
