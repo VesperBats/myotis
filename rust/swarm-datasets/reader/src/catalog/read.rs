@@ -7,7 +7,7 @@
 
 use crate::alloy_primitives::{Address, B256, keccak256};
 use crate::file::file_reference;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use ethswarm_format::{catalog as format, feed, manifest};
 
 use super::Catalog;
@@ -124,6 +124,14 @@ impl FeedRead {
         self.owner
     }
 
+    /// What the read found, if it is done.
+    pub(super) fn answer(self) -> Option<Answer> {
+        match self.state {
+            State::Done(a) => Some(a),
+            _ => None,
+        }
+    }
+
     /// What to fetch next, or the answer. Fails once the update turned out not to be one.
     pub fn next(&self) -> Result<Need> {
         Ok(match &self.state {
@@ -167,7 +175,9 @@ impl FeedRead {
                 manifest::Step::Absent => bail!("update {} names no {}", u.index, format::FILE),
                 manifest::Step::File(r) => Ok(Some(State::File(*u, r))),
                 manifest::Step::Next { reference, rest } => {
-                    let rest = &path[path.len() - rest..];
+                    let at = path.len().checked_sub(rest);
+                    let rest = at.and_then(|at| path.get(at..));
+                    let rest = rest.context("a manifest step beyond its path")?;
                     Ok(Some(State::Node(*u, reference, rest)))
                 }
             },

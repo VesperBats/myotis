@@ -42,8 +42,8 @@ impl<'a> View<'a> {
     /// retiring ones until the day they are paid for, each in the catalog's order.
     ///
     /// For **tx1** ask one after the other: a transaction is missing only when all miss. For
-    /// **addr1** read all, join the results and keep each transaction once. In both cases
-    /// only if nothing is [`Self::unread`].
+    /// **addr1** read all, join the results and keep each transaction once. Both say something
+    /// of the blocks [`Self::covered`] alone, and that only if nothing is [`Self::unread`].
     pub fn entries(&self, dataset: Dataset) -> Vec<&'a Entry> {
         let mut out: Vec<&Entry> = self
             .catalog
@@ -76,6 +76,37 @@ impl<'a> View<'a> {
             .iter()
             .any(|e| self.stands(e, dataset) && !unknown_kinds(e).is_empty())
             || self.catalog.skipped.iter().any(|s| s.starts_with(&skipped))
+    }
+
+    /// The blocks that the [`Self::entries`] of blocks1, tx1 or addr1 cover, as ranges of a
+    /// first and a last block, in order and apart. A miss, or a list, says nothing of any other
+    /// block: name those as not covered. Without a last block it is as far as the live entry
+    /// has got, which only its own records say. An entry that is not live and does not say
+    /// where it ended adds nothing here, though it is worth a read.
+    pub fn covered(&self, dataset: Dataset) -> Vec<(u64, Option<u64>)> {
+        let mut all: Vec<_> = self
+            .entries(dataset)
+            .into_iter()
+            .filter(|e| !open_end(e))
+            .filter_map(|e| match e.coverage {
+                Coverage::Blocks { first, last } => Some((first, last)),
+                _ => None,
+            })
+            .collect();
+        all.sort();
+        let mut out: Vec<(u64, Option<u64>)> = vec![];
+        for (first, last) in all {
+            match out.last_mut() {
+                // It goes on without an end.
+                Some((_, None)) => break,
+                Some((_, end @ Some(_))) if end.is_some_and(|e| first <= e.saturating_add(1)) => {
+                    // No end is later than any.
+                    *end = last.and_then(|l| end.map(|e| e.max(l)));
+                }
+                _ => out.push((first, last)),
+            }
+        }
+        out
     }
 
     /// The blocks1 entry that holds block `n`. One that is not live and does not say where it

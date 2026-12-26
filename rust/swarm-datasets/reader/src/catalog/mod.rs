@@ -2,8 +2,9 @@
 //! JSON file in a Swarm feed. It names the owner and the range of each dataset. **It is the
 //! publisher's claim of where to look, never a proof of what is there**: every record is
 //! verified by its dataset's reader, whoever the catalog names. So a wrong catalog can hide
-//! data, and name an index (tx1, addr1) that leaves entries out, but it cannot forge a block
-//! or a balance. It holds no light-client checkpoint, on purpose: that one the reader trusts.
+//! data; name an index (tx1, addr1) that leaves entries out, or adds ones that no block can
+//! show (addr1's `TRACE`); and name batches that are not the datasets'. It cannot forge a
+//! block or a balance. It holds no light-client checkpoint, on purpose: that one the reader trusts.
 //!
 //! - [`Source`] is the setting: the feed this crate ships ([`DEFAULT_FEED`]), another feed, a
 //!   catalog given in full, or none. One replaces the other, they are never mixed.
@@ -32,13 +33,18 @@ pub const DEFAULT_FEED: Address = address!("ddb31d6304da1c5c0a4df96c72ee373ea410
 const DEFAULT_INDEX: u64 = 0;
 const DEFAULT_FILE: &[u8] = include_bytes!("default.json");
 
+/// How many feeds are kept beside the one set, the one it moved to and the default. A feed's
+/// owner can name another one to move to in every update.
+const OTHERS: usize = 8;
+
 /// Seconds after a successful read until the feed is read again.
 pub const DAILY: u64 = 24 * 3600;
 /// Seconds after any try until the next one, when records are missing or a read failed.
 pub const HOURLY: u64 = 3600;
 
 /// The record kinds this crate knows in a dataset. An entry that lists another one is not
-/// taken ([`View::entries`]): it needs a newer reader. A kind is added with its reader. (lc1's
+/// taken ([`View::entries`]): it needs a newer reader. Not the format crate's
+/// `Entry::unknown_kinds`, whose list is of that crate's own version. A kind is added with its reader. (lc1's
 /// 34 and 46 are a postage publisher's word beside its proofs, which no reader here needs.)
 pub fn known_kinds(dataset: Dataset) -> &'static [u64] {
     match dataset {
@@ -99,7 +105,7 @@ pub struct Current<'a> {
 /// The catalogs read so far, and which one is in use.
 ///
 /// To bring it up to date when [`Self::due`] says so: run the read of [`Self::start`], hand
-/// its answer to [`Self::finish`], and do the same with the read that one may give.
+/// it to [`Self::finish`], and do the same with the read that one may give.
 #[derive(Debug, Clone)]
 pub struct Catalogs {
     source: Source,
@@ -123,6 +129,7 @@ impl Catalogs {
         for (owner, k) in saved {
             c.keep(owner, k);
         }
+        c.prune();
         c
     }
 
@@ -135,6 +142,30 @@ impl Catalogs {
                 self.kept.insert(owner, new);
             }
         }
+    }
+
+    /// Drops the feeds beyond [`OTHERS`], the one read longest ago first.
+    fn prune(&mut self) {
+        let mut stay = vec![DEFAULT_FEED];
+        if let Source::Feed(owner) = self.source {
+            stay.push(owner);
+            stay.extend(self.next_of(owner));
+        }
+        let mut others: Vec<_> = self
+            .kept
+            .iter()
+            .filter(|(owner, _)| !stay.contains(owner))
+            .map(|(owner, k)| (k.at, *owner))
+            .collect();
+        others.sort();
+        for (_, owner) in others.iter().rev().skip(OTHERS) {
+            self.kept.remove(owner);
+        }
+    }
+
+    /// The feed that the catalog kept of `owner`'s says replaces it.
+    fn next_of(&self, owner: Address) -> Option<Address> {
+        moved(owner, self.kept.get(&owner)?.catalog())
     }
 
     pub fn source(&self) -> &Source {
@@ -169,7 +200,9 @@ impl Catalogs {
             Source::Feed(owner) => *owner,
         };
         let first = self.kept.get(&owner)?;
-        let next = moved(owner, first.catalog()).and_then(|o| Some((o, self.kept.get(&o)?)));
+        let next = self
+            .next_of(owner)
+            .and_then(|o| Some((o, self.kept.get(&o)?)));
         let (owner, k) = next.unwrap_or((owner, first));
         Some(Current {
             catalog: k.catalog(),
@@ -178,15 +211,20 @@ impl Catalogs {
         })
     }
 
-    /// Whether to read the feed at `now` (unix seconds): when it was never read, a day after
-    /// the last read, and at once when records are `missing`; but never within an hour of the
-    /// last try. (Single misses are routine: a hash tx1 does not hold.)
+    /// Whether to read the feed at `now` (unix seconds): when it, or the feed it moved to,
+    /// was never read, a day after the last read, and at once when records are `missing`; but
+    /// never within an hour of the last try. (Single misses are routine: a hash tx1 does not hold.)
     pub fn due(&self, now: u64, missing: bool) -> bool {
         // A time after `now` is from a clock that was wrong: it holds nothing back.
         let within = |t: u64, s: u64| t <= now && now - t < s;
-        if !matches!(self.source, Source::Feed(_)) || self.tried.is_some_and(|t| within(t, HOURLY))
-        {
+        let Source::Feed(owner) = self.source else {
             return false;
+        };
+        if self.tried.is_some_and(|t| within(t, HOURLY)) {
+            return false;
+        }
+        if (self.next_of(owner)).is_some_and(|next| !self.kept.contains_key(&next)) {
+            return true;
         }
         let at = self.current().and_then(|c| c.at);
         !at.is_some_and(|t| within(t, if missing { HOURLY } else { DAILY }))
@@ -206,12 +244,13 @@ impl Catalogs {
         FeedRead::new(owner, self.kept.get(&owner).map(|k| k.index))
     }
 
-    /// Takes what the read of `owner`'s feed gave, `None` if it failed, and gives the read to
-    /// run after it: that of the feed the one set has moved to, if this crate knows its
-    /// format. One step only, and also when the first feed could not be read but a catalog
-    /// kept of it names the move.
-    pub fn finish(&mut self, owner: Address, answer: Option<Answer>, now: u64) -> Option<FeedRead> {
-        match answer {
+    /// Takes a read that was run, and gives the one to run after it: that of the feed the one
+    /// set has moved to, if this crate knows its format. One step only, and also when the
+    /// first feed could not be read but a catalog kept of it names the move. A read that is
+    /// not done counts as failed.
+    pub fn finish(&mut self, read: FeedRead, now: u64) -> Option<FeedRead> {
+        let owner = read.owner();
+        match read.answer() {
             Some(Answer::New(mut k)) => {
                 k.at = Some(now);
                 self.keep(owner, k);
@@ -223,11 +262,11 @@ impl Catalogs {
             }
             Some(Answer::Absent) | None => {}
         }
+        self.prune();
         if self.source != Source::Feed(owner) {
             return None;
         }
-        let next = moved(owner, self.kept.get(&owner)?.catalog())?;
-        Some(self.read(next))
+        Some(self.read(self.next_of(owner)?))
     }
 }
 

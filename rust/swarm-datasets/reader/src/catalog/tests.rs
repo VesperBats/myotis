@@ -73,6 +73,10 @@ impl Swarm {
     }
 
     fn run(&mut self, mut r: FeedRead) -> Result<Answer> {
+        self.drive(&mut r)
+    }
+
+    fn drive(&mut self, r: &mut FeedRead) -> Result<Answer> {
         loop {
             self.reads += 1;
             let found = match r.next()? {
@@ -93,10 +97,9 @@ impl Swarm {
     /// Brings `c` up to date.
     fn update(&mut self, c: &mut Catalogs, now: u64) {
         let mut next = c.start(now);
-        while let Some(r) = next {
-            let owner = r.owner();
-            let answer = self.run(r).ok();
-            next = c.finish(owner, answer, now);
+        while let Some(mut r) = next {
+            let _ = self.drive(&mut r);
+            next = c.finish(r, now);
         }
     }
 }
@@ -278,6 +281,46 @@ fn a_feed_that_moved_is_followed_one_step() {
 }
 
 #[test]
+fn a_feed_moved_to_and_not_read_yet_is_tried_hourly() {
+    let to = |o| json!({"owner": hex_of(o), "topic": TOPIC});
+    let mut s = Swarm::default();
+    s.publish(A, 0, T, file(T, to(B), json!([])));
+    let mut c = Catalogs::new(Source::Feed(A), []);
+    s.update(&mut c, T);
+    assert!(!c.due(T + HOURLY - 1, false) && c.due(T + HOURLY, false));
+    s.publish(B, 0, T, file(T, Value::Null, json!([])));
+    s.update(&mut c, T + HOURLY);
+    assert_eq!(index_of(&c), Some((B, 0)));
+    assert!(!c.due(T + 2 * HOURLY, false) && c.due(T + HOURLY + DAILY, false));
+}
+
+/// A feed that names another one to move to in every update does not fill the store.
+#[test]
+fn the_feeds_kept_are_bounded() {
+    let feed = |i: u64| Address::repeat_byte(0x20 + i as u8);
+    let to = |o| json!({"owner": hex_of(o), "topic": TOPIC});
+    let (mut s, mut c) = (Swarm::default(), Catalogs::new(Source::Feed(A), []));
+    for i in 0..20 {
+        s.publish(A, i, T + i, file(T + i, to(feed(i)), json!([])));
+        s.publish(feed(i), 0, T, file(T, Value::Null, json!([])));
+        s.update(&mut c, T + i);
+        assert_eq!(index_of(&c), Some((feed(i), 0)));
+    }
+    let has = |c: &Catalogs, o| c.kept().any(|(k, _)| *k == o);
+    // The default, A, the newest move, and the last ones before it.
+    assert_eq!(c.kept().count(), 3 + OTHERS);
+    assert!(has(&c, DEFAULT_FEED) && has(&c, A) && has(&c, feed(19)));
+    assert!(has(&c, feed(11)) && !has(&c, feed(10)));
+    let many = (0..20).map(|i| {
+        let k = Kept::new(0, file(T, Value::Null, json!([])), Some(T + i)).unwrap();
+        (feed(i), k)
+    });
+    let c = Catalogs::new(Source::Feed(feed(0)), many);
+    assert_eq!(c.kept().count(), 2 + OTHERS);
+    assert!(has(&c, feed(0)) && has(&c, feed(12)) && !has(&c, feed(11)));
+}
+
+#[test]
 fn a_feed_is_read_daily_and_at_most_hourly() {
     let mut s = Swarm::default();
     s.publish(A, 0, T, file(T, Value::Null, json!([])));
@@ -318,8 +361,12 @@ fn a_setting_replaces_the_default() {
     assert!(c.start(T).is_none() && !c.due(T + DAILY, true));
     // An answer that comes after the setting changed is kept, and not used.
     c.set_source(Source::Off);
-    let k = Kept::new(7, file(T, Value::Null, json!([])), None).unwrap();
-    assert!(c.finish(A, Some(Answer::New(k)), T).is_none());
+    for i in 1..8 {
+        s.publish(A, i, T, file(T, Value::Null, json!([])));
+    }
+    let mut r = FeedRead::new(A, None);
+    s.drive(&mut r).unwrap();
+    assert!(c.finish(r, T).is_none());
     assert!(c.current().is_none());
     c.set_source(Source::Feed(A));
     assert_eq!(index_of(&c), Some((A, 7)));
@@ -514,6 +561,31 @@ fn an_entry_is_taken_by_what_it_covers() {
     assert_eq!(owner(v.head()), Some(11));
     assert_eq!(owner(View::new(&c, 100, T).head()), Some(12));
     assert_eq!(View::new(&c, 100, T).block(150), None);
+}
+
+#[test]
+fn what_a_miss_is_about_is_said() {
+    let tx1 = |status: &str, first: u64, last: Value| {
+        entry("tx1", 1, status, json!({"first": first, "last": last}))
+    };
+    let covered = |entries: &[Value]| View::new(&catalog(entries), 1, T).covered(Dataset::Tx1);
+    let closed = [
+        tx1("ended", 50, json!(60)),
+        tx1("ended", 10, json!(20)),
+        tx1("retiring", 21, json!(30)),
+        tx1("ended", 12, json!(15)),
+        tx1("ended", 80, Value::Null),
+    ];
+    assert_eq!(covered(&closed), [(10, Some(30)), (50, Some(60))]);
+    let mut all = closed.to_vec();
+    all.push(tx1("live", 55, Value::Null));
+    all.push(tx1("ended", 70, json!(75)));
+    assert_eq!(covered(&all), [(10, Some(30)), (50, None)]);
+    assert_eq!(covered(&[]), []);
+    // The shipped tx1 starts late: an older hash is not missing, it is not covered.
+    let shipped = parse(DEFAULT_FILE).unwrap();
+    let v = View::new(&shipped, 1, shipped.updated);
+    assert_eq!(v.covered(Dataset::Tx1), [(26_570_368, None)]);
 }
 
 #[test]
