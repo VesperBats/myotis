@@ -142,6 +142,16 @@ const ROOT: [u8; 32] = [0x5a; 32];
 const TOKEN: [u8; 20] = [0x14; 20];
 const PROXY: [u8; 20] = [0x15; 20];
 const HOLDER: [u8; 20] = [0x77; 20];
+const BLOB: [u8; 20] = [0x16; 20];
+
+/// The blob base fee of `ctx()`'s block, in wei.
+const BLOB_FEE: u64 = 1_331_338;
+
+/// Returns BLOBBASEFEE, whatever it is called with.
+fn blob_fee_reader() -> Vec<u8> {
+    // BLOBBASEFEE, PUSH0, MSTORE, PUSH1 32, PUSH0, RETURN
+    vec![0x4a, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]
+}
 
 fn ctx() -> BlockContext {
     BlockContext {
@@ -156,6 +166,8 @@ fn ctx() -> BlockContext {
         chain_id: 1,
         gas_limit: 60_000_000,
         slot_number: None,
+        // With `BLOB_FEE`, mainnet block 24,000,000's in rust/testdata/evm/blob-base-fees.txt.
+        excess_blob_gas: Some(117_695_473),
     }
 }
 
@@ -183,8 +195,8 @@ impl Chain {
             storage: HashMap::new(),
             code: HashMap::new(),
         };
-        let (t, p) = (token(), proxy());
-        for (a, code) in [(TOKEN, &t), (PROXY, &p)] {
+        let (t, p, b) = (token(), proxy(), blob_fee_reader());
+        for (a, code) in [(TOKEN, &t), (PROXY, &p), (BLOB, &b)] {
             let hash = keccak256(code);
             c.code.insert(hash, code.clone());
             c.accounts.insert(
@@ -506,6 +518,7 @@ fn json_in_and_out() {
         "stateRoot": hex0x(&ROOT), "number": 24_000_000, "parentHash": hex0x(&[0x11; 32]),
         "timestamp": "0x6955b900", "baseFee": "0x3b9aca00", "coinbase": hex0x(&[0x22; 20]),
         "prevRandao": hex0x(&[0x33; 32]), "gasLimit": 60_000_000, "chainId": 1, "difficulty": 0,
+        "excessBlobGas": 117_695_473,
     });
     assert_eq!(context(&v).unwrap(), ctx());
     let mut early = v.clone();
@@ -571,6 +584,7 @@ fn node_fixture() -> Value {
         (PROXY, balance_of(HOLDER)),
         (PROXY, vec![0x31, 0x3c, 0xe5, 0x67]),
         (TOKEN, vec![0xde, 0xad, 0xbe, 0xef]),
+        (BLOB, vec![]),
     ] {
         let (o, _) = run(&chain, &s, to, &data);
         calls.push(json!({ "to": hex0x(&to), "data": hex0x(&data), "outcome": outcome_json(s.world(), &o) }));
@@ -587,6 +601,7 @@ fn node_fixture() -> Value {
             "gasLimit": c.gas_limit,
             "baseFeePerGas": format!("{:#x}", c.base_fee_per_gas),
             "difficulty": "0x0",
+            "excessBlobGas": c.excess_blob_gas,
         },
         "chainId": c.chain_id,
         "accounts": accounts.iter().map(|(a, acct)| json!({
@@ -641,4 +656,49 @@ fn the_context_reads_the_slot_number_the_page_sends() {
     let mut with = base.clone();
     with["slotNumber"] = "0xc65d40".into();
     assert_eq!(context(&with).unwrap().slot_number, Some(13_000_000));
+}
+
+#[test]
+fn blobbasefee_is_the_blocks_or_the_call_fails() {
+    let chain = Chain::new();
+    let (o, _) = run(&chain, &Session::new(ctx()), BLOB, &[]);
+    assert_eq!(o, Outcome::Done(word(BLOB_FEE).to_vec()));
+    // Without the header's excess blob gas the fee is not known: no answer, not a low fee.
+    let s = Session::new(BlockContext {
+        excess_blob_gas: None,
+        ..ctx()
+    });
+    // The state is asked for first, as for any call; then it fails.
+    let e = (0..16)
+        .find_map(|_| match s.call([0; 20], BLOB, &[]) {
+            Ok(Outcome::Needs(n)) => {
+                for item in chain.answer(s.world(), &n) {
+                    s.world().put(item).unwrap();
+                }
+                None
+            }
+            o => Some(o.unwrap_err().to_string()),
+        })
+        .expect("an end in 16 rounds");
+    assert!(e.contains("blob base fee"), "{e}");
+    // A call that does not read it is served all the same.
+    let (o, _) = run(&chain, &s, TOKEN, &balance_of(HOLDER));
+    assert_eq!(o, Outcome::Done(word(42).to_vec()));
+}
+
+#[test]
+fn the_context_reads_the_excess_blob_gas_the_page_sends() {
+    let of = |x: Value| {
+        let mut v = json!({
+            "stateRoot": hex0x(&ROOT), "number": 1, "parentHash": hex0x(&ROOT), "timestamp": 1,
+            "baseFee": 1, "coinbase": hex0x(&TOKEN), "prevRandao": hex0x(&ROOT), "gasLimit": 1,
+            "chainId": 1, "difficulty": 0,
+        });
+        v["excessBlobGas"] = x;
+        context(&v).map(|c| c.excess_blob_gas)
+    };
+    assert_eq!(of(Value::Null).unwrap(), None);
+    assert_eq!(of("0x0".into()).unwrap(), Some(0));
+    assert_eq!(of("0x703e3f1".into()).unwrap(), Some(117_695_473));
+    assert!(of("x".into()).is_err());
 }

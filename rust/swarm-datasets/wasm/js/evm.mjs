@@ -27,10 +27,11 @@ export async function load(source) {
 /**
  * The module's block context from `header`, a verified header as blocks1.mjs gives it:
  * its state root, number, parent hash, timestamp, base fee, beneficiary, mixHash
- * (PREVRANDAO) and gas limit, and from Amsterdam on its slot number (EIP-7843's SLOTNUM),
- * sent only when the header has one. Its difficulty goes along too: the module refuses a
- * block before the Merge, whose DIFFICULTY it cannot answer. The blob base fee is not
- * carried: a call that reads BLOBBASEFEE gets the EVM's lowest fee, not the block's.
+ * (PREVRANDAO) and gas limit; from Cancun on its excess blob gas (BLOBBASEFEE follows from
+ * it) and from Amsterdam on its slot number (EIP-7843's SLOTNUM), each sent only when the
+ * header has one. A call that reads BLOBBASEFEE at a header without it is an `EvmError`.
+ * Its difficulty goes along too: the module refuses a block before the Merge, whose
+ * DIFFICULTY it cannot answer.
  */
 export function context(header, chainId) {
   for (const k of ['stateRoot', 'parentHash', 'beneficiary', 'mixHash']) {
@@ -53,6 +54,7 @@ export function context(header, chainId) {
     gasLimit: num(header.gasLimit, 'gasLimit'),
     chainId: '0x' + BigInt(chainId).toString(16),
     difficulty: num(header.difficulty, 'difficulty'),
+    ...(header.excessBlobGas == null ? {} : { excessBlobGas: num(header.excessBlobGas, 'excessBlobGas') }),
     ...(header.slotNumber == null ? {} : { slotNumber: num(header.slotNumber, 'slotNumber') }),
   };
 }

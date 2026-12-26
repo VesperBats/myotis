@@ -68,6 +68,17 @@ test('every call of the Rust tests gives the same answer here', async () => {
   w.close();
 });
 
+test('BLOBBASEFEE is the fee of the block, and an EvmError at a header without excess blob gas', async () => {
+  const c = world.calls.at(-1);
+  const w = evm.world(world.header, world.chainId);
+  // Mainnet block 24,000,000's fee (rust/testdata/evm/blob-base-fees.txt).
+  assert.equal(BigInt((await w.call(c.to, c.data, reader())).output), 1_331_338n);
+  w.close();
+  const without = evm.world({ ...world.header, excessBlobGas: null }, world.chainId);
+  await assert.rejects(without.call(c.to, c.data, reader()), (e) => e instanceof EvmError && /blob base fee/.test(e.message));
+  without.close();
+});
+
 test('the first round asks for the caller, the target and the coinbase at once', async () => {
   const w = evm.world(world.header, world.chainId);
   const log = [];
@@ -135,6 +146,12 @@ test('the context comes from a verified header; a header without its fields is r
   assert.equal(context(withSlot, 1).slotNumber, '0xc65d40');
   evm.world(withSlot, world.chainId).close();
   assert.throws(() => context({ ...world.header, slotNumber: 'x' }, 1), TypeError);
+  // The excess blob gas likewise, from Cancun on.
+  assert.equal(ctx.excessBlobGas, '0x' + world.header.excessBlobGas.toString(16));
+  for (const none of [null, undefined]) {
+    assert.equal('excessBlobGas' in context({ ...world.header, excessBlobGas: none }, 1), false);
+  }
+  assert.throws(() => context({ ...world.header, excessBlobGas: 'x' }, 1), TypeError);
   // A block before the Merge: its DIFFICULTY could not be answered.
   assert.throws(() => evm.world({ ...world.header, difficulty: 1n }, 1), EvmError);
   for (const k of ['difficulty', 'baseFeePerGas']) {

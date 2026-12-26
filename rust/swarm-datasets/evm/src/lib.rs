@@ -527,10 +527,15 @@ fn u64_of(v: &Value, what: &str) -> Result<u64> {
 
 /// The block context from JSON: `{stateRoot, number, parentHash, timestamp, baseFee,
 /// coinbase, prevRandao, gasLimit, chainId, difficulty}`, the fields of the verified header of
-/// the block, and `slotNumber` from Amsterdam on. A block before the Merge (`difficulty` not
-/// 0) is refused: [`BlockContext`] has no field for it, and DIFFICULTY would answer 0. It has
-/// none for the blob base fee either, so BLOBBASEFEE answers the EVM's lowest fee.
+/// the block, `excessBlobGas` from Cancun on (BLOBBASEFEE follows from it: a call that reads
+/// the opcode in a context without it fails, it is not answered), and `slotNumber` from
+/// Amsterdam on. A block before the Merge (`difficulty` not 0) is refused: [`BlockContext`]
+/// has no field for it, and DIFFICULTY would answer 0.
 pub fn context(v: &Value) -> Result<BlockContext> {
+    let optional = |k: &str| match &v[k] {
+        Value::Null => Ok(None),
+        n => u64_of(n, k).map(Some),
+    };
     ensure!(
         uint(&v["difficulty"], "difficulty")?.is_zero(),
         "a block before the Merge: calls are not served there"
@@ -545,10 +550,8 @@ pub fn context(v: &Value) -> Result<BlockContext> {
         prev_randao: fixed(&v["prevRandao"], "prevRandao")?,
         chain_id: u64_of(&v["chainId"], "chainId")?,
         gas_limit: u64_of(&v["gasLimit"], "gasLimit")?,
-        slot_number: match &v["slotNumber"] {
-            Value::Null => None,
-            n => Some(u64_of(n, "slotNumber")?),
-        },
+        slot_number: optional("slotNumber")?,
+        excess_blob_gas: optional("excessBlobGas")?,
     })
 }
 
