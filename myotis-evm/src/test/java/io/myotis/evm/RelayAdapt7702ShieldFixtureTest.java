@@ -122,7 +122,10 @@ class RelayAdapt7702ShieldFixtureTest {
                     Address.fromHex(b.getString("coinbase", null)),
                     Bytes.fromHexString(b.getString("prevRandao", null)).toArrayUnsafe(),
                     quantity(b.get("chainId")),
-                    longOf(quantity(b.get("gasLimit"))));
+                    longOf(quantity(b.get("gasLimit"))),
+                    // Absent from files recorded before BLOBBASEFEE was served.
+                    b.get("excessBlobGas") == null || b.get("excessBlobGas").isNull()
+                            ? null : longOf(quantity(b.get("excessBlobGas"))));
             for (JsonObject.Member m : file.get("accounts").asObject()) {
                 Address address = Address.fromHex(m.getName());
                 if (m.getValue().isNull()) {

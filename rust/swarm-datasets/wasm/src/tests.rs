@@ -522,3 +522,27 @@ fn checks_a_gnosis_postage_record() {
     assert!(call(check(key, &ids[..31])).is_err());
     call(lc_drop(h)).unwrap();
 }
+
+/// Mainnet block 26,547,105's header as the page gets it, against what a node answered for the
+/// block: the blob gas used and the excess, both not 0 there, are not mixed up (BLOBBASEFEE
+/// follows from the excess).
+#[test]
+fn a_mainnet_headers_json_has_the_blocks_blob_gas() {
+    let dir = env!("CARGO_MANIFEST_DIR");
+    // `length (u32 LE) ‖ part`, the header's RLP first.
+    let parts = std::fs::read(format!("{dir}/tests/blocks1-mainnet.bin")).unwrap();
+    let len = u32::from_le_bytes(parts[..4].try_into().unwrap()) as usize;
+    let header = crate::blocks1::header_rlp(&parts[4..4 + len]).unwrap();
+    let got = crate::blocks1::header_json(&header, &header.hash_slow());
+    let block: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(format!("{dir}/testdata/blocks1/block-26547105.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(got["hash"], block["hash"]);
+    for k in ["blobGasUsed", "excessBlobGas", "gasUsed", "gasLimit"] {
+        let want = block[k].as_str().unwrap().trim_start_matches("0x");
+        let want = u64::from_str_radix(want, 16).unwrap();
+        assert_ne!(want, 0, "{k}");
+        assert_eq!(got[k], want, "{k}");
+    }
+}

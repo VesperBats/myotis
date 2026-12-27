@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 
 import { load, hex, VerifyError } from '../e2s.mjs';
 import { Blocks1, Missing, OutOfWindow, StaleSummaries } from '../blocks1.mjs';
+import { context } from '../evm.mjs';
 import { FileTooLarge, readFile } from '../swarm.mjs';
 
 const repo = fileURLToPath(new URL('../../../', import.meta.url));
@@ -124,6 +125,11 @@ test('headers walked down from the trusted block, through group files', async ()
   assert.equal(h.by, 'walk');
   // Before Amsterdam a header has no slot number (the EVM's context sends none then).
   assert.equal(h.slotNumber, null);
+  // Its excess blob gas reaches the EVM's context under the name that takes it: 0 here, not left out.
+  assert.equal(h.excessBlobGas, 0);
+  const ctx = context(h, 1);
+  assert.equal(ctx.excessBlobGas, '0x0');
+  assert.equal('slotNumber' in ctx, false);
   for (const n of [FIRST + 198, FIRST + 128, FIRST + 40, FIRST]) {
     const x = await b.header(n, trusted);
     assert.equal(x.hash, hashes[n - FIRST], `block ${n}`);

@@ -17,6 +17,15 @@
         "storageRoot": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
       },
       "address": "0x1515151515151515151515151515151515151515"
+    },
+    {
+      "account": {
+        "balance": "0x0",
+        "codeHash": "0x06c60eb0fbd5eaca633525a15e62ba7944e6c22cd630700a9792506f37d31812",
+        "nonce": "0x1",
+        "storageRoot": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "address": "0x1616161616161616161616161616161616161616"
     }
   ],
   "calls": [
@@ -51,10 +60,22 @@
         "status": "reverted"
       },
       "to": "0x1414141414141414141414141414141414141414"
+    },
+    {
+      "data": "0x",
+      "outcome": {
+        "output": "0x000000000000000000000000000000000000000000000000000000000014508a",
+        "status": "done"
+      },
+      "to": "0x1616161616161616161616161616161616161616"
     }
   ],
   "chainId": 1,
   "code": [
+    {
+      "code": "0x4a5f5260205ff3",
+      "hash": "0x06c60eb0fbd5eaca633525a15e62ba7944e6c22cd630700a9792506f37d31812"
+    },
     {
       "code": "0x365f5f375f5f365f7f360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc545af43d5f5f3e6036573d5ffd5b3d5ff3",
       "hash": "0x66139d772b392067ed16463c9a9f0c57c9332f9efaa80c6732917a66143942da"
@@ -68,6 +89,7 @@
     "baseFeePerGas": "0x3b9aca00",
     "beneficiary": "0x2222222222222222222222222222222222222222",
     "difficulty": "0x0",
+    "excessBlobGas": 117695473,
     "gasLimit": 60000000,
     "mixHash": "0x3333333333333333333333333333333333333333333333333333333333333333",
     "number": 24000000,

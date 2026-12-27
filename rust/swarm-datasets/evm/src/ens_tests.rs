@@ -147,7 +147,7 @@ fn session_of(v: &Value) -> Session {
             "stateRoot": h["stateRoot"], "number": h["number"], "parentHash": h["parentHash"],
             "timestamp": h["timestamp"], "baseFee": h["baseFeePerGas"], "coinbase": h["beneficiary"],
             "prevRandao": h["mixHash"], "gasLimit": h["gasLimit"], "chainId": v["chainId"],
-            "difficulty": h["difficulty"],
+            "difficulty": h["difficulty"], "excessBlobGas": h["excessBlobGas"],
         }))
         .unwrap(),
     )
@@ -334,6 +334,7 @@ fn record_ens_fixture() {
         "gasLimit": u64::from_str_radix(b["gasLimit"].as_str().unwrap().trim_start_matches("0x"), 16).unwrap(),
         "baseFeePerGas": b["baseFeePerGas"],
         "difficulty": b["difficulty"],
+        "excessBlobGas": b["excessBlobGas"],
     });
     let base = json!({ "header": header, "chainId": chain_id });
     let s = session_of(&base);

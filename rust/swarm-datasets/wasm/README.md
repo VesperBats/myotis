@@ -29,8 +29,9 @@ at the commit this code was moved from. What differs:
   then, no block shows a `TRACE` role, and nothing shows that the list is complete: both rest
   on the publisher's word.
 
-- `evm.mjs` needs the header's `difficulty` and refuses a block before the Merge. A call that
-  reads `BLOBBASEFEE` gets the EVM's lowest fee, not the block's: do not show such an answer.
+- `evm.mjs` needs the header's `difficulty` and refuses a block before the Merge. It takes the
+  header's `excessBlobGas` too, for `BLOBBASEFEE`: a call that reads the opcode at a header
+  without it fails with an `EvmError`.
 
 A `docs/…` path in the code's comments is a file of eth2swarm at that commit.
 
