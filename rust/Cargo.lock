@@ -94,6 +94,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
+name = "alloy-consensus"
+version = "2.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ab52ed42291916c408cc77fd83400d3b71c906b75aae0728c3f55aa47ecbe6c"
+dependencies = [
+ "alloy-eips",
+ "alloy-primitives",
+ "alloy-rlp",
+ "alloy-trie",
+ "alloy-tx-macros",
+ "auto_impl",
+ "derive_more",
+ "either",
+ "k256",
+ "once_cell",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "alloy-eip2124"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -326,6 +345,33 @@ dependencies = [
  "alloy-primitives",
  "alloy-sol-macro",
  "serde",
+]
+
+[[package]]
+name = "alloy-trie"
+version = "0.9.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "70c7c04b6e5a7a2325f53d38c319a47d01c3609b44845ac2801bac9643fe26b9"
+dependencies = [
+ "alloy-primitives",
+ "alloy-rlp",
+ "derive_more",
+ "nybbles",
+ "smallvec",
+ "thiserror 2.0.18",
+ "tracing",
+]
+
+[[package]]
+name = "alloy-tx-macros"
+version = "2.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e937f4b8a5c54091d0f7b4d53a15e14cb6834989f695a91aaa92ad77c29752f"
+dependencies = [
+ "darling 0.24.1",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.3",
 ]
 
 [[package]]
@@ -2691,6 +2737,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ethswarm-format"
+version = "0.1.0"
+source = "git+https://github.com/VesperBats/eth2swarm?rev=28c87468a4e2e4e7fa5857ec73102f6916937a8a#28c87468a4e2e4e7fa5857ec73102f6916937a8a"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
+ "alloy-primitives",
+ "alloy-rlp",
+ "anyhow",
+ "ruzstd",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "event-listener"
 version = "5.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4876,6 +4937,7 @@ dependencies = [
  "myotis-evm",
  "myotis-net",
  "myotis-swarm",
+ "myotis-swarm-reader",
  "serde",
  "serde_json",
  "tokio",
@@ -4960,6 +5022,17 @@ dependencies = [
  "myotis-addr1",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "myotis-swarm-reader"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "ethswarm-format",
+ "myotis-consensus",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -5317,6 +5390,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.118",
+]
+
+[[package]]
+name = "nybbles"
+version = "0.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0d49ff0c0d00d4a502b39df9af3a525e1efeb14b9dabb5bb83335284c1309210"
+dependencies = [
+ "cfg-if",
+ "ruint",
+ "smallvec",
 ]
 
 [[package]]
@@ -6809,6 +6893,12 @@ name = "rustversion"
 version = "1.0.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b39cdef0fa800fc44525c84ccb54a029961a8215f9619753635a9c0d2538d46d"
+
+[[package]]
+name = "ruzstd"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
 
 [[package]]
 name = "rw-stream-sink"

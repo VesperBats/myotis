@@ -1,6 +1,7 @@
 # swarm-datasets — the readers of the eth2swarm datasets (rust/swarm-datasets): a Cargo
 # workspace of its own (rust/Cargo.toml `exclude`), so ci.yml and rust-clippy.yml do not
-# see it. No shipped artifact links it. Third-party apps use the readers in a browser: the two
+# see it. The engine links the readers with its `swarm` feature (swarm.yml builds that, on
+# rust/Cargo.lock). Third-party apps use the readers in a browser: the two
 # wasm modules are built as they would ship, and their JavaScript is tested in Node.
 #
 # The datasets' format crate comes from VesperBats/eth2swarm by git, pinned to a commit

@@ -72,7 +72,11 @@ members = ["myotis-addr1", "myotis-bls", "myotis-consensus", "myotis-core", "myo
 # path dependency, never as a member: no Myotis fmt or clippy runs over it.
 #
 # swarm-datasets (the readers of the eth2swarm datasets) is a workspace of its own: as
-# members its crates would move dependencies the shipped engine uses (alloy-primitives).
+# members its crates, the browser's modules among them, would be built by every
+# `cargo build --workspace`. myotis-engine links its reader crate only behind the `swarm`
+# feature, on this lock. The lock's one git source comes with it (ethswarm-format, from
+# VesperBats/eth2swarm): cargo fetches it for any build on this lock whose CARGO_HOME does not
+# hold it yet, also with the feature off.
 exclude = ["tor-poc", "roost", "swarm", "swarm-datasets", "vendor"]
 
 # ONE version for every myotis-* release crate (`version.workspace = true` in each

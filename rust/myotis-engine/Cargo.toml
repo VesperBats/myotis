@@ -27,7 +27,7 @@ tor = ["myotis-net/tor"]
 # (owner's decision, 2026-11-24): Gradle's cargoBuildHost and cargoNdkAndroid turn it on
 # unless -PswarmEngine=false, the iOS archive never. ant's open items are in
 # rust/swarm/src/lib.rs. Without it the history is refused (-32602).
-swarm = ["dep:myotis-swarm"]
+swarm = ["dep:myotis-swarm", "dep:myotis-swarm-reader"]
 
 [dependencies]
 myotis-consensus = { path = "../myotis-consensus" }
@@ -43,6 +43,10 @@ myotis-evm = { path = "../myotis-evm" }
 # optional myotis-swarm (feature `swarm`).
 myotis-addr1 = { path = "../myotis-addr1" }
 myotis-swarm = { path = "../swarm", optional = true }
+# The readers of the eth2swarm datasets (sans-I/O), a workspace of their own. They bring
+# ethswarm-format, this lock's one git source (.github/workflows/cargo-locks.yml). Nothing
+# in the engine calls them yet; until then the linker drops them.
+myotis-swarm-reader = { path = "../swarm-datasets/reader", optional = true }
 tokio = { version = "=1.54.1", features = ["rt-multi-thread"] }
 # The JVM boundary: UniFFI proc-macro scaffolding (replaces the old hand-JNI —
 # the generated Kotlin bindings live in :myotis-engine-rust and are pinned to this

@@ -12,7 +12,8 @@ license = "Apache-2.0"
 [dependencies]
 # The datasets' format, which never depends on Myotis: records, Swarm hashing, chain table.
 # From git, pinned to a commit: both repositories are the owner's (owner's decision,
-# 2026-12-25; .github/workflows/cargo-locks.yml allows this one source in this one lock).
+# 2026-12-25; .github/workflows/cargo-locks.yml allows this one source in this workspace's lock
+# and, since the engine links this crate (2026-12-27), in ../../Cargo.lock: move both together).
 # Bump it in a reviewed PR, to a commit that eth2swarm's main holds or will hold through a
 # merge commit: one that no branch holds any more cannot be fetched. The link to the
 # specification in src/lib.rs moves with it.

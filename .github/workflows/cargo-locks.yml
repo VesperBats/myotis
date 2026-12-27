@@ -8,8 +8,9 @@
 #   rust/tor-poc/Cargo.lock       the Tor proof-of-concept
 #   rust/swarm/Cargo.lock         the embedded Swarm node (crate myotis-swarm),
 #                                 seeded from rust/Cargo.lock
-#   rust/swarm-datasets/Cargo.lock  the readers of the eth2swarm datasets, which no
-#                                 shipped artifact links
+#   rust/swarm-datasets/Cargo.lock  the readers of the eth2swarm datasets and their
+#                                 browser modules; the engine links the readers
+#                                 with its `swarm` feature, on rust/Cargo.lock
 # plus the Rust tour's workbook (docs/tour/workbook), a standalone crate whose
 # solution/Cargo.lock is checked here and whose starter/ is generated from
 # solution/ by make_starter.py — `--check` fails if the two differ, lock
@@ -23,7 +24,7 @@
 # before any build was locked).
 #
 # `cargo update --workspace --locked` resolves against the registry INDEX only
-# (for rust/swarm-datasets it also fetches eth2swarm, its one git source):
+# (for rust and rust/swarm-datasets it also fetches eth2swarm, their one git source):
 # no crate is downloaded, nothing is compiled, and it exits non-zero with
 # "the lock file … needs to be updated but --locked was passed" for a missing
 # edge, a missing package or a wrong version. (`cargo metadata --locked` would
@@ -139,24 +140,31 @@ jobs:
       # (rust/vendor/ant/VENDORED.md, scripts/vendor_ant.sh). That answers the fetch and
       # the checksum, not advisories: such a crate has no advisory coverage either way.
       #
-      # One exception (owner's decision, 2026-12-25): rust/swarm-datasets takes the datasets'
-      # format crate from VesperBats/eth2swarm, which is the owner's own repository, not a
-      # third party's, pinned to a commit. That repository only, in that lock only.
+      # One exception (owner's decisions, 2026-12-25 for the readers, 2026-12-27 for the engine
+      # that links them): rust/swarm-datasets and rust take the datasets' format crate from
+      # VesperBats/eth2swarm, which is the owner's own repository, not a third party's, pinned
+      # to a commit. That repository only, in those two locks only, and one commit in both.
       - name: No git sources in any lock
         run: |
           set -eu
           fail=0
-          for lock in rust/Cargo.lock rust/roost/Cargo.lock rust/tor-poc/Cargo.lock \
+          for lock in rust/roost/Cargo.lock rust/tor-poc/Cargo.lock \
                       rust/swarm/Cargo.lock docs/tour/workbook/solution/Cargo.lock; do
             if grep -n '^source = "git+' "$lock"; then
               echo "::error file=$lock::$lock names a git source. Vendor the crate under rust/vendor instead (rust/vendor/ant/VENDORED.md)."
               fail=1
             fi
           done
-          lock=rust/swarm-datasets/Cargo.lock
           own='^source = "git\+https://github\.com/VesperBats/eth2swarm\?rev=([0-9a-f]{40})#\1"$'
-          if grep -n '^source = "git+' "$lock" | sed 's/^[0-9]*://' | grep -vE "$own"; then
-            echo "::error file=$lock::$lock names a git source other than VesperBats/eth2swarm pinned by \`rev\` to a full commit."
+          for lock in rust/Cargo.lock rust/swarm-datasets/Cargo.lock; do
+            if grep '^source = "git+' "$lock" | grep -vE "$own"; then
+              echo "::error file=$lock::$lock names a git source other than VesperBats/eth2swarm pinned by \`rev\` to a full commit."
+              fail=1
+            fi
+          done
+          commits=$(grep -hE "$own" rust/Cargo.lock rust/swarm-datasets/Cargo.lock | sort -u)
+          if [ "$(printf '%s\n' "$commits" | grep -c .)" -gt 1 ]; then
+            echo "::error file=rust/Cargo.lock::rust/Cargo.lock and rust/swarm-datasets/Cargo.lock pin different eth2swarm commits:" $commits
             fail=1
           fi
           exit $fail
