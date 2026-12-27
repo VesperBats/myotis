@@ -157,8 +157,10 @@ The reference toolchain for the Android artifacts is a container image,
 other version is read from the one file that pins it for the build itself. The
 build's dependencies are pinned separately, by version and by hash: Gradle's
 in `gradle.lockfile`s and `gradle/verification-metadata.xml`
-([gradle-dependency-pins.md](gradle-dependency-pins.md)), Cargo's in the three
-`Cargo.lock` files, used with `--locked`; the Go engine's in `go/go.sum`, with
+([gradle-dependency-pins.md](gradle-dependency-pins.md)), Cargo's in the
+`Cargo.lock` files, used with `--locked` (one crate, `ethswarm-format`, comes from
+`github.com/VesperBats/eth2swarm` and is pinned by its full Git commit instead, so a build
+with an empty `CARGO_HOME` fetches that repository too); the Go engine's in `go/go.sum`, with
 `-mod=readonly`.
 
 ### The commands
