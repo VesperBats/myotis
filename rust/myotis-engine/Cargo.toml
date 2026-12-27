@@ -46,6 +46,8 @@ myotis-swarm = { path = "../swarm", optional = true }
 # The readers of the eth2swarm datasets (sans-I/O), a workspace of their own. They bring
 # ethswarm-format, this lock's one git source (.github/workflows/cargo-locks.yml). Nothing
 # in the engine calls them yet; until then the linker drops them.
+# They also bring alloy-tx-macros, which the lock holds at 2.7.0: 2.9.1, which a plain
+# `cargo update` takes, does not build with alloy-consensus 2.7.0. Move the two together.
 myotis-swarm-reader = { path = "../swarm-datasets/reader", optional = true }
 tokio = { version = "=1.54.1", features = ["rt-multi-thread"] }
 # The JVM boundary: UniFFI proc-macro scaffolding (replaces the old hand-JNI —

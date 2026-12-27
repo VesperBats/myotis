@@ -9,7 +9,7 @@ address index; `.claude/agent/data-sources.md`, the Swarm carve-out). ant is not
 on crates.io. As a git dependency it put git sources into the lock, so every build on a
 fresh machine fetched the repository: a third-party repository's availability became part
 of every build, with no registry checksum. Vendored instead (owner's decision, 2026-11-20):
-no build fetches anything from GitHub, and moving to another ant commit is a diff in this
+no build fetches ant from GitHub, and moving to another ant commit is a diff in this
 repository, reviewed like code.
 
 ## What is here

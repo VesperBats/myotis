@@ -168,3 +168,26 @@ jobs:
             fail=1
           fi
           exit $fail
+      # The readers of the eth2swarm datasets are tested on their own lock and shipped on the
+      # engine's (its `swarm` feature). The crates their proofs are computed with have to be the
+      # same in both, or the tests say nothing about what ships: move them in one PR.
+      - name: The engine and the dataset readers share their proof crates' versions
+        run: |
+          set -eu
+          versions() {
+            awk '/^\[\[package\]\]/{n=""} /^name = /{n=$3} /^version = /{print n, $3}' "$1" | tr -d '"' \
+              | grep -E '^(alloy-[a-z0-9-]+|ruint|const-hex|nybbles|k256|ruzstd) ' | sort -u
+          }
+          versions rust/Cargo.lock > "$RUNNER_TEMP/engine"
+          versions rust/swarm-datasets/Cargo.lock > "$RUNNER_TEMP/readers"
+          fail=0
+          for name in $(cut -d' ' -f1 "$RUNNER_TEMP/readers" | sort -u); do
+            engine=$(grep "^$name " "$RUNNER_TEMP/engine" | cut -d' ' -f2 | xargs || true)
+            readers=$(grep "^$name " "$RUNNER_TEMP/readers" | cut -d' ' -f2 | xargs)
+            echo "$name: engine ${engine:-none}, readers $readers"
+            if [ -n "$engine" ] && [ "$engine" != "$readers" ]; then
+              echo "::error file=rust/swarm-datasets/Cargo.lock::$name is $readers here and $engine in rust/Cargo.lock. Give both locks one version (cargo update -p $name --precise)."
+              fail=1
+            fi
+          done
+          exit $fail

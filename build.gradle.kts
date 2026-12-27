@@ -984,6 +984,8 @@ val rustSources = fileTree("rust") {
         // The bundled checkpoint tables are include_bytes!'d into the engine:
         // a table-only change must not leave an UP-TO-DATE native lib.
         "myotis-core/checkpoints/*.hashes",
+        // So is the dataset readers' default catalog (the engine's `swarm` feature).
+        "swarm-datasets/reader/src/catalog/default.json",
     )
     exclude("target/**")
 }
@@ -1577,7 +1579,7 @@ val verifyRustVersionFloor = tasks.register<Exec>("verifyRustVersionFloor") {
     // The verdict depends only on the manifests and the lock, so an unchanged
     // tree is UP-TO-DATE instead of re-resolving every package on each `check`.
     inputs.files(fileTree("rust") {
-        include("Cargo.toml", "Cargo.lock", "*/Cargo.toml")
+        include("Cargo.toml", "Cargo.lock", "*/Cargo.toml", "swarm-datasets/reader/Cargo.toml")
         exclude("roost/**", "tor-poc/**", "target/**")
     }).withPathSensitivity(PathSensitivity.RELATIVE)
     inputs.property("cargoVersion", cargoVersion)

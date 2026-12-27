@@ -3,7 +3,8 @@
 # build of the engine's workspace would build the browser's modules too. The engine links the
 # reader crate with its `swarm` feature, on its own lock (../Cargo.lock). Where both locks hold
 # a crate the reader builds for its proofs (the alloy crates, ruint, const-hex, nybbles),
-# keep one version, so that the tests here run what the engine ships.
+# they hold one version, so that the tests here run what the engine ships
+# (.github/workflows/cargo-locks.yml checks it).
 [workspace]
 resolver = "3"
 members = ["evm", "reader", "wasm"]
