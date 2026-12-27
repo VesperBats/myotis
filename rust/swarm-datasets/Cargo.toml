@@ -1,7 +1,10 @@
 # The readers of the eth2swarm datasets (https://github.com/VesperBats/eth2swarm), for Myotis
-# and for third-party apps. A workspace of its own, not members of ../Cargo.toml's: there they
-# would move dependencies the shipped engine uses (alloy-primitives among them). The engine
-# does not link them.
+# and for third-party apps. A workspace of its own, not members of ../Cargo.toml's: there every
+# build of the engine's workspace would build the browser's modules too. The engine links the
+# reader crate with its `swarm` feature, on its own lock (../Cargo.lock). Where both locks hold
+# a crate the reader builds for its proofs (the alloy crates, ruint, the hashes and
+# signatures), they hold one version, so that the tests here run what the engine ships
+# (.github/workflows/cargo-locks.yml checks it).
 [workspace]
 resolver = "3"
 members = ["evm", "reader", "wasm"]
