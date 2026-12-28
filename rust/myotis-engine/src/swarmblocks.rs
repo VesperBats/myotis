@@ -35,21 +35,41 @@ const MAX_FILE: u64 = 16 << 20;
 /// same block, and a block read twice needs its record once.
 const REMEMBERED: usize = 256;
 
+/// How long a read's outcome is kept, a file or the lack of one: the reader asks once
+/// for every peer it tries, and a block just read is often read again (its receipts
+/// after its body, a wallet's poll).
+const KEPT: Duration = Duration::from_secs(30);
+/// Reads kept at once: full blocks' files are hundreds of kilobytes each.
+const KEPT_READS: usize = 16;
+
+/// Which of a block's two files.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Which {
+    Body,
+    Receipts,
+}
+
+/// One read's outcome, set once by the task that reads.
+type Outcome = tokio::sync::watch::Receiver<Option<Option<Arc<Vec<u8>>>>>;
+
 /// The reader: the engine's catalogs and its node, through the state reader that holds
 /// them.
 pub struct SwarmBlocks<S: RawChunks> {
     state: SwarmState<S>,
     /// The body's and the receipts' file of a block, by its hash.
     files: Arc<Mutex<HashMap<[u8; 32], (FileRef, FileRef)>>>,
+    /// The reads that run or ended a moment ago, by block hash and file: every caller
+    /// of the same read waits for the one task, which runs to its end whoever waits.
+    reads: Arc<Mutex<HashMap<([u8; 32], Which), (Instant, Outcome)>>>,
 }
 
 impl<S: RawChunks> SwarmBlocks<S> {
     pub(crate) fn new(state: SwarmState<S>) -> Self {
-        SwarmBlocks { state, files: Arc::default() }
+        SwarmBlocks { state, files: Arc::default(), reads: Arc::default() }
     }
 
     fn handle(&self) -> Self {
-        SwarmBlocks { state: self.state.clone(), files: Arc::clone(&self.files) }
+        SwarmBlocks { state: self.state.clone(), files: Arc::clone(&self.files), reads: Arc::clone(&self.reads) }
     }
 
     /// The files of block `number` with hash `hash`: from its header record where the
@@ -111,23 +131,51 @@ impl<S: RawChunks> SwarmBlocks<S> {
     }
 }
 
+impl<S: RawChunks> SwarmBlocks<S> {
+    /// One of a block's files, read once however many ask: the reader asks for every
+    /// peer it tries and drops the question when the peer answers, so the read is a
+    /// task of its own, joined by whoever asks while it runs or within [`KEPT`] after.
+    async fn read(&self, number: u64, hash: [u8; 32], which: Which) -> Option<Vec<u8>> {
+        let mut outcome = {
+            let mut reads = self.reads.lock().ok()?;
+            let now = Instant::now();
+            reads.retain(|_, (at, _)| now.duration_since(*at) < KEPT);
+            match reads.get(&(hash, which)) {
+                Some((_, outcome)) => outcome.clone(),
+                None => {
+                    if reads.len() >= KEPT_READS {
+                        reads.clear();
+                    }
+                    let (done, outcome) = tokio::sync::watch::channel(None);
+                    reads.insert((hash, which), (now, outcome.clone()));
+                    let this = self.handle();
+                    tokio::spawn(async move {
+                        let deadline = Instant::now() + BUDGET;
+                        let file = async {
+                            let (body, receipts) = this.files(number, hash, deadline).await?;
+                            this.file(if which == Which::Body { body } else { receipts }, deadline).await
+                        }
+                        .await;
+                        let _ = done.send(Some(file.map(Arc::new)));
+                    });
+                    outcome
+                }
+            }
+        };
+        let done = outcome.wait_for(Option::is_some).await.ok()?;
+        done.as_ref()?.as_ref().map(|file| file.as_ref().clone())
+    }
+}
+
 impl<S: RawChunks> BlockSource for SwarmBlocks<S> {
     fn body(&self, number: u64, hash: [u8; 32]) -> Answer {
         let this = self.handle();
-        Box::pin(async move {
-            let deadline = Instant::now() + BUDGET;
-            let (body, _) = this.files(number, hash, deadline).await?;
-            this.file(body, deadline).await
-        })
+        Box::pin(async move { this.read(number, hash, Which::Body).await })
     }
 
     fn receipts(&self, number: u64, hash: [u8; 32]) -> Answer {
         let this = self.handle();
-        Box::pin(async move {
-            let deadline = Instant::now() + BUDGET;
-            let (_, receipts) = this.files(number, hash, deadline).await?;
-            this.file(receipts, deadline).await
-        })
+        Box::pin(async move { this.read(number, hash, Which::Receipts).await })
     }
 }
 
@@ -183,6 +231,18 @@ mod tests {
             let asked = store.asked.lock().unwrap().len();
             assert_eq!(blocks.receipts(3_000, new.hash_slow().0).await, Some(receipts.clone()));
             assert_eq!(store.asked.lock().unwrap().len(), asked + 1, "the file's one chunk, not the record again");
+            // And a file once, however many ask for it: at once, and a moment later.
+            let asked = store.asked.lock().unwrap().len();
+            let (a, b) = tokio::join!(blocks.body(2_000, old.hash_slow().0), blocks.body(2_000, old.hash_slow().0));
+            assert_eq!((a, b), (Some(body.clone()), Some(body.clone())));
+            assert_eq!(store.asked.lock().unwrap().len(), asked, "a read that ended a moment ago was made again");
+            // A caller that goes away does not end the read for the next one.
+            let hash = header(4_000).hash_slow();
+            store.add_soc(&key, &tip_id(1, &hash), &TipRecord { header: header(4_000), body: files.0, receipts: files.1 }.encode().unwrap());
+            drop(blocks.body(4_000, hash.0));
+            let gone = tokio::time::timeout(Duration::ZERO, blocks.body(4_000, hash.0)).await;
+            assert!(gone.is_err(), "the read ended before it was polled");
+            assert_eq!(blocks.body(4_000, hash.0).await, Some(body.clone()));
             // Another block of that number (a fork, or a publisher's other chain): the
             // header record is not this hash's, and no tip record is.
             let other = Header { gas_used: 42_000, ..header(2_000) };

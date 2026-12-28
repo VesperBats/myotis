@@ -43,16 +43,27 @@ is `None`. Three call sites: `get_block_from` (a block with its body),
 `block_receipts_from` (a block's receipts; from the source the body first, since its
 transaction count bounds the receipts) and `receipt_from` (one transaction's receipt).
 
-**The source and the peer are asked at once** (`first_verified`): whichever brings
-verified bytes first is taken; a source with nothing leaves the peer's answer, a peer
-that fails leaves the source's if it still comes. Not "Swarm first": see *Measured*.
-The header window still comes from the peer.
+**The peer is asked at once and the source 400 ms later** (`first_verified`,
+`SOURCE_HEAD_START`): a peer that serves answers within that, and the source is never
+started, so a read the peers serve costs Swarm nothing. After the head start, whichever
+brings verified bytes first is taken; the peer's are verified inside the race, so a peer
+that answers fast and wrong does not push the source aside. A peer's error ends the
+attempt at once: the caller's race moves to the next peer and judges this one by its own
+answer, never by the source's. Not "Swarm first": see *Measured*. The header window
+still comes from the peer.
+
+One read is rescued outright: when no peer serves a transaction's receipts
+(`get_transaction_receipt`, whose block header is already verified), the source is
+asked with its whole budget before the read fails.
 
 `E/swarmblocks.rs`: `SwarmBlocks`, over the engine's catalogs and node. A block's files
 are found through `hdr:<n>` (owner: `View::block(n)`) and `tip:<hash>` (owner:
 `View::head()`), both asked at once; a record is taken only if the header in it hashes
 to the hash asked for. Files are kept by block hash (256), so a body and its receipts
-need the record once. A file is read by `Fetcher::file` (16 MiB at most, stored or
+need the record once. A file's read is a task of its own, joined by everyone who asks
+for the same file while it runs or within thirty seconds after (the reader asks once
+for every peer it tries, and drops the question when the peer answers), and it
+remembers a miss as well. A file is read by `Fetcher::file` (16 MiB at most, stored or
 decoded) and decoded as its record says. Two seconds for the record and the file; a
 lookup that failed is repeated (`Fetcher::soc_until`, shared with the light-client
 reader). `swarmstate::install` installs it by its own switch.
@@ -71,20 +82,25 @@ its block's header:
 
 A full block's body or receipts is 40 to 80 chunks, and from a young node a read of
 that size takes seconds and several tries: longer than a peer needs. That is why the
-source is raced against the peer and not asked first. What it buys as built: an answer
-where the peers are slow or do not serve the block's receipts, and a second source for
-the log index's catch-up. A warm, long-running node was not measured.
+source is raced against the peer, behind a head start, and not asked first. What it
+buys as built is modest and said plainly: an answer where a peer is slower than Swarm,
+and a transaction's receipts where no peer serves them. Records are looked for in the
+node's quick-miss mode, as in part 4: the newest blocks are not under `hdr:<n>` yet,
+and thorough lookups of absent records left the node failing its next reads. A warm,
+long-running node was not measured.
 
 ## Tests
 
 - `N/reader.rs`: a body and receipts that verify are taken, asked for by number and
   hash; the same bytes for a header with other roots, another count than the body's,
   bytes that are no body or list, and a source with nothing are `None`;
-  `first_verified` in each order of arrival, with a source that has nothing and a peer
-  that fails.
+  `first_verified`: a peer that answers within its head start (the source is not
+  started), a slow peer, a source with nothing, a peer's error before and after the
+  source started (reported at once).
 - `E/swarmblocks.rs`: files through a header record and through a tip record; the
-  record read once for body and receipts; another block of the same number (not this
-  hash's); a block without a record.
+  record read once for body and receipts; a file read once for two who ask at once and
+  for one who asks a moment later; a read that goes on when its first asker goes away;
+  another block of the same number (not this hash's); a block without a record.
 
 ## Not built, and why it is separate
 

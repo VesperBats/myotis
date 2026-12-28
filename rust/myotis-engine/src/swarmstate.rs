@@ -212,14 +212,18 @@ impl<S: RawChunks> SwarmState<S> {
     pub(crate) fn blocks_owner(&self, n: u64) -> Option<Address> {
         let catalogs = self.0.catalogs.lock().ok()?;
         let current = catalogs.current()?;
-        Some(View::new(current.catalog, self.0.slots.chain, (self.0.now)()).block(n)?.owner)
+        let entry = View::new(current.catalog, self.0.slots.chain, (self.0.now)()).block(n)?;
+        // Header records, plain or with packed files.
+        entry.kinds.iter().any(|k| *k == 11 || *k == 28).then_some(entry.owner)
     }
 
     /// The owner of the live head dataset, which holds the newest blocks' tip records.
     pub(crate) fn head_owner(&self) -> Option<Address> {
         let catalogs = self.0.catalogs.lock().ok()?;
         let current = catalogs.current()?;
-        Some(View::new(current.catalog, self.0.slots.chain, (self.0.now)()).head()?.owner)
+        let entry = View::new(current.catalog, self.0.slots.chain, (self.0.now)()).head()?;
+        // Tip records, plain or with packed files.
+        entry.kinds.iter().any(|k| *k == 27 || *k == 29).then_some(entry.owner)
     }
 
     /// Where the catalog in use says `part` of the state at block `n` is: the dataset's
