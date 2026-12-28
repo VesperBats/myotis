@@ -1085,9 +1085,15 @@ mod reader {
     fn remember(started: Instant, chain_id: u64, importer: [u8; 20], n: u64) {
         if let Ok(mut hints) = HINTS.lock() {
             let (of, map) = hints.get_or_insert_with(Default::default);
-            if *of != Some(started) {
-                *of = Some(started);
-                map.clear();
+            match *of {
+                Some(current) if current == started => {}
+                // A read that ended through a node before the current one: its hint is
+                // dropped, and the current node's hints stay.
+                Some(current) if current > started => return,
+                _ => {
+                    *of = Some(started);
+                    map.clear();
+                }
             }
             map.insert((chain_id, importer), n);
         }

@@ -1,6 +1,6 @@
 # The Swarm client: plan
 
-Status: plan, 2026-12-28. Nothing here is built yet. The rule this implements is
+Status: plan, 2026-12-28. Part 1 is built; nothing calls its fetch layer yet. The rule this implements is
 `.claude/agent/data-sources.md` (*Data from Swarm*); where the two differ, the rule
 holds. Branch: parts into `feature/swarm-datasets`.
 
@@ -33,16 +33,19 @@ shipped catalog names no other chain, so every other chain stays on p2p.
   catalog; pure check functions for blocks1, tx1, addr and lc1. Linked into the engine
   by #987 and called by nothing.
 - `rust/myotis-engine/src/addrhist.rs`: the only Swarm reader in the engine today
-  (addr1, through the older `rust/myotis-addr1`). It owns the node (`reader::NODE`).
+  (addr1, through the older `rust/myotis-addr1`).
+- Part 1: `swarmnode.rs`, the engine's one node, and `swarmfetch.rs`, checked reads of
+  a SOC, a chunk and a file (the file with a size limit and a deadline).
 
 ## What is missing
 
-1. A node the whole engine shares: its start, its stop on Tor and on idle chains, and
-   the "not ready yet" wait now live inside `addrhist`.
-2. A fetch layer over `SwarmNode::chunk`: a SOC by owner and id, checked
-   (`soc::verify`); a content-addressed chunk, checked (`file::checked_chunk`); a file
-   joined from its chunks; each with a deadline short enough that p2p still answers in
-   time.
+1. A node the whole engine decides about. Part 1 moved it out of `addrhist`, but the
+   address history's settings still choose its network and stop it when they name no
+   importer, and `host.rs` stops it through `addrhist`. With a second reader that has to
+   move: one place for the network, and a stop only on Tor or idle chains.
+2. Deadlines and retries around single reads (a SOC, a chunk): the fetch layer bounds
+   a file read, a single chunk only by the node's 60 s timeout. The "not ready yet" wait
+   still lives inside `addrhist`.
 3. Drivers the reader does not have: the newest `ready:<slot>` of state1, the newest
    `optimistic:<slot>` of the head with the tip records below it, blocks1's newest
    finalized header, the head feed of tx1.
@@ -58,10 +61,12 @@ shipped catalog names no other chain, so every other chain stays on p2p.
 Each part is a PR into `feature/swarm-datasets`. Until the last one, Swarm reads other
 than addr1 stay off unless the host turns them on.
 
-1. **The shared node and the fetch layer.** `swarmnode` (the node, moved out of
-   `addrhist` unchanged in behaviour) and `swarmfetch` (checked SOC, chunk and file
-   reads with deadlines). addr1 keeps working through the shared node.
-2. **The catalog.** The default catalog and the feed, kept across restarts; the
+1. **The shared node and the fetch layer (built).** `swarmnode` (the node, moved out
+   of `addrhist`; one change: a node replaced for another network is stopped at once)
+   and `swarmfetch` (checked SOC, chunk and file reads). addr1 keeps working through
+   the shared node.
+2. **The catalog.** Who decides the node's network and its stops (above). The default
+   catalog and the feed, kept across restarts; the
    setting (`Source`); which entry answers which block.
 3. **state1 in front of the snap reads.** The `ready` probe; account, storage and code
    reads at a block the engine already verified (`StateRead`/`VersionRead`,

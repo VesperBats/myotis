@@ -5,6 +5,11 @@
 //! It starts on the first read that needs it and stops when the chains go idle or Tor
 //! routing is turned on: the node does not route through Tor, so no Swarm connection may
 //! outlive that switch.
+//!
+//! Still the address history's to decide, until a second reader uses the node (the plan's
+//! part 2): which network it joins (`addrhist::Config::network`), and a stop when the
+//! history's settings name no importer. `host.rs` reaches [`stop`] through
+//! `addrhist::chains_idle` and `addrhist::tor_switched_on`.
 
 use crate::addrhist::Network;
 use myotis_swarm::{SwarmConfig, SwarmNode};
@@ -62,7 +67,12 @@ pub fn node(network: &Network) -> Result<(Arc<SwarmNode>, Instant), StartError> 
                 SwarmConfig::dev(*network_id, addrs)
             }
         };
-        // The node of another network stops here, when its `Running` is replaced.
+        // The node of another network stops now, also for reads still holding it: dropping
+        // the slot's `Arc` alone would leave it connected, and out of `stop()`'s reach, until
+        // the last of them ended.
+        if let Some(old) = slot.take() {
+            old.node.stop();
+        }
         let node = SwarmNode::start(cfg).map_err(|e| StartError::Retry(format!("Swarm reader did not start: {e}")))?;
         *slot = Some(Running { network: network.clone(), node: Arc::new(node), started: Instant::now() });
     }
