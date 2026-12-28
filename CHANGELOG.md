@@ -101,9 +101,9 @@ its trust anchors and release checks.
 
 ### Security
 
-- ruint, the big-integer library of the Rust engine's EVM, moves to 1.21.1, past
-  RUSTSEC-2026-0220 (wrong results of some shifts, fixed in 1.20.0). No use in
-  the engine was found that the fault reaches.
+- ruint, the big-integer library of the Rust engine's EVM, moves to 1.20.0, which
+  fixes RUSTSEC-2026-0220 (wrong results of some shifts). No use in the engine
+  was found that the fault reaches (#988).
 
 ## [0.1.25] - 2026-11-26
 
