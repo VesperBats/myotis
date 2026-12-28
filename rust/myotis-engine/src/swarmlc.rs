@@ -33,7 +33,9 @@ pub struct SwarmLc<S: RawChunks>(pub(crate) SwarmState<S>);
 impl<S: RawChunks> SwarmLc<S> {
     /// The object of the record `kind`:`key`, which belongs to sync-committee period
     /// `period`, read by `budget` from now.
-    async fn object(&self, kind: Kind, key: u64, period: u64, budget: Duration) -> Option<Vec<u8>> {
+    /// `may_miss`: the record may well not be written yet, which the node is told so
+    /// that it gives up sooner; never for one that has to be there.
+    async fn object(&self, kind: Kind, key: u64, period: u64, budget: Duration, may_miss: bool) -> Option<Vec<u8>> {
         let owner = self.0.lc_owner(period, kind as u8)?;
         let fetch = self.0.fetcher();
         // A node in its first seconds misses records that exist: not asked.
@@ -42,7 +44,7 @@ impl<S: RawChunks> SwarmLc<S> {
         }
         let deadline = Instant::now() + budget;
         let id = identifier(self.0.chain(), kind, key);
-        let payload = tokio::time::timeout_at(deadline, fetch.soc(&owner, &id, true)).await.ok()?.ok()?;
+        let payload = tokio::time::timeout_at(deadline, fetch.soc(&owner, &id, may_miss)).await.ok()?.ok()?;
         let record = Record::decode_expected(&payload, kind, key).ok()?;
         match record.object {
             Object::Inline(object) => Some(object),
@@ -58,12 +60,12 @@ impl<S: RawChunks> SwarmLc<S> {
 impl<S: RawChunks> LcSource for SwarmLc<S> {
     fn update(&self, period: u64) -> Answer {
         let this = SwarmLc(self.0.clone());
-        Box::pin(async move { this.object(Kind::Update, period, period, UPDATE).await })
+        Box::pin(async move { this.object(Kind::Update, period, period, UPDATE, false).await })
     }
 
     fn finality(&self, epoch: u64) -> Answer {
         let this = SwarmLc(self.0.clone());
-        Box::pin(async move { this.object(Kind::Finality, epoch, epoch / EPOCHS_PER_PERIOD, FINALITY).await })
+        Box::pin(async move { this.object(Kind::Finality, epoch, epoch / EPOCHS_PER_PERIOD, FINALITY, true).await })
     }
 }
 

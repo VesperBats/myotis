@@ -39,7 +39,11 @@ slot the host fills once (`lcsource::Slot`), shared by the clones of a config.
 `N/sync.rs`, two call sites in `run_sync`:
 
 - **`source_catch_up`**, before `catch_up`: asks the source for up to eight periods
-  between the store's and the clock's, all at once, eight seconds in all. Each update
+  between the store's and the clock's, all at once, each read with eight seconds of
+  its own (one that hangs costs the pass that period, not what the others brought), and
+  again while a pass applies a whole span. After a pass that brought nothing the
+  source is left alone for a minute, so the peers' rounds do not each wait behind it;
+  when it moved the walk, a hunt raised for the peers' throughput is released. Each update
   is decoded in the shape its size names, refused if signed after the clock, staged in a
   buffer of its own under a key no peer has, and applied by `apply_staged_step`, which
   is what applies a peer's. The first that applies confirms a restored snapshot. A
@@ -47,8 +51,10 @@ slot the host fills once (`lcsource::Slot`), shared by the clones of a config.
   the store is still behind.
 - **`source_finality`**, before `poll_finality`: only when the store's finalized slot is
   more than four epochs behind the clock (after a start, a pause, or rounds in which no
-  peer served one), and once per clock epoch at most. It asks for `finality:E-1` and
-  `finality:E-2` at once, three seconds in all, and applies them with
+  peer served one). Not again in a clock epoch it gave one in, and three times at most
+  in one it gave none in (a node still finding its peers, a record not written yet). It
+  asks for `finality:E-1` and `finality:E-2` at once, three seconds each, and applies
+  them with
   `apply_finality_update`. The peers are polled right after all the same: lc1 writes a
   finality record about an epoch after the fact, so a peer's is newer.
 
@@ -57,8 +63,12 @@ the state reader, `E/swarmstate.rs`): the owner from `View::light_client(period)
 its entry lists the record's kind; the record by `Fetcher::soc`; `Record::decode_expected`
 (the record names the kind and key asked for); a file by `Fetcher::file`, refused if
 longer than the kind allows or of another length than the record says. A node with
-fewer than four peers is not asked. `swarmstate::install` now installs either reader
-by its own switch, with one keeper for the node and the catalog.
+fewer than four peers is not asked. An update's record has to be there and is looked
+for as such; a finality record may not be written yet, which the node is told.
+`swarmstate::install` now installs either reader by its own switch, with one keeper
+for the node and the catalog. That keeper lives with the chain's execution reader: a
+chain that runs without one (its start failed, the consensus-only mode) reads no lc1,
+silently.
 
 ## Why not the bootstrap
 
