@@ -7910,8 +7910,9 @@ impl ElReader {
     }
 
     /// Verified ENS forward resolution: `name` → its address record, resolved
-    /// entirely over verified `eth_call`s against the current head (the registry
-    /// resolver-walk + `addr`/ENSIP-10 `resolve` in `myotis_evm::ens`). Runs the
+    /// entirely over verified `eth_call`s against the current head (through ENS's
+    /// Universal Resolver where one is pinned, else the registry resolver-walk +
+    /// `addr`/ENSIP-10 `resolve`, in `myotis_evm::ens`). Runs the
     /// whole walk on one blocking thread (each step's oracle fetch bridges via
     /// `block_on`, same as [`Self::eth_call_overridden`]). An invalid name or a state failure
     /// is `Err`; an offchain (CCIP) name is the distinguishable
@@ -8023,6 +8024,9 @@ impl ElReader {
             let (block_number, block_timestamp) = (ctx.block_number, ctx.timestamp);
             let walk = super::request::blocking(move || {
                 let caller = ExecutorCaller { executor: &executor, ctx: &ctx };
+                if let Some(refused) = ccip_sender_refusal(&caller, sender) {
+                    return Err(EnsError::Unsupported(refused));
+                }
                 let round = CcipRound { sender, callback_function, response, extra_data, wrapped };
                 continue_ccip_round(&caller, &query, reverse_claim, &round)
             });
@@ -12517,6 +12521,15 @@ fn ccip_callback_refusal(query: &EnsQuery, chain_id: u64, reverse_claim: Option<
     None
 }
 
+/// Why a ccipCallback round of `sender` is refused, if it is: the Universal Resolver's own
+/// batch-gateway round, which the host does not drive until part 2 of
+/// feature/ens-universal-resolver runs the batch itself (its hosted gateway is a third
+/// party), so an answer for it is not taken.
+fn ccip_sender_refusal(caller: &dyn myotis_evm::EthCaller, sender: [u8; 20]) -> Option<&'static str> {
+    (Some(sender) == caller.universal_resolver())
+        .then_some("a CCIP round of ENS's Universal Resolver is not taken until the host runs its batch gateway")
+}
+
 /// One gateway round's callback tuple, as the host hands it back.
 struct CcipRound {
     sender: [u8; 20],
@@ -12551,6 +12564,9 @@ fn continue_ccip_round(
         other => other?,
     };
     let Some(raw) = raw else { return Ok(None) };
+    // A primary name is forward-checked here whoever called back, the Universal
+    // Resolver included: the round's sender and data come from the host, so its
+    // answer is no proof the contract's own check ran.
     decode_ccip_answer(caller, query, reverse_claim.as_deref(), &raw)
 }
 
@@ -12561,7 +12577,8 @@ fn continue_ccip_round(
 /// direct path (the forward walk may itself surface `OffchainLookup`, which
 /// then carries the claim); `Some(name)`, the forward check of `name` — the
 /// answer is its address record. Callers pass a claim only with a `Reverse`
-/// query.
+/// query. A Universal Resolver round's `(string name, …)` answer reads as a
+/// `name(bytes32)` answer does.
 fn decode_ccip_answer(
     caller: &dyn myotis_evm::EthCaller,
     query: &EnsQuery,
@@ -14204,6 +14221,10 @@ mod tests {
         fn chain_id(&self) -> u64 {
             1
         }
+        // The registry walk's continuation semantics.
+        fn universal_resolver(&self) -> Option<[u8; 20]> {
+            None
+        }
         fn eth_call(
             &self,
             target: [u8; 20],
@@ -14273,7 +14294,8 @@ mod tests {
         assert_eq!(out, None);
     }
 
-    /// An [`myotis_evm::EthCaller`] answering every call through one closure.
+    /// An [`myotis_evm::EthCaller`] answering every call through one closure,
+    /// resolving by the registry walk (no Universal Resolver).
     struct FnCaller<F>(F);
     impl<F> myotis_evm::EthCaller for FnCaller<F>
     where
@@ -14281,6 +14303,9 @@ mod tests {
     {
         fn chain_id(&self) -> u64 {
             1
+        }
+        fn universal_resolver(&self) -> Option<[u8; 20]> {
+            None
         }
         fn eth_call(
             &self,
@@ -14442,6 +14467,87 @@ mod tests {
             continue_ccip_round(&caller, &reverse, Some(claim), &forward_round).unwrap(),
             Some(EnsRecordValue::Name("x.cb.id".into()))
         );
+    }
+
+    /// An [`myotis_evm::EthCaller`] on mainnet as production resolves there:
+    /// through the pinned Universal Resolver.
+    struct UrCaller<F>(F);
+    impl<F> myotis_evm::EthCaller for UrCaller<F>
+    where
+        F: Fn([u8; 20], &[u8]) -> Result<Vec<u8>, myotis_evm::EvmError>,
+    {
+        fn chain_id(&self) -> u64 {
+            1
+        }
+        fn eth_call(
+            &self,
+            target: [u8; 20],
+            calldata: &[u8],
+        ) -> Result<Vec<u8>, myotis_evm::EvmError> {
+            (self.0)(target, calldata)
+        }
+    }
+
+    #[test]
+    fn ccip_a_universal_resolver_round_s_primary_name_is_still_forward_checked() {
+        // The round's sender, callback and data come from the host, so the
+        // Universal Resolver's `(string, address, address)` answer is checked
+        // here like any claim: through its own `resolve(name, addr(node))`.
+        const UR: [u8; 20] = [
+            0xee, 0xee, 0xee, 0xee, 0x14, 0xd7, 0x18, 0xc2, 0xb4, 0x7d, 0x99, 0x23, 0xde, 0xab,
+            0x13, 0x35, 0xe1, 0x44, 0xee, 0xee,
+        ];
+        const RESOLVE: [u8; 4] = [0x90, 0x61, 0xb9, 0x23];
+        let mut tuple = vec![0u8; 32];
+        tuple[31] = 0x60;
+        tuple.extend_from_slice(&addr_word([0x6c; 20]));
+        tuple.extend_from_slice(&addr_word([0x6c; 20]));
+        let mut len = vec![0u8; 32];
+        len[31] = 7;
+        tuple.extend_from_slice(&len);
+        tuple.extend_from_slice(b"x.cb.id");
+        tuple.extend_from_slice(&[0u8; 25]);
+        // `(bytes result, address resolver)` with `result` the address word.
+        let resolved = |a: [u8; 20]| {
+            let mut out = vec![0u8; 32];
+            out[31] = 0x40;
+            out.extend_from_slice(&addr_word([0x6c; 20]));
+            let mut len = vec![0u8; 32];
+            len[31] = 32;
+            out.extend_from_slice(&len);
+            out.extend_from_slice(&addr_word(a));
+            out
+        };
+        let round = CcipRound {
+            sender: UR,
+            callback_function: [0xef, 0x46, 0xc0, 0xb8],
+            response: vec![0xaa],
+            extra_data: vec![],
+            wrapped: false,
+        };
+        let queried = [0xd8; 20];
+        let reverse = EnsQuery::Reverse { address: queried };
+        for (forward, want) in [(queried, Some(EnsRecordValue::Name("x.cb.id".into()))), ([0xba; 20], None)] {
+            let (tuple, resolved) = (tuple.clone(), resolved(forward));
+            let caller = UrCaller(move |t: [u8; 20], cd: &[u8]| {
+                assert_eq!(t, UR, "only the Universal Resolver runs");
+                Ok(if cd[..4] == RESOLVE { resolved.clone() } else { tuple.clone() })
+            });
+            assert_eq!(continue_ccip_round(&caller, &reverse, None, &round).unwrap(), want, "{forward:?}");
+        }
+    }
+
+    #[test]
+    fn ccip_a_universal_resolver_round_is_refused_until_the_host_runs_its_batch() {
+        const UR: [u8; 20] = [
+            0xee, 0xee, 0xee, 0xee, 0x14, 0xd7, 0x18, 0xc2, 0xb4, 0x7d, 0x99, 0x23, 0xde, 0xab,
+            0x13, 0x35, 0xe1, 0x44, 0xee, 0xee,
+        ];
+        let caller = UrCaller(|_: [u8; 20], _: &[u8]| -> Result<Vec<u8>, myotis_evm::EvmError> {
+            panic!("nothing runs for a refused round")
+        });
+        assert!(ccip_sender_refusal(&caller, UR).is_some());
+        assert_eq!(ccip_sender_refusal(&caller, [0x6c; 20]), None);
     }
 
     #[test]

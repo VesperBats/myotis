@@ -273,8 +273,17 @@ never a trust anchor; it's a data carrier whose output passes back through the v
 
 ### 7.2 Resolution (architectural choice worth keeping)
 
-Despite pinning a UniversalResolver address, forward resolution does resolver **discovery itself**
-over SNAP and calls the resolver **directly** (no third-party CCIP relay in the trust path):
+**Changed 2026-12-17 (owner's decision):** on mainnet and Sepolia, resolution goes through the
+pinned UniversalResolver (`resolve(dnsName, recordCall)`, `reverse(address, 60)`), so ENS's own
+contract decides how a name finds its resolver; what stays is **no third-party CCIP relay in the
+trust path**: the UniversalResolver's batch-gateway round (ENSIP-21) is run by the host itself,
+never by the hosted gateway (part 2 of `feature/ens-universal-resolver`; the Rust engine is part 1,
+and until part 2 an off-chain name through it is an error). Below is the registry walk, which the
+Java engine runs until part 2 and both engines keep for Genome's `.gno` names (no
+UniversalResolver on Gnosis):
+
+Forward resolution by the walk does resolver **discovery itself** over SNAP and calls the
+resolver **directly**:
 
 1. **Discover resolver** (ENSIP-10 walk): try `registry.resolver(namehash(suffix))` for the exact
    name, then each parent suffix, until non-zero. Cache per `(registry, name)` for 5 min.

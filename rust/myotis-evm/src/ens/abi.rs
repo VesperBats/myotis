@@ -121,6 +121,18 @@ pub fn encode_call_bytes32_bytes4(signature: &str, node: &[u8; 32], id: [u8; 4])
     out
 }
 
+/// `signature(bytes b, uint256 v)`: the Universal Resolver's `reverse(bytes,uint256)`.
+pub fn encode_call_bytes_u64(signature: &str, b: &[u8], v: u64) -> Vec<u8> {
+    let mut out = selector(signature).to_vec();
+    out.extend_from_slice(&word(64));
+    out.extend_from_slice(&word(v));
+    out.extend_from_slice(&word(b.len() as u64));
+    out.extend_from_slice(b);
+    let pad = (32 - (b.len() % 32)) % 32;
+    out.extend(std::iter::repeat_n(0u8, pad));
+    out
+}
+
 /// Head-tail encoding of N dynamic `bytes` args: N offset words, then each arg as
 /// `length ‖ data ‖ zero-pad-to-32`.
 fn encode_bytes_args(args: &[&[u8]]) -> Vec<u8> {
