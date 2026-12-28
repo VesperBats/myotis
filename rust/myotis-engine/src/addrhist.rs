@@ -32,7 +32,7 @@ fn build_refusal() -> Option<&'static str> {
 }
 
 /// Whether Tor routing is on (the reader would bypass it).
-fn tor_on() -> bool {
+pub(crate) fn tor_on() -> bool {
     #[cfg(feature = "tor")]
     {
         myotis_net::el::tor::is_enabled()
@@ -977,8 +977,9 @@ mod verified {
 mod reader {
     //! The embedded node and the lookup through it.
     use super::{Config, Network, Read};
+    use crate::swarmnode::{self, StartError};
     use myotis_addr1::client::{Index, ReadError};
-    use myotis_swarm::{SwarmConfig, SwarmNode};
+    use myotis_swarm::SwarmNode;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -989,15 +990,11 @@ mod reader {
         Retry(String),
     }
 
-    struct Running {
-        network: Network,
-        node: Arc<SwarmNode>,
-        started: Instant,
-        /// The newest head update found per (chain, importer): where the next probe starts.
-        hints: std::collections::HashMap<(u64, [u8; 20]), u64>,
-    }
+    /// The newest head update found per (chain, importer), where the next probe starts,
+    /// and the start of the node they were found through: they end with that node.
+    type Hints = (Option<Instant>, std::collections::HashMap<(u64, [u8; 20]), u64>);
 
-    static NODE: Mutex<Option<Running>> = Mutex::new(None);
+    static HINTS: Mutex<Option<Hints>> = Mutex::new(None);
 
     /// How long after its start a node may answer "no usable peers" and be asked again.
     const STARTUP_WAIT: Duration = Duration::from_secs(20);
@@ -1046,55 +1043,27 @@ mod reader {
         }
     }
 
-    /// Stop the node, if one runs: it shuts down when the last read holding it lets go.
+    /// Stop the engine's Swarm node, if one runs (`swarmnode::stop`).
     pub fn stop() {
-        if let Ok(mut slot) = NODE.lock() {
-            if let Some(running) = slot.take() {
-                // At once, also for reads still holding the node: no Swarm request may
-                // outlive the switch (the node does not route through Tor).
-                running.node.stop();
-                tracing::info!("addr1: Swarm reader stopped");
-            }
-        }
+        swarmnode::stop();
     }
 
-    /// The node for `network`, started (or restarted for another network) on first use.
+    /// The engine's node for `network` (`swarmnode::node`), with this reader's words for
+    /// why there is none.
     fn node(network: &Network) -> Result<(Arc<SwarmNode>, Instant), Failure> {
-        let mut slot = NODE.lock().map_err(|_| Failure::Retry("Swarm reader lock poisoned".into()))?;
-        // Checked again under the lock: Tor turned on between the caller's check and here
-        // (its stop() found no node) must not see one started now.
-        if super::tor_on() {
-            return Err(Failure::Refused(
-                "the address history is not available while Tor routing is on".to_string(),
-            ));
-        }
-        if slot.as_ref().map(|r| &r.network) != Some(network) {
-            let cfg = match network {
-                Network::Mainnet => SwarmConfig::mainnet(),
-                Network::Dev { network_id, bootnodes } => {
-                    let addrs = bootnodes
-                        .iter()
-                        .map(|b| b.parse().map_err(|_| Failure::Refused(format!("invalid bootnode multiaddr '{b}'"))))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    SwarmConfig::dev(*network_id, addrs)
-                }
-            };
-            let node = SwarmNode::start(cfg).map_err(|e| Failure::Retry(format!("Swarm reader did not start: {e}")))?;
-            *slot = Some(Running {
-                network: network.clone(),
-                node: Arc::new(node),
-                started: Instant::now(),
-                hints: Default::default(),
-            });
-        }
-        let running = slot.as_ref().expect("set above");
-        Ok((Arc::clone(&running.node), running.started))
+        swarmnode::node(network).map_err(|e| match e {
+            StartError::Tor => {
+                Failure::Refused("the address history is not available while Tor routing is on".to_string())
+            }
+            StartError::Refused(msg) => Failure::Refused(msg),
+            StartError::Retry(msg) => Failure::Retry(msg),
+        })
     }
 
-    /// Whether a node runs (is held here).
+    /// Whether a node runs.
     #[cfg(test)]
     pub fn running() -> bool {
-        NODE.lock().map(|s| s.is_some()).unwrap_or(false)
+        swarmnode::running()
     }
 
     /// Start the node for `network` without reading anything.
@@ -1103,15 +1072,24 @@ mod reader {
         node(network).map(|(n, _)| n).unwrap_or_else(|_| panic!("the node did not start"))
     }
 
-    fn hint(chain_id: u64, importer: [u8; 20]) -> u64 {
-        NODE.lock().ok().and_then(|s| s.as_ref().and_then(|r| r.hints.get(&(chain_id, importer)).copied())).unwrap_or(0)
+    /// The hint for a read through the node that started at `started`: none from a node
+    /// before it.
+    fn hint(started: Instant, chain_id: u64, importer: [u8; 20]) -> u64 {
+        let hints = HINTS.lock().ok();
+        match hints.as_deref() {
+            Some(Some((Some(of), map))) if *of == started => map.get(&(chain_id, importer)).copied().unwrap_or(0),
+            _ => 0,
+        }
     }
 
-    fn remember(chain_id: u64, importer: [u8; 20], n: u64) {
-        if let Ok(mut s) = NODE.lock() {
-            if let Some(r) = s.as_mut() {
-                r.hints.insert((chain_id, importer), n);
+    fn remember(started: Instant, chain_id: u64, importer: [u8; 20], n: u64) {
+        if let Ok(mut hints) = HINTS.lock() {
+            let (of, map) = hints.get_or_insert_with(Default::default);
+            if *of != Some(started) {
+                *of = Some(started);
+                map.clear();
             }
+            map.insert((chain_id, importer), n);
         }
     }
 
@@ -1141,7 +1119,7 @@ mod reader {
     ) -> Result<Read, Failure> {
         let (node, started) = node(&cfg.network)?;
         let floor = opts.cursor.map(|c| c.head_update).unwrap_or(0);
-        let start = hint(chain_id, importer).max(floor);
+        let start = hint(started, chain_id, importer).max(floor);
         let before = opts.before();
         let (limit, filter) = (opts.limit, opts.filter());
         let read = rt.block_on(async {
@@ -1179,7 +1157,7 @@ mod reader {
                 read.head_update
             )));
         }
-        remember(chain_id, importer, read.head_update);
+        remember(started, chain_id, importer, read.head_update);
         Ok(read)
     }
 
