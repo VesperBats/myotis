@@ -35,14 +35,19 @@ pub enum FetchError {
     NotDelivered,
     /// The node has no usable peers yet (its first seconds): worth asking again shortly.
     NotReady(String),
-    /// The node was stopped (Tor routing turned on, the chains went idle).
+    /// The node was stopped (Tor routing turned on, the chains went idle, or it was
+    /// replaced by a node for another network).
     Stopped,
-    /// The read took longer than the node's own chunk timeout.
+    /// The read took longer than the node's own chunk timeout, or than the deadline a file
+    /// read was given.
     Timeout,
     /// The node failed in another way.
     Failed(String),
     /// A chunk was delivered and is not what was asked for. For a SOC: whoever stored it
-    /// under that address, it is not the owner's record.
+    /// under that address, it is not the owner's record. A peer on the way cannot cause
+    /// this by padding an honest chunk ([`canonical`]); it can by delivering other bytes
+    /// where the node does not check them itself, so this alone is never grounds to refuse
+    /// a publisher for good.
     Invalid(String),
     /// The file is larger than the caller allows (or than this platform can hold): nothing
     /// below its root was fetched. About the caller's limit, not a fault in the data.
@@ -74,6 +79,50 @@ impl From<SwarmError> for FetchError {
     }
 }
 
+/// The largest file read, whatever a caller allows: far above any file of the datasets, and
+/// far below where the tree's arithmetic or a phone's memory ends. A tree need not hold
+/// distinct chunks (one block repeated is a chunk per level), so the size a root states
+/// costs its publisher nothing.
+pub const MAX_FILE_SPAN: u64 = 256 << 20;
+
+/// A chunk in wire form, `head ‖ span(8, LE) ‖ payload`, with the payload as the length its
+/// span commits to. A chunk's address commits to its payload zero-padded to 4096 bytes, not
+/// to the payload's length, and the node takes a delivery on that hash alone: a peer on the
+/// way can append zeros to a chunk, or strip its trailing ones, without changing the
+/// address. So zeros beyond the committed length are dropped and missing ones put back
+/// before the checks, which compare lengths. Then only the chunk's author can make a chunk
+/// read as invalid, never a peer (as `myotis_addr1::swarm::verify_cac` does it; the review
+/// of #903). Bytes other than zero beyond the committed length are the author's, and stay
+/// for the checks to refuse.
+fn canonical(wire: &[u8], head: usize) -> Result<Vec<u8>, FetchError> {
+    const CHUNK: usize = 4096;
+    let Some(rest) = wire.get(head..).filter(|rest| rest.len() >= 8 && rest.len() <= 8 + CHUNK) else {
+        return Err(FetchError::Invalid(format!("a chunk of {} bytes", wire.len())));
+    };
+    let span = u64::from_le_bytes(rest[..8].try_into().expect("8 bytes"));
+    let committed = if span <= CHUNK as u64 {
+        span as usize
+    } else if head == 0 {
+        // An intermediate chunk: one reference per child.
+        file::child_count(span).saturating_mul(32).min(CHUNK)
+    } else {
+        // A single-owner chunk holds one chunk's payload: the checks refuse this span.
+        return Ok(wire.to_vec());
+    };
+    let payload = &rest[8..];
+    let mut out = wire[..head + 8].to_vec();
+    if payload.len() > committed {
+        if payload[committed..].iter().any(|b| *b != 0) {
+            return Ok(wire.to_vec());
+        }
+        out.extend_from_slice(&payload[..committed]);
+    } else {
+        out.extend_from_slice(payload);
+        out.resize(head + 8 + committed, 0);
+    }
+    Ok(out)
+}
+
 /// Chunks of a file fetched at a time. A reader's node keeps 24 peers
 /// (`myotis_swarm::READER_PEERS`); more requests at once only queue behind them.
 const PARALLEL: usize = 16;
@@ -101,6 +150,8 @@ impl<S: RawChunks> Fetcher<S> {
     pub async fn soc(&self, owner: &Address, identifier: &B256, expect_missing: bool) -> Result<Vec<u8>, FetchError> {
         let address = soc::soc_address(identifier, owner);
         let raw = self.source.raw(address.0, expect_missing).await?.ok_or(FetchError::NotDelivered)?;
+        // `identifier ‖ signature ‖ span ‖ payload`: the payload as the span commits to it.
+        let raw = canonical(&raw, soc::ID_LEN + soc::SIG_LEN)?;
         soc::verify(&raw, &address, owner).map_err(|e| FetchError::Invalid(format!("{e:#}")))
     }
 
@@ -108,11 +159,12 @@ impl<S: RawChunks> Fetcher<S> {
     /// address, and its span is `expected` where the caller knows it (from its parent).
     pub async fn chunk(&self, address: &B256, expected: Option<u64>) -> Result<(u64, Vec<u8>), FetchError> {
         let raw = self.source.raw(address.0, false).await?.ok_or(FetchError::NotDelivered)?;
+        let raw = canonical(&raw, 0)?;
         file::checked_chunk(&raw, address, expected).map_err(|e| FetchError::Invalid(format!("{e:#}")))
     }
 
-    /// The file at `reference`, joined from its chunk tree, at most `max_len` bytes and read
-    /// by `deadline`: a larger one is refused at its root chunk, before anything below it is
+    /// The file at `reference`, joined from its chunk tree, at most `max_len` bytes (and
+    /// never more than [`MAX_FILE_SPAN`]) and read by `deadline`: a larger one is refused at its root chunk, before anything below it is
     /// fetched. Plain trees only (no erasure coding, no encryption), which is how the
     /// datasets are uploaded. A file costs one request per chunk, so at most about
     /// `max_len / 4096` and the few above them, [`PARALLEL`] at a time; the bytes are held
@@ -124,6 +176,7 @@ impl<S: RawChunks> Fetcher<S> {
 
     async fn join(&self, reference: &B256, max_len: u64) -> Result<Vec<u8>, FetchError> {
         const LEAF: u64 = 4096;
+        let max_len = max_len.min(MAX_FILE_SPAN);
         let (span, payload) = self.chunk(reference, None).await?;
         if span > max_len {
             return Err(FetchError::TooLarge { span, max_len });
@@ -170,14 +223,16 @@ impl<S: RawChunks> Fetcher<S> {
                 let (i, read) = joined.map_err(|e| FetchError::Failed(format!("chunk read ended: {e}")))?;
                 fetched[i] = Some(read?);
             }
+            // One kept chunk per leaf slot and one read per child slot, by construction.
             let (mut kept, mut fetched) = (kept.into_iter(), fetched.into_iter());
             level = slots
                 .iter()
                 .map(|slot| match slot {
-                    None => kept.next().expect("one kept chunk per leaf slot"),
-                    Some(_) => fetched.next().flatten().expect("every child of the level was read"),
+                    None => kept.next(),
+                    Some(_) => fetched.next().flatten(),
                 })
-                .collect();
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| FetchError::Failed("a chunk of the file's tree was not read".into()))?;
         }
         let mut out = Vec::with_capacity(len);
         for (_, payload) in level {
@@ -336,20 +391,84 @@ pub(crate) mod tests {
         // A full leaf where a short one belongs: more bytes than the root's span.
         let e = read(parent(&store, 4096 + 100, &[full, full])).unwrap_err();
         assert!(matches!(e, FetchError::Invalid(_)), "{e:?}");
-        // One reference too many, and one too few, for the span.
-        for children in [&[full, short, short][..], &[full][..]] {
-            let e = read(parent(&store, 4096 + 100, children)).unwrap_err();
-            assert!(matches!(e, FetchError::Invalid(_)), "{e:?}");
-        }
-        // A reference cut short.
-        let mut cut = [full.0.to_vec(), short.0[..31].to_vec()].concat();
+        // One reference too many for the span.
+        let e = read(parent(&store, 4096 + 100, &[full, short, short])).unwrap_err();
+        assert!(matches!(e, FetchError::Invalid(_)), "{e:?}");
+        // One too few commits to the same chunk as a zero reference in its place (the
+        // padding), which names no chunk.
+        assert_eq!(read(parent(&store, 4096 + 100, &[full])).unwrap_err(), FetchError::NotDelivered);
+        // A reference cut short commits to the same chunk as one that ends in a zero byte
+        // (the padding): it reads as that reference, which names no chunk here.
+        let cut = [full.0.to_vec(), short.0[..31].to_vec()].concat();
         let address = myotis_swarm_reader::bmt::cac_address(4196, &cut);
         store.chunks.lock().unwrap().insert(address.0, file::chunk_wire(4196, &cut));
-        assert!(matches!(read(address).unwrap_err(), FetchError::Invalid(_)));
-        cut.clear();
+        assert_eq!(read(address).unwrap_err(), FetchError::NotDelivered);
         // A chunk's own span checked against the caller's word.
         let e = rt().block_on(Fetcher::new(Arc::clone(&store)).chunk(&full, Some(4097))).unwrap_err();
         assert!(matches!(e, FetchError::Invalid(_)), "{e:?}");
+    }
+
+    #[test]
+    fn zeros_a_peer_added_or_stripped_do_not_fail_an_honest_chunk() {
+        // A leaf that ends in zeros, as the last leaf of a file; a short leaf; a root over
+        // two leaves.
+        let mut data = bytes(4096 + 900);
+        data[4096 + 700..].fill(0);
+        let (store, reference) = stored(&data);
+        let last = file::file_reference(&data[4096..]);
+        let read = |store: &Arc<Store>| rt().block_on(Fetcher::new(Arc::clone(store)).file(&reference, u64::MAX, soon()));
+        let wire_of = |a: &B256| store.chunks.lock().unwrap().get(&a.0).cloned().unwrap();
+        let set = |a: &B256, wire: Vec<u8>| {
+            store.chunks.lock().unwrap().insert(a.0, wire);
+        };
+        let (leaf, root) = (wire_of(&last), wire_of(&reference));
+        // Zeros appended to the leaf, up to a full chunk; its trailing zeros stripped.
+        for padded in [[leaf.clone(), vec![0; 1]].concat(), [leaf.clone(), vec![0; 4096 - 900]].concat(), leaf[..8 + 700].to_vec()] {
+            set(&last, padded);
+            assert!(read(&store).unwrap() == data);
+        }
+        set(&last, leaf.clone());
+        // 32 zeros appended to the intermediate chunk.
+        set(&reference, [root.clone(), vec![0; 32]].concat());
+        assert!(read(&store).unwrap() == data);
+        set(&reference, root);
+        // A byte that is not zero beyond the span is not padding: refused.
+        set(&last, [leaf, vec![1]].concat());
+        assert!(matches!(read(&store).unwrap_err(), FetchError::Invalid(_)));
+
+        // A single-owner chunk with zeros after its payload, and with its own trailing
+        // zeros stripped.
+        let key = myotis_core::nodekey::NodeKey::from_secret_bytes(&[7; 32]).unwrap();
+        let identifier = keccak256(b"record");
+        let (owner, wire) = signed_soc(&key, &identifier, b"payload\0\0");
+        let address = soc::soc_address(&identifier, &owner);
+        let socs = Arc::new(Store::default());
+        for padded in [[wire.clone(), vec![0; 5]].concat(), wire[..wire.len() - 2].to_vec()] {
+            socs.chunks.lock().unwrap().insert(address.0, padded);
+            let got = rt().block_on(Fetcher::new(Arc::clone(&socs)).soc(&owner, &identifier, false)).unwrap();
+            assert_eq!(got, b"payload\0\0");
+        }
+        // Too short to be a chunk at all.
+        socs.chunks.lock().unwrap().insert(address.0, wire[..100].to_vec());
+        assert!(matches!(rt().block_on(Fetcher::new(socs).soc(&owner, &identifier, false)).unwrap_err(), FetchError::Invalid(_)));
+    }
+
+    #[test]
+    fn no_file_is_read_beyond_the_ceiling_whatever_the_caller_allows() {
+        // A root that states a span above the ceiling, over one repeated child.
+        let store = Arc::new(Store::default());
+        let block = leaf(&store, &bytes(4096));
+        let children = |span: u64| vec![block; file::child_count(span)];
+        let root = parent(&store, MAX_FILE_SPAN + 1, &children(MAX_FILE_SPAN + 1));
+        let e = rt().block_on(Fetcher::new(Arc::clone(&store)).file(&root, u64::MAX, soon())).unwrap_err();
+        assert_eq!(e, FetchError::TooLarge { span: MAX_FILE_SPAN + 1, max_len: MAX_FILE_SPAN });
+        assert_eq!(store.asked.lock().unwrap().len(), 1);
+        // Any span at all gets as far as that answer.
+        let root = parent(&store, u64::MAX, &children(u64::MAX));
+        assert!(matches!(
+            rt().block_on(Fetcher::new(store).file(&root, u64::MAX, soon())).unwrap_err(),
+            FetchError::TooLarge { .. }
+        ));
     }
 
     #[test]

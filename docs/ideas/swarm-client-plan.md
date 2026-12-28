@@ -96,6 +96,10 @@ than addr1 stay off unless the host turns them on.
 - The EVM's oracle is synchronous and a cold state1 read is 55 to 105 chunks, so a
   read needs a tight overall deadline and parallel fetches, or the fallback comes too
   late.
+- A read dropped at its deadline ends the engine's tasks, but the node goes on with
+  every lookup it was sent (nothing cancels one whose answer is no longer awaited): up
+  to 16 per file read. With tight deadlines in front of the EVM's oracle, abandoned
+  lookups can pile up in the node; part 3 has to bound or cancel them.
 - The node does not route through Tor, and iOS has no node: both read p2p only, and
   silently so (not the `-32602` the address history gives there).
 - The postage batches run out between 2027-01-18 and 2027-02-07: missing data must
