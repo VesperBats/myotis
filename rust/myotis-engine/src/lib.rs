@@ -24,6 +24,8 @@ mod swarmcatalog;
 mod swarmnode;
 #[cfg(feature = "swarm")]
 mod swarmstate;
+#[cfg(feature = "swarm")]
+mod swarmlc;
 pub mod capi;
 pub mod catalog;
 mod eljson;
