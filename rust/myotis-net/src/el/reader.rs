@@ -6357,7 +6357,7 @@ impl ElReader {
         anchor: ReadAnchor,
         address: [u8; 20],
     ) -> Result<VerifiedAccount, String> {
-        self.get_account_following(anchor, address, crate::el::activity::FOLLOW_MAX_LAG, None).await
+        self.get_account_following(anchor, address, crate::el::activity::FOLLOW_MAX_LAG, None, true).await
     }
 
     /// [`Self::get_account`] for a read the caller pinned to block `pin`
@@ -6370,24 +6370,30 @@ impl ElReader {
         address: [u8; 20],
         pin: Option<u64>,
     ) -> Result<VerifiedAccount, String> {
-        self.get_account_following(anchor, address, crate::el::activity::FOLLOW_MAX_LAG, pin).await
+        self.get_account_following(anchor, address, crate::el::activity::FOLLOW_MAX_LAG, pin, true).await
     }
 
     /// [`Self::get_account`], answering a followed account only at a block at
-    /// most `max_lag` below the head and not below `not_below`.
+    /// most `max_lag` below the head and not below `not_below`. `ask_source`:
+    /// whether the installed state source is asked before a proof is fetched. It
+    /// may take its own budget before it says it cannot answer, which the peers
+    /// then wait behind: a read with a deadline as short as that budget does not
+    /// ask it.
     async fn get_account_following(
         &self,
         anchor: ReadAnchor,
         address: [u8; 20],
         max_lag: u64,
         not_below: Option<u64>,
+        ask_source: bool,
     ) -> Result<VerifiedAccount, String> {
         if anchor == ReadAnchor::Head {
             if let Some(followed) = self.followed_account(address, max_lag, not_below) {
                 return Ok(followed);
             }
         }
-        if let Some(sourced) = self.sourced_account(anchor, address).await {
+        let sourced = if ask_source { self.sourced_account(anchor, address).await } else { None };
+        if let Some(sourced) = sourced {
             if anchor == ReadAnchor::Head {
                 self.seed_followed(&sourced);
             }
@@ -6488,6 +6494,14 @@ impl ElReader {
         let (number, root, timestamp, slot, bls_verified, hash) = match anchor {
             ReadAnchor::Head => {
                 let (number, root, timestamp) = self.anchor.optimistic_execution()?;
+                // For the latest data, a source's block older than this is stale, and
+                // the peers answer (`.claude/agent/data-sources.md`, *Stale*). The
+                // block is the anchor's here, the same whoever answers, so this only
+                // decides who is asked; a head without a timestamp counts as stale.
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                if timestamp == 0 || now.saturating_sub(timestamp) > crate::el::statesource::STALE_AFTER_SECS {
+                    return None;
+                }
                 let attested = self.anchor.find_state_root(&root)?;
                 (number, root, timestamp, attested.slot as i64, attested.bls_verified, self.proven_block_hash(number, &root))
             }
@@ -10155,7 +10169,9 @@ impl ElReader {
                 // own state root.
                 .request_with_budget(
                     send_check::DETACHED_READ_BUDGET,
-                    reader.get_account_following(ReadAnchor::Head, from, 0, None),
+                    // Not from the state source: this read has two seconds in all, and a
+                    // source that tries and does not answer would leave the peers none.
+                    reader.get_account_following(ReadAnchor::Head, from, 0, None, false),
                 )
                 .await
         });
@@ -20250,6 +20266,10 @@ mod pre_broadcast_tests {
         other.set_state_source(stale.clone());
         assert!(other.get_account(ReadAnchor::Head, a).await.is_err());
         assert_eq!(stale.asked.lock().unwrap().len(), 1);
+        // The pre-broadcast check's read (two seconds in all) does not ask it.
+        let before = source.asked.lock().unwrap().len();
+        let _ = reader.get_account_following(ReadAnchor::Head, a, 0, None, false).await;
+        assert_eq!(source.asked.lock().unwrap().len(), before, "the pre-broadcast read asked the source");
         // An anchor that does not follow the network (restored, catching up): the
         // source is not asked at all, whatever it holds.
         reader.anchor.set_finality_current(false);
@@ -20303,7 +20323,7 @@ mod pre_broadcast_tests {
         assert_eq!(lagging.verify_method, Some(VERIFY_BLOCK_ACCESS_LIST));
         assert!(reader.followed_account(a, 0, None).is_none());
         assert!(reader.followed_account(a, 2, Some(100)).is_none());
-        let pinned = reader.get_account_following(ReadAnchor::Head, a, 2, Some(100)).await;
+        let pinned = reader.get_account_following(ReadAnchor::Head, a, 2, Some(100), true).await;
         assert!(pinned.is_err() || pinned.unwrap().verify_method != Some(VERIFY_BLOCK_ACCESS_LIST));
         // Only the lagging answer was served (and counted); the pinned read was not.
         assert_eq!(reader.activity_bal_stats.lock().unwrap().answered, 1);

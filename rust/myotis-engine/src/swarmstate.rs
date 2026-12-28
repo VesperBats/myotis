@@ -101,6 +101,12 @@ struct Inner<S: RawChunks> {
     now: Box<dyn Fn() -> u64 + Send + Sync>,
     on: AtomicBool,
     catalogs: Mutex<Catalogs>,
+    /// When the catalog feed was last tried, unix seconds: the try itself is the reader
+    /// crate's to count, on the copy a refresh runs on, and is not merged back.
+    catalog_tried: Mutex<Option<u64>>,
+    /// Counts the installs: only the keeper of the newest one says the node is no longer
+    /// wanted.
+    installs: std::sync::atomic::AtomicU64,
     records: Mutex<Records>,
     /// Signalled when a fetch ends, either way.
     landed: Notify,
@@ -134,6 +140,8 @@ impl<S: RawChunks> SwarmState<S> {
             now,
             on: AtomicBool::new(false),
             catalogs: Mutex::new(catalogs),
+            catalog_tried: Mutex::new(None),
+            installs: std::sync::atomic::AtomicU64::new(0),
             records: Mutex::default(),
             landed: Notify::new(),
             permits: Arc::new(Semaphore::new(PERMITS)),
@@ -455,6 +463,7 @@ pub fn install(reader: &Arc<myotis_net::el::reader::ElReader>, rt: &tokio::runti
         SwarmState::new(Fetcher::new(Arc::new(EngineNode)), Slots::MAINNET, catalogs)
     });
     state.set_on(true);
+    let install = state.0.installs.fetch_add(1, Ordering::SeqCst) + 1;
     crate::swarmnode::set_wanted(crate::swarmnode::Reader::State, true);
     reader.set_state_source(Arc::new(state.clone()));
     tracing::info!("state1: accounts are read from Swarm first (MYOTIS_SWARM_STATE)");
@@ -470,10 +479,27 @@ pub fn install(reader: &Arc<myotis_net::el::reader::ElReader>, rt: &tokio::runti
             }
             tokio::time::sleep(KEEPER_TICK).await;
         }
-        // The state reader no longer wants the node: it stops if the history does not
-        // either. (A second mainnet handle's install says it is wanted again.)
-        crate::swarmnode::set_wanted(crate::swarmnode::Reader::State, false);
+        // The state reader no longer wants the node, which stops if the history does not
+        // either. Unless a newer install came meanwhile (a resume within this keeper's
+        // sleep): its node is not this keeper's to stop, and it still wants one.
+        if state.0.installs.load(Ordering::SeqCst) == install {
+            crate::swarmnode::set_wanted(crate::swarmnode::Reader::State, false);
+        }
     });
+}
+
+impl<S: RawChunks> SwarmState<S> {
+    /// Whether the catalog feed is to be read at `now`: when the reader crate says so
+    /// ([`Catalogs::due`]), and never within an hour of the last try, also one that failed
+    /// (a read that ends without a catalog moves nothing the crate's own rule looks at
+    /// here, since the try is counted on the copy the read ran on).
+    fn catalog_due(&self, now: u64) -> bool {
+        let tried = self.0.catalog_tried.lock().ok().and_then(|t| *t);
+        if tried.is_some_and(|t| t <= now && now - t < myotis_swarm_reader::catalog::HOURLY) {
+            return false;
+        }
+        self.0.catalogs.lock().is_ok_and(|c| c.due(now, false))
+    }
 }
 
 impl SwarmState<EngineNode> {
@@ -496,13 +522,17 @@ impl SwarmState<EngineNode> {
             return;
         }
         let now = (self.0.now)();
-        // The read runs on a copy: no lock is held across it, and reads go on meanwhile.
-        let Some(mut catalogs) = self.0.catalogs.lock().ok().filter(|c| c.due(now, false)).map(|c| c.clone()) else {
+        if !self.catalog_due(now) {
             return;
-        };
+        }
+        // The read runs on a copy: no lock is held across it, and reads go on meanwhile.
+        let Some(mut catalogs) = self.0.catalogs.lock().ok().map(|c| c.clone()) else { return };
         let did = crate::swarmcatalog::refresh(&mut catalogs, &self.0.fetch, now, CATALOG_READ).await;
         if did != crate::swarmcatalog::Refreshed::Asked {
             return;
+        }
+        if let Ok(mut tried) = self.0.catalog_tried.lock() {
+            *tried = Some(now);
         }
         if let Some(dir) = dir {
             if let Err(e) = crate::swarmcatalog::save(dir, &catalogs) {
@@ -784,6 +814,24 @@ mod tests {
             drop(held);
             assert!(good.account_at(w.roots[1], S + 1, key_of(0)).await.is_some());
         });
+    }
+
+    #[test]
+    fn a_catalog_read_that_failed_is_not_tried_again_within_the_hour() {
+        let w = world(1);
+        // The default feed, which this store does not hold: every read of it ends absent.
+        let state = SwarmState::with_clock(Fetcher::new(Arc::clone(&w.store)), Slots::MAINNET, Catalogs::new(Source::default(), []), Box::new(|| NOW));
+        assert!(state.catalog_due(NOW), "a feed never read is due");
+        rt().block_on(async {
+            let mut copy = state.0.catalogs.lock().unwrap().clone();
+            let did = crate::swarmcatalog::refresh(&mut copy, &state.0.fetch, NOW, Duration::from_secs(5)).await;
+            assert_eq!(did, crate::swarmcatalog::Refreshed::Asked);
+        });
+        // As the keeper does after a read that asked the feed.
+        *state.0.catalog_tried.lock().unwrap() = Some(NOW);
+        assert!(!state.catalog_due(NOW + 30), "tried again at the next keeper tick");
+        assert!(!state.catalog_due(NOW + 3599));
+        assert!(state.catalog_due(NOW + 3600));
     }
 
     /// Live, on Swarm mainnet: accounts read from state1 at the newest block its `ready`

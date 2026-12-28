@@ -324,7 +324,11 @@ impl History {
     }
 }
 
-pub fn read_in(records: &HashMap<B256, Vec<u8>>, root: B256, key: &B256) -> Result<Option<Account>> {
+pub fn read_in(
+    records: &HashMap<B256, Vec<u8>>,
+    root: B256,
+    key: &B256,
+) -> Result<Option<Account>> {
     let mut fetch = |id: B256| {
         records
             .get(&id)
@@ -334,4 +338,3 @@ pub fn read_in(records: &HashMap<B256, Vec<u8>>, root: B256, key: &B256) -> Resu
     let v = OpenVersion::open(CHAIN, root, &mut fetch)?;
     v.account(key, &mut fetch)
 }
-

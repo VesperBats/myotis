@@ -19,8 +19,10 @@ otherwise the p2p path answers for the same state root:
 - the read ends within its budget.
 
 So the source never chooses the block: `latest` is the same block whoever answers,
-and cannot go back. The 60-second rule needs nothing here; it matters once Swarm
-supplies the head (parts 5 and 7). Mainnet only. Off unless switched on
+and cannot go back. The 60-second rule is applied all the same, to head reads: a head
+whose own timestamp is more than 60 s old is not asked of Swarm (`STALE_AFTER_SECS`),
+which is also where a host's shorter limit lands with part 7. The pre-broadcast
+check's read, which has two seconds in all, never asks Swarm. Mainnet only. Off unless switched on
 (`MYOTIS_SWARM_STATE=on` until the API of part 7).
 
 ## What "verified" means
@@ -91,6 +93,8 @@ in `E/eljson.rs`; `rust/myotis-rpcd/src/rpc/tests.rs`;
 `RustVerifiedReadJsonTest.java`.
 
 ## Budgets and the node
+
+(As built for accounts; where this section and the code differ, the code is newer.)
 
 - A read's budget: 2 s, below the peers' hedge delay (3 s), then the p2p path
   unchanged. In the EVM's oracle, the first miss or timeout of a call switches
@@ -173,3 +177,10 @@ About 92 records per account. What it shows:
 - The cost of the node's start on Android.
 - The postage batches end between 2027-01-18 and 2027-02-07: every miss stays a
   silent fall to p2p.
+- Lookups a read left behind hold their permits until the node gives up (60 s), so a
+  burst of cold reads can leave none for about a minute.
+- The `ready` record is probed only by a read that misses, never by the keeper: with a
+  publisher one block ahead of the head, a client that reads once per block is answered
+  from Swarm at most every second time. A probe per slot in the keeper would remove that.
+- The decoders of `ethswarm-format` now run in the engine on bytes a publisher wrote,
+  under `panic = "abort"`: the audit of part 8 covers them as well as the node.

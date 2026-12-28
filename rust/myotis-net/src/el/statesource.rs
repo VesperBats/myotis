@@ -22,6 +22,12 @@ pub use super::activity::AccountValues;
 /// attested state root from the state dataset on Swarm, not proven by a peer's proof.
 pub const VERIFY_SWARM_STATE: &str = "swarmState";
 
+/// For a read of the latest state, a source's newest block older than this, by the
+/// block's own timestamp, is stale: the peers are asked (the owner's decision of
+/// 2026-12-26, `.claude/agent/data-sources.md`). A host may set a shorter limit, never a
+/// longer one; until the engine's API carries that setting, this is the limit.
+pub const STALE_AFTER_SECS: u64 = 60;
+
 /// An answer, or `None`: not available from this source, ask the peers.
 pub type Answer<T> = Pin<Box<dyn Future<Output = Option<T>> + Send>>;
 
