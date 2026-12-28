@@ -9352,6 +9352,9 @@ impl ElReader {
     /// Also keeps the follower running while the list is non-empty: a tick
     /// that saw the list empty can exit just as a push refills it, and the
     /// host's polls are what bring it back.
+    ///
+    /// `None` too while the head's proven timestamp is unknown: the report's
+    /// `bals` would be a guess, and a host acts on a false (#974).
     pub fn activity_report(self: &Arc<Self>, after: u64) -> Option<crate::el::activity::ActivityReport> {
         let (head, head_hash) = self.anchored_head().ok()?;
         let is_ancestor = |number: u64, hash: &[u8; 32]| {
@@ -9365,14 +9368,15 @@ impl ElReader {
         };
         // The fork schedule at the head's proven time: whether its blocks
         // commit to a BAL, the hosts' cue to push their watch list (#974).
-        // A head state not yet known reads as no.
-        report.bals = self
-            .anchor
-            .optimistic_head_state()
-            .is_some_and(|h| myotis_evm::fork::commits_to_bal(self.chain_id, h.number, h.timestamp));
+        // A head whose time is not known yet answers no report, not a "no":
+        // a host keeps its last flag over an error, but empties its list on
+        // a false.
+        let head_state = self.anchor.optimistic_head_state();
         if active {
             self.ensure_activity_follower();
         }
+        let head_state = head_state?;
+        report.bals = myotis_evm::fork::commits_to_bal(self.chain_id, head_state.number, head_state.timestamp);
         Some(report)
     }
 
