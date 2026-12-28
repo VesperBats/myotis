@@ -1,13 +1,13 @@
 //! A source of block bodies and receipts besides the peers
-//! (`docs/ideas/swarm-client-part5.md`): asked together with a peer, for a block whose
-//! header the reader has already verified; whichever answers first with bytes that verify
-//! is taken.
+//! (`docs/ideas/swarm-client-part5.md`): asked where no peer served them, for a block
+//! whose header the reader has verified. The peers are asked first and exactly as
+//! without a source, and are judged by their own answers.
 //!
 //! **A source is a transport, never an authority.** It hands over bytes in the shape a
 //! peer's response carries them, and the reader checks them as it checks a peer's: a body
 //! against the verified header's `transactionsRoot`, `ommersHash` and `withdrawalsRoot`,
-//! receipts against its `receiptsRoot`. Bytes that fail are dropped and the peers are
-//! asked, as if the source had said nothing. The seam keeps this crate free of the source
+//! receipts against its `receiptsRoot`. Bytes that fail are dropped, and the read fails
+//! as the peers left it. The seam keeps this crate free of the source
 //! itself: the engine implements it over the block dataset on Swarm (`myotis-engine`,
 //! feature `swarm`) and installs it on the reader
 //! ([`ElReader::set_block_source`](super::reader::ElReader::set_block_source)).

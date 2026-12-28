@@ -1,6 +1,7 @@
 //! Block bodies and receipts from the blocks1 dataset on Swarm
 //! (`docs/ideas/swarm-client-part5.md`): the engine's [`BlockSource`], asked by the
-//! reader together with a peer, for a block whose header it has verified.
+//! reader where no peer served the body or the receipts of a block whose header it has
+//! verified.
 //!
 //! **What is checked here is only that a record is the block's.** A header record
 //! (`hdr:<n>`, for a block the dataset has under its number) or a tip record
@@ -11,7 +12,7 @@
 //! header, as it checks a peer's. The dataset's publisher is a transport.
 //!
 //! A read ends at its deadline; a record that is not there, a node that is not ready and
-//! a catalog without the dataset are `None`, and the reader asks a peer.
+//! a catalog without the dataset are `None`, and the read fails as the peers left it.
 
 use crate::swarmfetch::RawChunks;
 use crate::swarmstate::SwarmState;
@@ -24,9 +25,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// What one read may take, the record and the file. The reader asks a peer at the same
-/// time, so this bounds only how long a read whose peer failed still waits for Swarm.
-const BUDGET: Duration = Duration::from_secs(2);
+/// What one read may take, the record and the file. It is asked only where the peers
+/// have already failed, so there is nothing to be quick for: measured on mainnet, a full
+/// block's file takes a young node up to several seconds.
+const BUDGET: Duration = Duration::from_secs(8);
 
 /// The longest file read, stored or decoded: a body of a full block is a few megabytes.
 const MAX_FILE: u64 = 16 << 20;
@@ -35,41 +37,21 @@ const MAX_FILE: u64 = 16 << 20;
 /// same block, and a block read twice needs its record once.
 const REMEMBERED: usize = 256;
 
-/// How long a read's outcome is kept, a file or the lack of one: the reader asks once
-/// for every peer it tries, and a block just read is often read again (its receipts
-/// after its body, a wallet's poll).
-const KEPT: Duration = Duration::from_secs(30);
-/// Reads kept at once: full blocks' files are hundreds of kilobytes each.
-const KEPT_READS: usize = 16;
-
-/// Which of a block's two files.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Which {
-    Body,
-    Receipts,
-}
-
-/// One read's outcome, set once by the task that reads.
-type Outcome = tokio::sync::watch::Receiver<Option<Option<Arc<Vec<u8>>>>>;
-
 /// The reader: the engine's catalogs and its node, through the state reader that holds
 /// them.
 pub struct SwarmBlocks<S: RawChunks> {
     state: SwarmState<S>,
     /// The body's and the receipts' file of a block, by its hash.
     files: Arc<Mutex<HashMap<[u8; 32], (FileRef, FileRef)>>>,
-    /// The reads that run or ended a moment ago, by block hash and file: every caller
-    /// of the same read waits for the one task, which runs to its end whoever waits.
-    reads: Arc<Mutex<HashMap<([u8; 32], Which), (Instant, Outcome)>>>,
 }
 
 impl<S: RawChunks> SwarmBlocks<S> {
     pub(crate) fn new(state: SwarmState<S>) -> Self {
-        SwarmBlocks { state, files: Arc::default(), reads: Arc::default() }
+        SwarmBlocks { state, files: Arc::default() }
     }
 
     fn handle(&self) -> Self {
-        SwarmBlocks { state: self.state.clone(), files: Arc::clone(&self.files), reads: Arc::clone(&self.reads) }
+        SwarmBlocks { state: self.state.clone(), files: Arc::clone(&self.files) }
     }
 
     /// The files of block `number` with hash `hash`: from its header record where the
@@ -131,51 +113,23 @@ impl<S: RawChunks> SwarmBlocks<S> {
     }
 }
 
-impl<S: RawChunks> SwarmBlocks<S> {
-    /// One of a block's files, read once however many ask: the reader asks for every
-    /// peer it tries and drops the question when the peer answers, so the read is a
-    /// task of its own, joined by whoever asks while it runs or within [`KEPT`] after.
-    async fn read(&self, number: u64, hash: [u8; 32], which: Which) -> Option<Vec<u8>> {
-        let mut outcome = {
-            let mut reads = self.reads.lock().ok()?;
-            let now = Instant::now();
-            reads.retain(|_, (at, _)| now.duration_since(*at) < KEPT);
-            match reads.get(&(hash, which)) {
-                Some((_, outcome)) => outcome.clone(),
-                None => {
-                    if reads.len() >= KEPT_READS {
-                        reads.clear();
-                    }
-                    let (done, outcome) = tokio::sync::watch::channel(None);
-                    reads.insert((hash, which), (now, outcome.clone()));
-                    let this = self.handle();
-                    tokio::spawn(async move {
-                        let deadline = Instant::now() + BUDGET;
-                        let file = async {
-                            let (body, receipts) = this.files(number, hash, deadline).await?;
-                            this.file(if which == Which::Body { body } else { receipts }, deadline).await
-                        }
-                        .await;
-                        let _ = done.send(Some(file.map(Arc::new)));
-                    });
-                    outcome
-                }
-            }
-        };
-        let done = outcome.wait_for(Option::is_some).await.ok()?;
-        done.as_ref()?.as_ref().map(|file| file.as_ref().clone())
-    }
-}
-
 impl<S: RawChunks> BlockSource for SwarmBlocks<S> {
     fn body(&self, number: u64, hash: [u8; 32]) -> Answer {
         let this = self.handle();
-        Box::pin(async move { this.read(number, hash, Which::Body).await })
+        Box::pin(async move {
+            let deadline = Instant::now() + BUDGET;
+            let (body, _) = this.files(number, hash, deadline).await?;
+            this.file(body, deadline).await
+        })
     }
 
     fn receipts(&self, number: u64, hash: [u8; 32]) -> Answer {
         let this = self.handle();
-        Box::pin(async move { this.read(number, hash, Which::Receipts).await })
+        Box::pin(async move {
+            let deadline = Instant::now() + BUDGET;
+            let (_, receipts) = this.files(number, hash, deadline).await?;
+            this.file(receipts, deadline).await
+        })
     }
 }
 
@@ -231,18 +185,6 @@ mod tests {
             let asked = store.asked.lock().unwrap().len();
             assert_eq!(blocks.receipts(3_000, new.hash_slow().0).await, Some(receipts.clone()));
             assert_eq!(store.asked.lock().unwrap().len(), asked + 1, "the file's one chunk, not the record again");
-            // And a file once, however many ask for it: at once, and a moment later.
-            let asked = store.asked.lock().unwrap().len();
-            let (a, b) = tokio::join!(blocks.body(2_000, old.hash_slow().0), blocks.body(2_000, old.hash_slow().0));
-            assert_eq!((a, b), (Some(body.clone()), Some(body.clone())));
-            assert_eq!(store.asked.lock().unwrap().len(), asked, "a read that ended a moment ago was made again");
-            // A caller that goes away does not end the read for the next one.
-            let hash = header(4_000).hash_slow();
-            store.add_soc(&key, &tip_id(1, &hash), &TipRecord { header: header(4_000), body: files.0, receipts: files.1 }.encode().unwrap());
-            drop(blocks.body(4_000, hash.0));
-            let gone = tokio::time::timeout(Duration::ZERO, blocks.body(4_000, hash.0)).await;
-            assert!(gone.is_err(), "the read ended before it was polled");
-            assert_eq!(blocks.body(4_000, hash.0).await, Some(body.clone()));
             // Another block of that number (a fork, or a publisher's other chain): the
             // header record is not this hash's, and no tip record is.
             let other = Header { gas_used: 42_000, ..header(2_000) };
@@ -265,7 +207,11 @@ mod tests {
         let blocks = SwarmBlocks::new(state.clone());
         rt().block_on(async {
             assert!(crate::swarmcatalog::ready(&fetch, Instant::now() + Duration::from_secs(60)).await);
-            for number in [26_700_000u64, 26_700_001, 26_650_123] {
+            let wanted: Vec<u64> = match std::env::var("MYOTIS_LIVE_BLOCKS") {
+                Ok(list) => list.split(',').map(|n| n.trim().parse().expect("a block number")).collect(),
+                Err(_) => vec![26_700_000, 26_700_001, 26_650_123],
+            };
+            for number in wanted {
                 // The block's header, as the reader would hold it verified: here from
                 // the dataset's own record, which is enough to check the files by.
                 let owner = state.blocks_owner(number).expect("the shipped catalog holds the block");
@@ -305,8 +251,47 @@ mod tests {
                 };
                 let list = receipts::decode(&receipts_file, decoded.transactions.len()).expect("the receipts decode");
                 receipts::check(&record.header, &list).expect("the receipts are the block's");
+                // And by the reader's own decoders and checks, which is what production runs.
+                let header_rlp = myotis_swarm_reader::alloy_rlp::encode(&record.header);
+                let count = myotis_net::el::reader::source_items_verify(&header_rlp, &body_file, &receipts_file).expect("the reader takes both files");
+                assert_eq!(count, decoded.transactions.len());
+                if let Ok(dir) = std::env::var("MYOTIS_WRITE_BLOCK_FIXTURE") {
+                    for (name, bytes) in [("header.rlp", &header_rlp), ("body.bin", &body_file), ("receipts.bin", &receipts_file)] {
+                        std::fs::write(format!("{dir}/{number}-{name}"), bytes).expect("the fixture is written");
+                    }
+                }
                 println!("  receipts: {} bytes, {} receipts, try {tries}, {:?}", receipts_file.len(), list.len(), started.elapsed());
             }
         });
     }
+
+    /// A real mainnet block as blocks1 holds it (its header's RLP, its body file and its
+    /// receipts file, decoded, as read from Swarm on 2026-12-28 by the live test above),
+    /// through the decoders and checks the reader applies to a source's bytes: the
+    /// dataset's files are one item of a peer's response, typed transactions,
+    /// withdrawals and bloomless receipts included.
+    #[test]
+    fn a_blocks1_file_is_one_item_of_a_peers_response() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/swarm/blocks1");
+        let read = |name: &str| std::fs::read(dir.join(format!("{FIXTURE_BLOCK}-{name}"))).expect("the fixture");
+        let (header, body, receipts) = (read("header.rlp"), read("body.bin"), read("receipts.bin"));
+        let count = myotis_net::el::reader::source_items_verify(&header, &body, &receipts).expect("both files verify against the header");
+        assert!(count > 0, "the fixture block has transactions");
+        // Typed transactions among them: a byte string per transaction in the body.
+        let decoded = myotis_swarm_reader::blocks1::body::decode_body(&body, count).expect("the body decodes");
+        assert!(decoded.transactions.iter().any(|tx| !tx.is_legacy()), "the fixture has no typed transaction");
+        assert!(decoded.withdrawals.as_ref().is_some_and(|w| !w.is_empty()), "the fixture has no withdrawals");
+        // One byte off, in either file: not the block's.
+        let flip = |bytes: &[u8]| {
+            let mut out = bytes.to_vec();
+            let at = out.len() / 2;
+            out[at] ^= 1;
+            out
+        };
+        assert!(myotis_net::el::reader::source_items_verify(&header, &flip(&body), &receipts).is_err());
+        assert!(myotis_net::el::reader::source_items_verify(&header, &body, &flip(&receipts)).is_err());
+    }
+
+    /// The block of the fixture in `rust/testdata/swarm/blocks1`.
+    const FIXTURE_BLOCK: u64 = 26_700_027;
 }
