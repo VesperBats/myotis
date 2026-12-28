@@ -39,6 +39,7 @@ pub mod discovery;
 pub mod early_head;
 pub mod https;
 pub mod known_peers;
+pub mod lcsource;
 pub mod el;
 pub mod protocols;
 pub mod reqresp;

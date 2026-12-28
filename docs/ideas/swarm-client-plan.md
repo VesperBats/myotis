@@ -73,12 +73,14 @@ than addr1 stay off unless the host turns them on.
    first reader that needs them, part 3. As planned at first: the default
    catalog and the feed, kept across restarts; the
    setting (`Source`); which entry answers which block.
-3. **state1 in front of the snap reads.** The `ready` probe; account, storage and code
+3. **state1 in front of the snap reads (built, [swarm-client-part3.md](swarm-client-part3.md)).** The `ready` probe; account, storage and code
    reads at a block the engine already verified (`StateRead`/`VersionRead`,
    `SlotRead`, `CodeRead`), tried before the peers in `get_account`, `get_storage`,
    `get_code` and in the EVM's oracle; a deadline, then p2p. A new `verifyMethod`.
-4. **lc1 into the sync loop.** Bootstrap, updates and finality from lc1 records, fed
-   to the loop's processor; p2p when lc1 is behind.
+4. **lc1 into the sync loop (built, [swarm-client-part4.md](swarm-client-part4.md)).**
+   Updates and finality from lc1 records, fed to the loop's processor; p2p for what
+   lc1 does not bring. Not the bootstrap: lc1 holds one block's per period, the loop
+   needs its trust anchor's.
 5. **The head, blocks1 and tx1.** The newest block from the head's optimistic records
    and tip records; headers, bodies, receipts and transaction lookups from blocks1 and
    tx1, each checked against a verified header.

@@ -83,7 +83,7 @@ impl Slots {
     /// Ethereum mainnet's beacon chain.
     pub const MAINNET: Slots = Slots { chain: 1, genesis_time: 1_606_824_023, seconds_per_slot: 12 };
 
-    fn at(&self, now: u64) -> u64 {
+    pub(crate) fn at(&self, now: u64) -> u64 {
         now.saturating_sub(self.genesis_time) / self.seconds_per_slot.max(1)
     }
 }
@@ -158,7 +158,7 @@ impl<S: RawChunks> SwarmState<S> {
         Self::with_clock(fetch, slots, catalogs, Box::new(unix_now))
     }
 
-    fn with_clock(fetch: Fetcher<S>, slots: Slots, catalogs: Catalogs, now: Box<dyn Fn() -> u64 + Send + Sync>) -> Self {
+    pub(crate) fn with_clock(fetch: Fetcher<S>, slots: Slots, catalogs: Catalogs, now: Box<dyn Fn() -> u64 + Send + Sync>) -> Self {
         SwarmState(Arc::new(Inner {
             fetch,
             slots,
@@ -185,6 +185,26 @@ impl<S: RawChunks> SwarmState<S> {
     #[cfg(test)]
     pub fn catalogs(&self) -> &Mutex<Catalogs> {
         &self.0.catalogs
+    }
+
+    /// The checked reads this reader goes through, for the engine's other readers of
+    /// the datasets.
+    pub(crate) fn fetcher(&self) -> &Fetcher<S> {
+        &self.0.fetch
+    }
+
+    /// The chain whose datasets this reader reads.
+    pub(crate) fn chain(&self) -> u64 {
+        self.0.slots.chain
+    }
+
+    /// The owner of the light-client dataset (lc1) for sync-committee period `period`,
+    /// if the catalog in use names one that has records of `kind`.
+    pub(crate) fn lc_owner(&self, period: u64, kind: u8) -> Option<Address> {
+        let catalogs = self.0.catalogs.lock().ok()?;
+        let current = catalogs.current()?;
+        let entry = View::new(current.catalog, self.0.slots.chain, (self.0.now)()).light_client(period)?;
+        entry.kinds.contains(&u64::from(kind)).then_some(entry.owner)
     }
 
     /// Where the catalog in use says `part` of the state at block `n` is: the dataset's
@@ -727,14 +747,14 @@ impl RawChunks for EngineNode {
 /// The engine's one state reader: its catalogs and its records outlive a chain's pause.
 static STATE: std::sync::OnceLock<SwarmState<EngineNode>> = std::sync::OnceLock::new();
 
-/// Whether the environment switches the state reader on: `MYOTIS_SWARM_STATE=on`. Off
-/// unless set; the engine API's own setting replaces this (plan, part 7).
-fn switched_on() -> bool {
-    match std::env::var("MYOTIS_SWARM_STATE").as_deref() {
+/// Whether the environment switches a reader on: `<name>=on`. Off unless set; the engine
+/// API's own setting replaces this (plan, part 7).
+fn switched_on(name: &str) -> bool {
+    match std::env::var(name).as_deref() {
         Ok("on" | "1" | "true") => true,
         Ok("" | "off" | "0" | "false") | Err(_) => false,
         Ok(other) => {
-            tracing::warn!(value = other, "MYOTIS_SWARM_STATE: not one of on|off — state from Swarm left off");
+            tracing::warn!(name, value = other, "not one of on|off: the reads from Swarm it names are left off");
             false
         }
     }
@@ -746,16 +766,25 @@ const KEEPER_TICK: Duration = Duration::from_secs(30);
 /// twice, and every read ends on one.
 const CATALOG_READ: Duration = Duration::from_secs(150);
 
-/// Installs the state reader on a chain's `reader`, if this is Ethereum mainnet and the
-/// reader is switched on; nothing otherwise. `dir`: the engine's data directory, where the
-/// catalogs read are kept.
+/// Installs the readers of the datasets that are switched on, if this is Ethereum
+/// mainnet; nothing otherwise. `MYOTIS_SWARM_STATE=on`: the state reader on the chain's
+/// `reader`. `MYOTIS_SWARM_LC=on`: the light-client reader in `lc`, the slot of the
+/// chain's config that its sync loop reads. `dir`: the engine's data directory, where
+/// the catalogs read are kept.
 ///
-/// With it runs a keeper, for as long as that `reader` lives (a chain that pauses or stops
+/// With them runs a keeper, for as long as that `reader` lives (a chain that pauses or stops
 /// drops its reader, and the keeper ends with it; a resume installs anew): it starts the
 /// node when none runs, so that no read ever does, and brings the catalog up to date when
 /// it is due. Under Tor routing it does neither: the node does not route through Tor.
-pub fn install(reader: &Arc<myotis_net::el::reader::ElReader>, rt: &tokio::runtime::Handle, chain_id: u64, dir: Option<&std::path::Path>) {
-    if chain_id != Slots::MAINNET.chain || !switched_on() {
+pub fn install(
+    reader: &Arc<myotis_net::el::reader::ElReader>,
+    rt: &tokio::runtime::Handle,
+    chain_id: u64,
+    dir: Option<&std::path::Path>,
+    lc: &myotis_net::lcsource::Slot,
+) {
+    let (state_on, lc_on) = (switched_on("MYOTIS_SWARM_STATE"), switched_on("MYOTIS_SWARM_LC"));
+    if chain_id != Slots::MAINNET.chain || !(state_on || lc_on) {
         return;
     }
     let state = STATE.get_or_init(|| {
@@ -763,11 +792,17 @@ pub fn install(reader: &Arc<myotis_net::el::reader::ElReader>, rt: &tokio::runti
         let catalogs = Catalogs::new(myotis_swarm_reader::catalog::Source::default(), saved);
         SwarmState::new(Fetcher::new(Arc::new(EngineNode)), Slots::MAINNET, catalogs)
     });
-    state.set_on(true);
     let install = state.0.installs.fetch_add(1, Ordering::SeqCst) + 1;
     crate::swarmnode::set_wanted(crate::swarmnode::Reader::State, true);
-    reader.set_state_source(Arc::new(state.clone()));
-    tracing::info!("state1: accounts, storage and code are read from Swarm first (MYOTIS_SWARM_STATE)");
+    if state_on {
+        state.set_on(true);
+        reader.set_state_source(Arc::new(state.clone()));
+        tracing::info!("state1: accounts, storage and code are read from Swarm first (MYOTIS_SWARM_STATE)");
+    }
+    if lc_on {
+        lc.set(Arc::new(crate::swarmlc::SwarmLc(state.clone())));
+        tracing::info!("lc1: light-client updates are read from Swarm first (MYOTIS_SWARM_LC)");
+    }
     let (state, alive, dir) = (state.clone(), Arc::downgrade(reader), dir.map(std::path::Path::to_path_buf));
     rt.spawn(async move {
         // Until the reader is torn down or gone. A pause or stop stops the node right
