@@ -765,7 +765,9 @@ class DesktopNodeController(
      * Push [network]'s Watch-tab addresses to its engine's address-activity list
      * (`setActivityWatch`), so the Rust engine follows them through verified block access
      * lists and answers the watch's reads without a proof that names them (#685). A desktop
-     * always follows: its network is taken as unmetered. No-op on an engine without the
+     * follows wherever it helps: its network is taken as unmetered, and the list stays empty
+     * only until the engine reports that the chain's blocks commit to a BAL
+     * (`blockAccessLists`, see [ActivityWatchSync]; on mainnet until its Amsterdam fork). No-op on an engine without the
      * follower or a network not running; a refused push (a paused chain) is retried by the
      * next scheduler tick.
      */

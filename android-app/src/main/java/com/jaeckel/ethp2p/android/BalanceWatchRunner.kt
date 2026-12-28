@@ -122,7 +122,9 @@ object BalanceWatchRunner {
      * would drop the followed state, so every address would be proven again once the
      * network is back. Off the caller's thread; a no-op on an engine without the follower.
      * The idle tick, every connectivity change and every list edit call it, and each check
-     * syncs before its reads ([run]).
+     * syncs before its reads ([run]). On any network the list stays empty until the engine
+     * reports that the chain's blocks commit to a BAL (`blockAccessLists`, see
+     * [ActivityWatchSync]): on mainnet until its Amsterdam fork.
      */
     @JvmStatic
     fun syncActivityWatch(c: Context, network: String, handle: ChainHandle) {
