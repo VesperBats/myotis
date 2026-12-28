@@ -19,6 +19,11 @@ use std::pin::Pin;
 pub type Answer = Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send>>;
 
 pub trait LcSource: Send + Sync + 'static {
+    /// Whether the source can be asked now. `false` while it is still coming up (a node
+    /// that has not found its peers): its `None` then says nothing about what it holds,
+    /// and the loop neither asks it nor counts that against it.
+    fn ready(&self) -> bool;
+
     /// A `LightClientUpdate` attested and signed in sync-committee period `period`,
     /// which carries the committee of the period after it.
     fn update(&self, period: u64) -> Answer;

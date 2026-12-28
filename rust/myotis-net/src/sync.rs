@@ -2818,7 +2818,7 @@ async fn run_sync(
             }
             // The source first, for the periods the store lacks; then the peers, for
             // what it did not bring.
-            if source_pace.updates_due() {
+            if source_pace.updates_due() && source_ready(&config, wall_period.saturating_sub(processor.store.current_period())).await {
                 let mut sourced = 0;
                 // As long as it brings a whole span: a long gap is its to close.
                 loop {
@@ -4074,6 +4074,29 @@ const SOURCE_FINALITY_BUDGET: Duration = Duration::from_secs(3);
 /// after the fact, so a store the peers keep current has nothing to gain from it.
 const SOURCE_FINALITY_LAG_EPOCHS: u64 = 4;
 
+/// How many of a span's updates are read at once.
+const SOURCE_WINDOW: usize = 3;
+/// How long the loop waits for a source that is still coming up before the peers' walk,
+/// when more than one period is missing: after a resume the source's node starts with
+/// the loop and needs some seconds to find its peers, and the peers' walk, once
+/// started, does not come back to ask the source until it ends.
+const SOURCE_READY_WAIT: Duration = Duration::from_secs(20);
+
+/// Whether the config's source can be asked for updates now, `gap` periods behind the
+/// clock: waits for one that is still coming up, but only where the walk is long
+/// enough to be worth it (`SOURCE_READY_WAIT`).
+async fn source_ready(config: &ChainConfig, gap: u64) -> bool {
+    let Some(source) = lc_source(config) else { return false };
+    let until = Instant::now() + if gap > 1 { SOURCE_READY_WAIT } else { Duration::ZERO };
+    while !source.ready() {
+        if Instant::now() >= until {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    true
+}
+
 /// The config's source, unless it is not to be asked: none set, or Tor routing (the
 /// consensus layer does not route through it, and neither does a source).
 fn lc_source(config: &ChainConfig) -> Option<&Arc<dyn crate::lcsource::LcSource>> {
@@ -4103,8 +4126,12 @@ async fn source_catch_up(
     }
     let periods: Vec<u64> = (from..wall).take(SOURCE_SPAN as usize).collect();
     // Each read by the budget on its own: one that hangs costs the pass that period,
-    // not what the others brought.
-    let read = futures::future::join_all(periods.iter().map(|p| async { tokio::time::timeout(SOURCE_UPDATES_BUDGET, source.update(*p)).await.ok().flatten() })).await;
+    // not what the others brought. A window of a few at a time: an update is a file of
+    // several chunks, and a node asked for a whole span's at once fails many of them.
+    let mut read: Vec<Option<Vec<u8>>> = Vec::with_capacity(periods.len());
+    for window in periods.chunks(SOURCE_WINDOW) {
+        read.extend(futures::future::join_all(window.iter().map(|p| async { tokio::time::timeout(SOURCE_UPDATES_BUDGET, source.update(*p)).await.ok().flatten() })).await);
+    }
     let slot_estimate = config.current_slot_estimate();
     // A buffer of its own: the peers' staged chunks keep their keys and their order.
     let mut staged = std::collections::BTreeMap::new();
@@ -4191,7 +4218,7 @@ impl SourcePace {
 /// of an epoch does not change), and a few times at most in one it gave none in
 /// (`pace`). Whether one verified.
 async fn source_finality(config: &ChainConfig, processor: &mut LightClientProcessor, pace: &mut SourcePace) -> bool {
-    let Some(source) = lc_source(config) else { return false };
+    let Some(source) = lc_source(config).filter(|source| source.ready()) else { return false };
     let now = config.current_slot_estimate();
     let epoch = now / config.slots_per_epoch.max(1);
     let finalized_epoch = processor.store.finalized_slot() / config.slots_per_epoch.max(1);
@@ -6678,7 +6705,37 @@ mod tests {
         asked: std::sync::Mutex<Vec<(&'static str, u64)>>,
     }
 
+    /// A source that is still coming up.
+    struct NotReady;
+
+    impl crate::lcsource::LcSource for NotReady {
+        fn ready(&self) -> bool {
+            false
+        }
+        fn update(&self, _: u64) -> crate::lcsource::Answer {
+            panic!("a source that is not ready was asked for an update")
+        }
+        fn finality(&self, _: u64) -> crate::lcsource::Answer {
+            panic!("a source that is not ready was asked for a finality update")
+        }
+    }
+
+    /// A config whose clock stands at `slot`.
+    fn config_at(slot: u64) -> ChainConfig {
+        let mut config = ChainConfig::mainnet();
+        config.genesis_time = now_unix_ms() / 1000 - slot * config.seconds_per_slot;
+        config.lc_source = Arc::default();
+        config
+    }
+
+    /// The clock the corpus was recorded at (`expected.txt`, `input.currentSlotEstimate`).
+    const CORPUS_SLOT: u64 = 14_704_714;
+
     impl crate::lcsource::LcSource for CorpusSource {
+        fn ready(&self) -> bool {
+            true
+        }
+
         fn update(&self, period: u64) -> crate::lcsource::Answer {
             self.asked.lock().unwrap().push(("update", period));
             let answer = period.checked_sub(self.first).and_then(|i| self.updates.get(i as usize).cloned());
@@ -6744,12 +6801,6 @@ mod tests {
             assert_eq!(source_catch_up(&config, &mut processor, &mut resume, &mut persisted).await, 0);
             assert_eq!(processor.store.current_period(), first + 3);
         }
-        // An update signed after the clock is not taken: here a clock at slot 0.
-        let mut early = ChainConfig::mainnet();
-        early.genesis_time = u64::MAX / 2;
-        early.lc_source = Arc::default();
-        early.lc_source.set(Arc::new(CorpusSource { first: first + 3, updates: vec![updates[3].clone()], finality: None, asked: Default::default() }));
-        assert_eq!(source_catch_up(&early, &mut processor, &mut resume, &mut persisted).await, 0);
         // And the honest one for that period applies.
         let config = ChainConfig::mainnet();
         config.lc_source.set(Arc::new(CorpusSource { first: first + 3, updates: vec![updates[3].clone()], finality: None, asked: Default::default() }));
@@ -6758,33 +6809,69 @@ mod tests {
 
     #[tokio::test]
     async fn the_source_is_asked_for_finality_only_when_the_stores_is_old_and_once_an_epoch() {
-        let Some((mut processor, _, dir)) = corpus() else { return };
-        let finality = std::fs::read(dir.join("001-finality.ssz")).expect("the corpus has a finality update");
-        let config = ChainConfig::mainnet();
-        let source = Arc::new(CorpusSource { first: 0, updates: vec![], finality: Some(finality.clone()), asked: Default::default() });
-        config.lc_source.set(source.clone());
-        let epoch = config.current_slot_estimate() / config.slots_per_epoch;
+        let Some((mut processor, updates, dir)) = corpus() else { return };
+        let first = processor.store.current_period();
+        let rejected = std::fs::read(dir.join("001-finality.ssz")).expect("the corpus has a finality update that is refused");
+        let applies = std::fs::read(dir.join("002-finality.ssz")).expect("the corpus has a finality update that applies");
+        let source = |finality: &[u8]| Arc::new(CorpusSource { first, updates: updates.clone(), finality: Some(finality.to_vec()), asked: Default::default() });
+        // The corpus' own clock, and its whole walk through the source: three passes of
+        // a span, as the loop makes them.
+        let config = config_at(CORPUS_SLOT);
+        config.lc_source.set(source(&applies));
+        let (mut resume, mut persisted, mut walked) = (ResumeGuard::fresh(), 0u64, 0);
+        loop {
+            let applied = source_catch_up(&config, &mut processor, &mut resume, &mut persisted).await;
+            walked += applied;
+            if applied < SOURCE_SPAN as usize {
+                break;
+            }
+        }
+        // (Its nineteenth file is a stale copy of the eighteenth, which nothing asks for.)
+        assert_eq!((walked, processor.store.current_period()), (18, config.wall_clock_period()));
+        let epoch = CORPUS_SLOT / config.slots_per_epoch;
         let before = processor.store.finalized_slot();
+        // A clock one slot before the update was signed: not taken, although it would
+        // verify. (The signature slot is not signed, and the store orders by it.)
+        let signed = LightClientFinalityUpdate::decode(&applies).expect("decodes").signature_slot;
+        let early = config_at(signed - 1);
+        let early_source = source(&applies);
+        early.lc_source.set(early_source.clone());
+        assert!(!source_finality(&early, &mut processor, &mut SourcePace::default()).await);
+        assert_eq!(early_source.asked.lock().unwrap().len(), 2, "asked, and what it gave refused");
+        assert_eq!(processor.store.finalized_slot(), before);
+        // The update the processor refuses is no confirmation.
+        let refusing = config_at(CORPUS_SLOT);
+        refusing.lc_source.set(source(&rejected));
+        assert!(!source_finality(&refusing, &mut processor, &mut SourcePace::default()).await);
+        assert_eq!(processor.store.finalized_slot(), before);
+        // The store's finality is epochs old against the clock: the source is asked for
+        // the last two whole epochs, and what verifies moves the store.
+        let live = source(&applies);
+        let config = config_at(CORPUS_SLOT);
+        config.lc_source.set(live.clone());
         let mut asked = SourcePace::default();
-        // The corpus is years old against the clock: the source is asked, for the last
-        // two whole epochs, and what it hands over goes through the processor.
-        let verified = source_finality(&config, &mut processor, &mut asked).await;
-        assert_eq!(source.asked.lock().unwrap().as_slice(), &[("finality", epoch - 1), ("finality", epoch - 2)]);
+        assert!(source_finality(&config, &mut processor, &mut asked).await, "an update that verifies and advances");
+        assert_eq!(live.asked.lock().unwrap().as_slice(), &[("finality", epoch - 1), ("finality", epoch - 2)]);
         assert_eq!(asked.finality_given, Some(epoch));
-        let expect = {
-            let Some((mut fresh, _, _)) = corpus() else { return };
-            let update = LightClientFinalityUpdate::decode(&finality).expect("decodes");
-            !matches!(fresh.apply_finality_update(&update), FinalityOutcome::Rejected)
-        };
-        assert_eq!(verified, expect, "the source's update is judged exactly as the processor judges it");
-        assert!(processor.store.finalized_slot() >= before);
-        // Not again in the same epoch.
+        assert!(processor.store.finalized_slot() > before);
+        // Not again in the same epoch; and now the store is current, not at all.
         assert!(!source_finality(&config, &mut processor, &mut asked).await);
-        assert_eq!(source.asked.lock().unwrap().len(), 2);
-        // Garbage is nothing.
-        let config = ChainConfig::mainnet();
-        config.lc_source.set(Arc::new(CorpusSource { first: 0, updates: vec![], finality: Some(vec![7; 100]), asked: Default::default() }));
         assert!(!source_finality(&config, &mut processor, &mut SourcePace::default()).await);
+        assert_eq!(live.asked.lock().unwrap().len(), 2);
+        // Epochs later the same update verifies and moves nothing: still a confirmation.
+        let later = config_at(CORPUS_SLOT + 10 * config.slots_per_epoch);
+        later.lc_source.set(source(&applies));
+        assert!(source_finality(&later, &mut processor, &mut SourcePace::default()).await, "a stale update that verifies");
+        // A source that is still coming up is not asked, for either.
+        let coming = config_at(CORPUS_SLOT + 10 * config.slots_per_epoch);
+        coming.lc_source.set(Arc::new(NotReady));
+        assert!(!source_finality(&coming, &mut processor, &mut SourcePace::default()).await);
+        assert!(!source_ready(&coming, 1).await);
+        let config = later;
+        // Garbage is nothing.
+        let garbage = config_at(CORPUS_SLOT + 10 * config.slots_per_epoch);
+        garbage.lc_source.set(Arc::new(CorpusSource { first: 0, updates: vec![], finality: Some(vec![7; 100]), asked: Default::default() }));
+        assert!(!source_finality(&garbage, &mut processor, &mut SourcePace::default()).await);
         // No source: nothing.
         assert!(!source_finality(&ChainConfig::mainnet(), &mut processor, &mut SourcePace::default()).await);
         // A source with nothing to give is asked a few times in an epoch, then left.

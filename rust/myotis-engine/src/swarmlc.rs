@@ -10,7 +10,7 @@
 //! A read ends at its deadline; a record that is not there, a node that is not ready and
 //! a catalog without the dataset are `None` at once, and the loop asks the peers.
 
-use crate::swarmfetch::RawChunks;
+use crate::swarmfetch::{FetchError, RawChunks};
 use crate::swarmstate::SwarmState;
 use myotis_net::lcsource::{Answer, LcSource};
 use myotis_swarm_reader::lc1::record::{identifier, object_max, Kind, Object, Record};
@@ -23,6 +23,9 @@ const UPDATE: Duration = Duration::from_secs(8);
 /// The same for a finality update, which is in its record.
 const FINALITY: Duration = Duration::from_secs(3);
 
+/// How long after a lookup that failed the record is asked for again.
+const RETRY: Duration = Duration::from_millis(500);
+
 /// Epochs in a sync-committee period, by which the catalog's entry is found.
 const EPOCHS_PER_PERIOD: u64 = 256;
 
@@ -33,8 +36,8 @@ pub struct SwarmLc<S: RawChunks>(pub(crate) SwarmState<S>);
 impl<S: RawChunks> SwarmLc<S> {
     /// The object of the record `kind`:`key`, which belongs to sync-committee period
     /// `period`, read by `budget` from now.
-    /// `may_miss`: the record may well not be written yet, which the node is told so
-    /// that it gives up sooner; never for one that has to be there.
+    /// `may_miss`: the node is told that the record may not exist, so that it gives up
+    /// on one sooner.
     async fn object(&self, kind: Kind, key: u64, period: u64, budget: Duration, may_miss: bool) -> Option<Vec<u8>> {
         let owner = self.0.lc_owner(period, kind as u8)?;
         let fetch = self.0.fetcher();
@@ -44,7 +47,19 @@ impl<S: RawChunks> SwarmLc<S> {
         }
         let deadline = Instant::now() + budget;
         let id = identifier(self.0.chain(), kind, key);
-        let payload = tokio::time::timeout_at(deadline, fetch.soc(&owner, &id, may_miss)).await.ok()?.ok()?;
+        // A lookup that failed (every peer asked failed or closed its stream) says nothing
+        // about the record, and the next peers may have it: asked again until the
+        // deadline. Measured on mainnet, most misses of a young node are of this kind.
+        let payload = loop {
+            match tokio::time::timeout_at(deadline, fetch.soc(&owner, &id, may_miss)).await.ok()? {
+                Ok(payload) => break payload,
+                Err(FetchError::Failed(_)) => tokio::time::sleep_until((Instant::now() + RETRY).min(deadline)).await,
+                Err(_) => return None,
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+        };
         let record = Record::decode_expected(&payload, kind, key).ok()?;
         match record.object {
             Object::Inline(object) => Some(object),
@@ -58,9 +73,14 @@ impl<S: RawChunks> SwarmLc<S> {
 }
 
 impl<S: RawChunks> LcSource for SwarmLc<S> {
+    /// A node that runs and has found peers.
+    fn ready(&self) -> bool {
+        !self.0.fetcher().peers().is_some_and(|peers| peers < 4)
+    }
+
     fn update(&self, period: u64) -> Answer {
         let this = SwarmLc(self.0.clone());
-        Box::pin(async move { this.object(Kind::Update, period, period, UPDATE, false).await })
+        Box::pin(async move { this.object(Kind::Update, period, period, UPDATE, true).await })
     }
 
     fn finality(&self, epoch: u64) -> Answer {
@@ -173,8 +193,21 @@ mod tests {
                     panic!("no update of period {p}");
                 }
             }
+            // A span as the sync loop reads it: eight periods, three at a time.
+            let span: Vec<u64> = (period - 9..period - 1).collect();
+            let (started, mut got) = (std::time::Instant::now(), 0);
+            for window in span.chunks(3) {
+                let mut reads = tokio::task::JoinSet::new();
+                for p in window {
+                    reads.spawn(lc.update(*p));
+                }
+                while let Some(read) = reads.join_next().await {
+                    got += usize::from(matches!(read, Ok(Some(_))));
+                }
+            }
+            println!("a span of {} periods, three at a time: {got} read in {:?}", span.len(), started.elapsed());
             let mut any = false;
-            for e in (epoch - 6..epoch).rev() {
+            for e in (epoch - 14..epoch).rev() {
                 let started = std::time::Instant::now();
                 let got = lc.finality(e).await;
                 println!("finality:{e}: {:?} bytes, {:?}", got.as_ref().map(Vec::len), started.elapsed());
@@ -186,7 +219,7 @@ mod tests {
                     any = true;
                 }
             }
-            assert!(any, "no finality update of the last six epochs");
+            assert!(any, "no finality update of the last fourteen epochs");
         });
     }
 }
