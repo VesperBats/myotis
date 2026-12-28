@@ -105,6 +105,14 @@ its trust anchors and release checks.
   fixes RUSTSEC-2026-0220 (wrong results of some shifts). No use in the engine
   was found that the fault reaches (#988).
 
+### Security
+
+- hickory-resolver 0.26.4, for its security release: unbounded memory
+  allocation when parsing a question section, a UDP client that stops
+  listening for the answer after a malformed message, and DNSSEC validation
+  and cache fixes. It is used by the EIP-1459 DNS walk on desktop, the daemon,
+  `myotis-rpcd` and the Node addon, not on Android or iOS (#965).
+
 ## [0.1.25] - 2026-11-26
 
 ### Added
