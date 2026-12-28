@@ -17,6 +17,11 @@
 // napi-rs Node binding in `myotis-node` calls these by Rust path — linking the
 // rlib does not reliably resolve `extern "C"` imports of no_mangle symbols).
 mod addrhist;
+#[cfg(feature = "swarm")]
+#[allow(dead_code)] // its first reader comes with the catalog (docs/ideas/swarm-client-plan.md)
+mod swarmfetch;
+#[cfg(feature = "swarm")]
+mod swarmnode;
 pub mod capi;
 pub mod catalog;
 mod eljson;
