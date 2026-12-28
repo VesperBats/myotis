@@ -9359,10 +9359,17 @@ impl ElReader {
                 || (number < head
                     && self.anchor.recent_head_at(number).is_some_and(|r| r.linked && r.hash == *hash))
         };
-        let (report, active) = {
+        let (mut report, active) = {
             let state = self.activity.lock().ok()?;
             (state.report(after, head, is_ancestor), state.is_active())
         };
+        // The fork schedule at the head's proven time: whether its blocks
+        // commit to a BAL, the hosts' cue to push their watch list (#974).
+        // A head state not yet known reads as no.
+        report.bals = self
+            .anchor
+            .optimistic_head_state()
+            .is_some_and(|h| myotis_evm::fork::commits_to_bal(self.chain_id, h.number, h.timestamp));
         if active {
             self.ensure_activity_follower();
         }
@@ -20317,6 +20324,21 @@ mod pre_broadcast_tests {
         assert_eq!(at_100.slots.len(), 1);
         assert!(reader.follow_for(100, [4; 32], [0xee; 32], None).is_none(), "another state root");
         assert_eq!(reader.activity_bal_stats.lock().unwrap().primed_calls, 1);
+    }
+
+    /// The activity report says whether the head's blocks commit to a BAL by
+    /// the chain's fork schedule at the head's proven time: on mainnet not one
+    /// second before Amsterdam, and from its first second on (#974).
+    #[tokio::test]
+    async fn the_activity_report_names_bals_from_the_forks_first_second_on() {
+        use myotis_evm::fork::AMSTERDAM_TIME;
+        assert!(offline_reader(None).await.activity_report(0).is_none(), "no head yet: no report");
+        let before = offline_reader(Some(AMSTERDAM_TIME - 1)).await.activity_report(99).expect("a head");
+        assert!(!before.bals);
+        let at = offline_reader(Some(AMSTERDAM_TIME)).await.activity_report(99).expect("a head");
+        assert!(at.bals);
+        // The signal answers with nothing watched too: a host reads it before its first push.
+        assert!(at.watching.is_empty());
     }
 
     #[test]

@@ -468,7 +468,13 @@ uniffi::setup_scaffolding!();
 ///      so a host that implements the port is never paired with an engine that
 ///      ignores it. `RustChainHandle` reads the key; the JVM desktop/daemon,
 ///      Android, iOS and the Node addon call the setter.
-pub const ABI_VERSION: i32 = 64;
+/// v65: "blockAccessLists" on the `address_activity_json` answer (#974): whether the
+///      chain's fork schedule has the head's blocks commit to a block access list
+///      (Amsterdam on; mainnet from 2027-01-26 14:40:23 UTC, Gnosis not yet), read at the
+///      head's proven timestamp. The hosts push their watch list only while it is true.
+///      A payload extension, no signature change — bumped, as v61 was, so a host that
+///      waits for the key is never paired with an engine that never sends it.
+pub const ABI_VERSION: i32 = 65;
 
 // Keep the workspace edge alive so `cargo build -p myotis-engine` type-checks the
 // consensus crate too.

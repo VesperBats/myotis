@@ -38,13 +38,24 @@ On `ChainHandle` (`io.myotis.api`), in the style of the log index config:
     {"address": "0x1c7d…", "block": 11959151, "blockHash": "0x…",
      "blockTimestamp": 1764001812, "via": ["log"]}
   ],
-  "watching": ["0x1c7d…", "0x7b79…"]
+  "watching": ["0x1c7d…", "0x7b79…"],
+  "blockAccessLists": true
 }
 ```
 
+`blockAccessLists` says whether the chain's fork schedule has the head's blocks
+commit to a block access list: the head's proven timestamp is past the chain's
+Amsterdam fork in the engine's fork table (`myotis_evm::fork::commits_to_bal`,
+the same table that picks the EVM's rules). That is Sepolia since 2026-10-06,
+mainnet from 2027-01-26 14:40:23 UTC, and Gnosis and Chiado once their tables gain
+Amsterdam. Before it no block can cover the account side, so a watch costs a
+header window per head and answers nothing a proof would not; the Myotis apps
+push their Watch tab only while it is true (#974). It is answered with nothing
+watched as well, so a host can read it before its first push.
+
 C: `myotis_set_activity_watch` and `myotis_address_activity_json`. iOS:
 `io.myotis.engine.ios.ChainHandle`, with the same names. ABI 51; a touch's
-`blockTimestamp` (unix seconds, from the block's verified header) since ABI 63 (#940).
+`blockTimestamp` (unix seconds, from the block's verified header) since ABI 63 (#940); `blockAccessLists` since ABI 65 (#974).
 
 ## What a report promises
 

@@ -278,6 +278,13 @@ pub struct ActivityReport {
     pub touched: Vec<Touch>,
     /// The watch list the report was made against, ascending.
     pub watching: Vec<[u8; 20]>,
+    /// Whether the chain's fork schedule has blocks commit to a BAL at the
+    /// head (Amsterdam on, `myotis_evm::fork::commits_to_bal`): only then can
+    /// a verified BAL cover the account side and carry followed state, so
+    /// only then does a watch list buy more than a header window per head.
+    /// The hosts push their list on this (#974). Set by the reader, which
+    /// knows the chain and the head's proven timestamp; false here.
+    pub bals: bool,
 }
 
 /// The watch list and the follower's run of verified blocks.
@@ -767,6 +774,7 @@ impl ActivityState {
                 log_gaps: Vec::new(),
                 touched: Vec::new(),
                 watching,
+                bals: false,
             };
         }
         // Kept blocks above the head (it moved back), or above the highest one
@@ -811,7 +819,7 @@ impl ActivityState {
                 }
             }
         }
-        ActivityReport { from, to, base, account_gaps, log_gaps, touched, watching }
+        ActivityReport { from, to, base, account_gaps, log_gaps, touched, watching, bals: false }
     }
 }
 

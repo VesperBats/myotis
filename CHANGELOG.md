@@ -19,6 +19,14 @@ its trust anchors and release checks.
 
 ## [Unreleased]
 
+### Added
+
+- The address-activity answer says whether the chain's blocks commit to a
+  block access list yet (`"blockAccessLists"`), from the engine's fork table at
+  the head's proven time: mainnet from its Amsterdam fork on, Sepolia now,
+  Gnosis not yet. Hosts push their watch list only while it is true (#685,
+  #974). Engine ABI 65.
+
 ## [0.1.26] - 2026-12-28
 
 Update before 2027-01-26: from that day on, earlier releases no longer follow
