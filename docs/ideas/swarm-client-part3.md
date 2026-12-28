@@ -1,8 +1,8 @@
 # The Swarm client, part 3: state1 in front of the snap reads (design)
 
-Status: design, 2026-12-28. Built: the node's ownership, the seam, the account read and
-its install behind `MYOTIS_SWARM_STATE=on` (PR 1 below, accounts only). Not built: slots
-and code, and the EVM's oracle (PR 2). Part of
+Status: design, 2026-12-28. Built: the node's ownership, the seam, its install behind
+`MYOTIS_SWARM_STATE=on`, and the three reads: accounts (PR 1 below), slots and code
+(PR 2). Not built: the EVM's oracle (PR 3). Part of
 [swarm-client-plan.md](swarm-client-plan.md). `R` is `rust/swarm-datasets/reader/src`,
 `N` is `rust/myotis-net/src/el`, `E` is `rust/myotis-engine/src`; `F` is
 `ethswarm-format` at the pinned commit.
@@ -66,10 +66,12 @@ pub const VERIFY_SWARM_STATE: &str = "swarmState";
 /// `None`: not available, ask the peers.
 pub type Answer<T> = Pin<Box<dyn Future<Output = Option<T>> + Send>>;
 pub trait StateSource: Send + Sync + 'static {
-    fn account(&self, root: [u8; 32], block: u64, address: [u8; 20]) -> Answer<Option<AccountLeaf>>;
+    fn account(&self, root: [u8; 32], block: u64, address: [u8; 20]) -> Answer<AccountValues>;
+    /// The slot's value without leading zeros, and the account it was proved against.
     fn storage(&self, root: [u8; 32], block: u64, address: [u8; 20], position: [u8; 32])
-        -> Answer<(Option<AccountLeaf>, Vec<u8>)>;
-    fn code(&self, code_hash: [u8; 32]) -> Answer<Vec<u8>>;
+        -> Answer<(AccountValues, Vec<u8>)>;
+    /// The account's code; the caller checks it against the code hash it holds.
+    fn code(&self, root: [u8; 32], block: u64, address: [u8; 20]) -> Answer<Vec<u8>>;
 }
 ```
 
@@ -78,9 +80,16 @@ Installed like the fork watch (`set_fork_watch`, `reader.rs`; a `OnceLock` field
 chain starts, for chain 1 with the `swarm` feature and the switch on.
 
 Call sites in `N/reader.rs`: in `get_account_following` after `followed_account`
-(the precedent: it answers before any peer) and before `get_account_proven`, never
-under Tor; at the top of `get_storage_keyed`; in `get_code_pinned` before
-`fetch_bytecode`. `get_proof` stays p2p (state1 gives values, not node lists).
+(the precedent: it answers before any peer) and before `get_account_proven`; at the top
+of `get_storage_keyed` (`sourced_storage`); in `get_code_pinned` before
+`fetch_bytecode` (`sourced_code`). Account and slot share `source_point`: never under
+Tor, only while the anchor follows the network, a head at most 60 s old. Code is asked
+for at the block and root its account was verified at, whoever verified it, and taken
+only if it hashes to that account's code hash: a code record is found by the hash, so
+the source proves the account again (kept, see below) only to find the version whose
+slices may hold a small code. `get_proof` stays p2p (state1 gives values, not node
+lists).
+
 Results are built as `followed_account` builds them, with
 `verify_method: Some(VERIFY_SWARM_STATE)`; the caller checks
 `keccak256(code) == code_hash` itself.
@@ -118,16 +127,23 @@ node when it names no importer. `host.rs` calls `swarmnode::stop()` directly for
 Tor and idle chains; `tor_on()` moves to `swarmnode`. A dev network switches the
 state reader off (the catalog names mainnet only).
 
-## Two PRs
+## Three PRs
 
-1. **The source, the seam and the three reads.** `E/swarmnode.rs`, `E/addrhist.rs`,
+1. **The source, the seam and the account read.** `E/swarmnode.rs`, `E/addrhist.rs`,
    `E/host.rs` (above); a reader-crate feature `testkit` exporting the synthetic
-   history of `R/state1/vtests.rs` with a `ready` writer; `N/statesource.rs` and
-   the three call sites; `E/swarmstate.rs` (`SwarmState<S: RawChunks>`: fetcher,
-   catalogs, record cache, permits, ready cache; `impl StateSource`; a generic
-   next/wave/feed loop; `install(reader, dir, chain_id)`); the docs and API
-   comments for the new verify method.
-2. **The EVM's oracle.** `PoolOracle::new(.., state: Option<(Arc<dyn StateSource>,
+   history of `R/state1/vtests.rs`; `N/statesource.rs` and its call site;
+   `E/swarmstate.rs` (`SwarmState<S: RawChunks>`: fetcher, catalogs, record cache,
+   permits, ready cache; `impl StateSource`; `install(reader, rt, chain_id, dir)`); the
+   docs and API comments for the new verify method.
+2. **Slots and code.** The seam's `storage` and `code` with their call sites; in
+   `E/swarmstate.rs` one driver for the reader crate's three steps (`drive` over a
+   private `Step` trait: fetch the step's wave at once, feed what it asks for, give up
+   a code slice whose record is not to be had), `slot_at` and `code_at`, a second
+   shelf for the content-addressed chunks of a long code, and the accounts proved kept
+   by `(state root, key)` with their version (256), so that a slot or code read after
+   an account read does not prove the account again. One budget covers the account and
+   what is read under it.
+3. **The EVM's oracle.** `PoolOracle::new(.., state: Option<(Arc<dyn StateSource>,
    u64)>)`, Swarm first in `leaf()`, `fetch_storage`, `fetch_bytecode`, and in
    `prefetch_batch` for all items at once under one budget; `snap_oracle` gets the
    block number; a batched entry in `swarmstate` that shares the version record and
@@ -139,7 +155,15 @@ The synthetic history served through `swarmfetch::tests::Store`, with a
 `Source::Fixed` catalog of the test key: an account present and absent; a slot;
 inline and chunked code; a tampered record (`None`, and not reused); a block above
 the ready record; a ready root that differs; a node that is not ready; no permit
-free; the budget, with paused time. In `myotis-net`, a fake source: its answer
+free; the budget, with paused time. A slot of an account without storage and of no
+account; a contract's slot where the version publishes no storage (`None`, never a zero
+for want of records); inline and chunked code, a code record whose chunks are another
+code's (`None`, not kept, read again once right), a catalog entry without code
+records. **Not covered offline: a slot of a contract that has storage.** The reader
+crate tests that read against its own synthetic storage history
+(`R/state1/svtests.rs`), which stands apart from the account history the engine's tests
+serve; the engine's driver is the same for all three steps, and the live test below
+reads real slots. A joined history in `testkit` would close the gap. In `myotis-net`, a fake source: its answer
 carries `swarmState`, `None` falls to the peers, Tor skips it, `get_proof` never
 asks it.
 

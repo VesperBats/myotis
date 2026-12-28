@@ -1,9 +1,12 @@
-//! Account state from the state1 dataset on Swarm (`docs/ideas/swarm-client-part3.md`):
-//! the engine's [`StateSource`], asked by the reader before it fetches a proof from a peer.
+//! Accounts, storage slots and code from the state1 dataset on Swarm
+//! (`docs/ideas/swarm-client-part3.md`): the engine's [`StateSource`], asked by the reader
+//! before it fetches a proof from a peer.
 //!
 //! **What it answers is verified here, against the state root it is given.** The reader
 //! crate's [`VersionRead`] rebuilds that root from the records read, or ends: an account's
-//! values come out only when the trie under the attested root holds them. The catalog and
+//! values come out only when the trie under the attested root holds them. A slot
+//! ([`SlotRead`]) is proved against the storage root of the account so proved, a code
+//! ([`CodeRead`]) against its code hash. The catalog and
 //! the dataset's `ready` record say where to look and how far the dataset reaches; neither
 //! is proof of anything, and a wrong one costs a read its Swarm answer, never its
 //! correctness.
@@ -25,10 +28,15 @@
 
 use crate::swarmfetch::{FetchError, Fetcher, RawChunks};
 use myotis_net::el::statesource::{AccountValues, Answer, StateSource};
-use myotis_swarm_reader::alloy_primitives::{keccak256, Address, B256};
+use myotis_swarm_reader::alloy_primitives::{keccak256, Address, B256, U256};
 use myotis_swarm_reader::catalog::{Catalogs, Coverage, Part, View};
-use myotis_swarm_reader::state1::step::{read_over, Need, VersionRead};
+use myotis_swarm_reader::state1::account::Account;
+use myotis_swarm_reader::state1::sproof::{code_needed, has_storage};
+use myotis_swarm_reader::state1::sread::{check_code_chunks, Code};
+use myotis_swarm_reader::state1::step::{read_over, CodeRead, Need, SlotRead, VersionRead};
+use myotis_swarm_reader::state1::storage;
 use myotis_swarm_reader::state1::versions::{self, Ready};
+use myotis_swarm_reader::state1::vread::OpenVersion;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -48,6 +56,10 @@ const PERMITS: usize = 32;
 /// Records kept. A cold account read is 55 to 105 of them, most shared with every other
 /// read at the same block and many with reads at later blocks.
 const CACHED: usize = 4096;
+
+/// Accounts proved and kept, with the version each was proved at: a slot or code read
+/// right after an account read (`eth_getCode`, a call's storage) does not prove it again.
+const PROVED: usize = 256;
 
 /// How long a record that was not delivered is not asked for again.
 const MISS_KEPT: Duration = Duration::from_secs(20);
@@ -108,6 +120,10 @@ struct Inner<S: RawChunks> {
     /// wanted.
     installs: std::sync::atomic::AtomicU64,
     records: Mutex<Records>,
+    /// The chunks of long codes, by their address.
+    chunks: Mutex<Records>,
+    /// Accounts proved, by state root and key hash.
+    proved: Mutex<HashMap<(B256, B256), (OpenVersion, Option<Account>)>>,
     /// Signalled when a fetch ends, either way.
     landed: Notify,
     permits: Arc<Semaphore>,
@@ -143,6 +159,8 @@ impl<S: RawChunks> SwarmState<S> {
             catalog_tried: Mutex::new(None),
             installs: std::sync::atomic::AtomicU64::new(0),
             records: Mutex::default(),
+            chunks: Mutex::default(),
+            proved: Mutex::default(),
             landed: Notify::new(),
             permits: Arc::new(Semaphore::new(PERMITS)),
             reach: Mutex::default(),
@@ -160,13 +178,13 @@ impl<S: RawChunks> SwarmState<S> {
         &self.0.catalogs
     }
 
-    /// Where the catalog in use says the accounts at block `n` are: the dataset's owner,
-    /// if `n` is above its base (the base's own block is read differently, and is left to
-    /// the peers).
-    fn place(&self, n: u64) -> Option<Address> {
+    /// Where the catalog in use says `part` of the state at block `n` is: the dataset's
+    /// owner, if `n` is above its base (the base's own block is read differently, and is
+    /// left to the peers).
+    fn place(&self, n: u64, part: Part) -> Option<Address> {
         let catalogs = self.0.catalogs.lock().ok()?;
         let current = catalogs.current()?;
-        let entry = View::new(current.catalog, self.0.slots.chain, (self.0.now)()).state(n, Part::Accounts)?;
+        let entry = View::new(current.catalog, self.0.slots.chain, (self.0.now)()).state(n, part)?;
         match entry.coverage {
             Coverage::State { base, .. } if n > base => Some(entry.owner),
             _ => None,
@@ -227,11 +245,11 @@ impl<S: RawChunks> SwarmState<S> {
         }
     }
 
-    /// Starts fetching the records of `ids` that are neither held, nor being fetched, nor
+    /// Starts fetching the `what` of `ids` that are neither held, nor being fetched, nor
     /// missed a moment ago, as far as permits are free. Each fetch runs to its end whoever
     /// waits for it.
-    fn start(&self, owner: Address, ids: &[B256]) {
-        let Ok(mut records) = self.0.records.lock() else { return };
+    fn start(&self, what: What, ids: &[B256]) {
+        let Ok(mut records) = self.shelf(what).lock() else { return };
         let now = Instant::now();
         records.missed.retain(|_, until| now < *until);
         for id in ids {
@@ -242,9 +260,12 @@ impl<S: RawChunks> SwarmState<S> {
             records.flying.insert(*id);
             let (this, id) = (self.clone(), *id);
             tokio::spawn(async move {
-                let fetched = this.0.fetch.soc(&owner, &id, false).await;
+                let fetched = match what {
+                    What::Record(owner) => this.0.fetch.soc(&owner, &id, false).await,
+                    What::Chunk => this.0.fetch.chunk(&id, None).await.map(|(_, data)| data),
+                };
                 drop(permit);
-                if let Ok(mut records) = this.0.records.lock() {
+                if let Ok(mut records) = this.shelf(what).lock() {
                     records.flying.remove(&id);
                     match fetched {
                         Ok(payload) => {
@@ -268,9 +289,19 @@ impl<S: RawChunks> SwarmState<S> {
         }
     }
 
-    /// The record `id`, from the cache or a fetch, by `deadline`. `None`: not delivered,
-    /// not in time, or no permit was free to ask.
-    async fn record(&self, owner: Address, id: B256, deadline: Instant) -> Option<Vec<u8>> {
+    /// Where what was fetched is kept: the dataset's records by their identifier, a code's
+    /// chunks by their address. Two shelves, so that an address a code record names never
+    /// stands in for a record.
+    fn shelf(&self, what: What) -> &Mutex<Records> {
+        match what {
+            What::Record(_) => &self.0.records,
+            What::Chunk => &self.0.chunks,
+        }
+    }
+
+    /// The record or chunk `id`, from the cache or a fetch, by `deadline`. `None`: not
+    /// delivered, not in time, or no permit was free to ask.
+    async fn record(&self, what: What, id: B256, deadline: Instant) -> Option<Vec<u8>> {
         loop {
             // Registered before the state is looked at, so that a fetch landing in between
             // is not missed.
@@ -278,7 +309,7 @@ impl<S: RawChunks> SwarmState<S> {
             tokio::pin!(landed);
             landed.as_mut().enable();
             {
-                let records = self.0.records.lock().ok()?;
+                let records = self.shelf(what).lock().ok()?;
                 if let Some(payload) = records.held.get(&id) {
                     return Some(payload.clone());
                 }
@@ -286,10 +317,10 @@ impl<S: RawChunks> SwarmState<S> {
                     return None;
                 }
             }
-            self.start(owner, &[id]);
-            if !self.0.records.lock().ok()?.flying.contains(&id) {
+            self.start(what, &[id]);
+            if !self.shelf(what).lock().ok()?.flying.contains(&id) {
                 // Not started (no permit), or it ended already: one more look, then give up.
-                let records = self.0.records.lock().ok()?;
+                let records = self.shelf(what).lock().ok()?;
                 return records.held.get(&id).cloned();
             }
             tokio::time::timeout_at(deadline, landed).await.ok()?;
@@ -297,33 +328,21 @@ impl<S: RawChunks> SwarmState<S> {
     }
 
     /// Forgets a record a read refused: the next read fetches it again.
-    fn forget(&self, id: &B256) {
-        if let Ok(mut records) = self.0.records.lock() {
+    fn forget(&self, what: What, id: &B256) {
+        if let Ok(mut records) = self.shelf(what).lock() {
             records.held.remove(id);
         }
     }
 
-    /// The account with key hash `key` in the state under `root`, the state root of block
-    /// `n`, or `None` when this reader cannot say within its budget.
-    pub async fn account_at(&self, root: B256, n: u64, key: B256) -> Option<Option<myotis_swarm_reader::state1::account::Account>> {
-        if !self.0.on.load(Ordering::Relaxed) {
-            return None;
-        }
-        let owner = self.place(n)?;
-        if !self.reaches(owner, n, &root) {
-            return None;
-        }
-        // A node in its first seconds, or with a peer or two, misses records that exist:
-        // not asked.
-        if self.0.fetch.peers().is_some_and(|peers| peers < 4) {
-            return None;
-        }
-        let deadline = Instant::now() + BUDGET;
-        let mut read = VersionRead::new(self.0.slots.chain, root, key);
-        let mut waved = false;
+    /// Runs one of the reader crate's steps to its end over the records of `owner`, by
+    /// `deadline`: what the step says it will ask for is fetched at once, and fed as it
+    /// asks. `None`: a record was not read in time, or the step refused one. Then nothing
+    /// refused is kept for the next read to trip over.
+    async fn drive<R: Step>(&self, owner: Address, read: &mut R, deadline: Instant) -> Option<R::Out> {
+        let what = What::Record(owner);
         let mut fed = Vec::new();
         loop {
-            // Also with every record held: a read is run again for each record fed, which
+            // Also with every record held: a step is run again for each record fed, which
             // is work, and it gives way to other tasks and ends at its deadline like a
             // read that waits.
             tokio::task::yield_now().await;
@@ -331,64 +350,237 @@ impl<S: RawChunks> SwarmState<S> {
                 return None;
             }
             let id = match read.next() {
-                Ok(Need::Done(account)) => return Some(account),
+                Ok(Need::Done(out)) => return Some(out),
                 Ok(Need::Record(id)) => id,
-                Err(_) => return None,
+                Err(e) => {
+                    tracing::debug!(error = %format!("{e:#}"), "state1: a read cannot go on");
+                    return None;
+                }
             };
-            if waved {
-                // What of the wave found no permit before starts as others land.
-                self.start(owner, &read.wave());
-            }
-            let Some(payload) = self.record(owner, id, deadline).await else {
+            // Everything the step is known to ask for, at once; what found no permit
+            // before starts as others land.
+            self.start(what, &read.wave());
+            let Some(payload) = self.record(what, id, deadline).await else {
+                if read.skip(id) {
+                    continue;
+                }
                 tracing::debug!(%id, "state1: a record was not read in time");
                 return None;
             };
             if let Err(e) = read.feed(id, payload) {
-                // The record alone was refused, or the step ended (the root did not come
-                // out, so one of the records fed is wrong and it cannot say which): either
-                // way nothing of it is kept for the next read to trip over.
-                self.forget(&id);
+                // The record alone was refused, or the step ended (what it rebuilt did not
+                // come out, so one of the records fed is wrong and it cannot say which):
+                // either way nothing of it is kept.
+                self.forget(what, &id);
                 if read_over(&e) {
                     for id in &fed {
-                        self.forget(id);
+                        self.forget(what, id);
                     }
+                } else if read.skip(id) {
+                    continue;
                 }
                 tracing::debug!(error = %format!("{e:#}"), "state1: a read was refused");
                 return None;
             }
             fed.push(id);
-            if !waved && read.version().is_some() {
-                // The version record is in: everything the read asks for whatever the
-                // records hold, at once.
-                waved = true;
-                self.start(owner, &read.wave());
+        }
+    }
+
+    /// The account with key hash `key` under `root`, the state root of block `n`, proved,
+    /// with the version it was proved at (what a slot or code read of it starts from).
+    /// `None` when this reader cannot say by `deadline`.
+    async fn proved(&self, root: B256, n: u64, key: B256, deadline: Instant) -> Option<(OpenVersion, Option<Account>)> {
+        if !self.0.on.load(Ordering::Relaxed) {
+            return None;
+        }
+        let owner = self.place(n, Part::Accounts)?;
+        if !self.reaches(owner, n, &root) {
+            return None;
+        }
+        // A node in its first seconds, or with a peer or two, misses records that exist:
+        // not asked. (The probe above runs all the same: its miss costs nothing.)
+        if self.0.fetch.peers().is_some_and(|peers| peers < 4) {
+            return None;
+        }
+        // A read that came out is the same for good: the root names the state.
+        if let Some(done) = self.0.proved.lock().ok()?.get(&(root, key)) {
+            return Some(done.clone());
+        }
+        let mut read = VersionRead::new(self.0.slots.chain, root, key);
+        let account = self.drive(owner, &mut read, deadline).await?;
+        let version = read.version()?;
+        if let Ok(mut proved) = self.0.proved.lock() {
+            if proved.len() >= PROVED {
+                proved.clear();
+            }
+            proved.insert((root, key), (version.clone(), account.clone()));
+        }
+        Some((version, account))
+    }
+
+    /// The account with key hash `key` in the state under `root`, the state root of block
+    /// `n`, or `None` when this reader cannot say within its budget.
+    pub async fn account_at(&self, root: B256, n: u64, key: B256) -> Option<Option<Account>> {
+        Some(self.proved(root, n, key, Instant::now() + BUDGET).await?.1)
+    }
+
+    /// The value at the raw `position` of the account with key hash `key` in that state
+    /// (zero: the slot holds none, or there is no such account), with the account, or
+    /// `None` when this reader cannot say within its budget: one budget for the account
+    /// and the slot. The slot is proved against the storage root of the account proved.
+    pub async fn slot_at(&self, root: B256, n: u64, key: B256, position: B256) -> Option<(Option<Account>, U256)> {
+        let deadline = Instant::now() + BUDGET;
+        let (version, account) = self.proved(root, n, key, deadline).await?;
+        let Some(held) = account.clone() else { return Some((None, U256::ZERO)) };
+        if !has_storage(&held) {
+            return Some((account, U256::ZERO));
+        }
+        let owner = self.place(n, Part::Storage)?;
+        let mut read = SlotRead::at_version(version, key, held, position);
+        let value = self.drive(owner, &mut read, deadline).await?;
+        Some((account, value))
+    }
+
+    /// The code of the account with key hash `key` in that state (empty: none, or no such
+    /// account), checked against the code hash of the account proved, or `None` when this
+    /// reader cannot say within its budget.
+    pub async fn code_at(&self, root: B256, n: u64, key: B256) -> Option<Vec<u8>> {
+        let deadline = Instant::now() + BUDGET;
+        let (version, account) = self.proved(root, n, key, deadline).await?;
+        let Some(account) = account else { return Some(Vec::new()) };
+        let Some(code_hash) = code_needed(&account) else { return Some(Vec::new()) };
+        let owner = self.place(n, Part::Code)?;
+        let mut read = CodeRead::at_version(version, account);
+        match self.drive(owner, &mut read, deadline).await? {
+            Code::Empty => Some(Vec::new()),
+            Code::Inline(code) => Some(code),
+            Code::Chunks { length, chunks } => {
+                // Content-addressed, a handful at most (the record's decoder bounds them).
+                self.start(What::Chunk, &chunks);
+                let mut data = Vec::with_capacity(chunks.len());
+                for address in &chunks {
+                    data.push(self.record(What::Chunk, *address, deadline).await?);
+                }
+                match check_code_chunks(code_hash, length, &chunks, &data) {
+                    Ok(code) => Some(code),
+                    Err(e) => {
+                        // The code record or a chunk is wrong, and nothing says which.
+                        self.forget(What::Record(owner), &storage::id::code(self.0.slots.chain, &code_hash));
+                        for address in &chunks {
+                            self.forget(What::Chunk, address);
+                        }
+                        tracing::debug!(error = %format!("{e:#}"), "state1: a code's chunks were refused");
+                        None
+                    }
+                }
             }
         }
+    }
+}
+
+/// What a fetch is of: a record of the dataset, a single-owner chunk of its owner found by
+/// its identifier, or a content-addressed chunk found by its address.
+#[derive(Clone, Copy)]
+enum What {
+    Record(Address),
+    Chunk,
+}
+
+/// A read of the reader crate, step by step: an account, a slot, a code.
+trait Step {
+    type Out;
+    fn next(&self) -> myotis_swarm_reader::anyhow::Result<Need<Self::Out>>;
+    fn feed(&mut self, id: B256, payload: Vec<u8>) -> myotis_swarm_reader::anyhow::Result<()>;
+    /// The records the read is known to ask for, which are fetched at once.
+    fn wave(&self) -> Vec<B256>;
+    /// Gives up record `id`, which the read asked for and did not get: whether it goes on
+    /// without it.
+    fn skip(&mut self, _id: B256) -> bool {
+        false
+    }
+}
+
+impl Step for VersionRead {
+    type Out = Option<Account>;
+    fn next(&self) -> myotis_swarm_reader::anyhow::Result<Need<Self::Out>> {
+        VersionRead::next(self)
+    }
+    fn feed(&mut self, id: B256, payload: Vec<u8>) -> myotis_swarm_reader::anyhow::Result<()> {
+        VersionRead::feed(self, id, payload)
+    }
+    fn wave(&self) -> Vec<B256> {
+        VersionRead::wave(self)
+    }
+}
+
+impl Step for SlotRead {
+    type Out = U256;
+    fn next(&self) -> myotis_swarm_reader::anyhow::Result<Need<Self::Out>> {
+        SlotRead::next(self)
+    }
+    fn feed(&mut self, id: B256, payload: Vec<u8>) -> myotis_swarm_reader::anyhow::Result<()> {
+        SlotRead::feed(self, id, payload)
+    }
+    fn wave(&self) -> Vec<B256> {
+        SlotRead::wave(self)
+    }
+}
+
+impl Step for CodeRead {
+    type Out = Code;
+    fn next(&self) -> myotis_swarm_reader::anyhow::Result<Need<Self::Out>> {
+        CodeRead::next(self)
+    }
+    fn feed(&mut self, id: B256, payload: Vec<u8>) -> myotis_swarm_reader::anyhow::Result<()> {
+        CodeRead::feed(self, id, payload)
+    }
+    fn wave(&self) -> Vec<B256> {
+        CodeRead::wave(self)
+    }
+    /// A slice of small codes whose record is not to be had is given up: the code may be
+    /// in another, or have a record of its own.
+    fn skip(&mut self, id: B256) -> bool {
+        CodeRead::skip(self, id).unwrap_or(false)
+    }
+}
+
+/// What the engine's seam says of an account, proved present or absent.
+fn values(account: Option<Account>) -> AccountValues {
+    match account {
+        Some(a) => AccountValues {
+            exists: true,
+            nonce: a.nonce,
+            balance: a.balance.to_be_bytes_trimmed_vec(),
+            storage_root: a.storage_root.0,
+            code_hash: a.code_hash.0,
+        },
+        None => AccountValues {
+            exists: false,
+            nonce: 0,
+            balance: Vec::new(),
+            storage_root: myotis_swarm_reader::state1::account::EMPTY_ROOT.0,
+            code_hash: myotis_swarm_reader::state1::account::EMPTY_CODE.0,
+        },
     }
 }
 
 impl<S: RawChunks> StateSource for SwarmState<S> {
     fn account(&self, state_root: [u8; 32], block: u64, address: [u8; 20]) -> Answer<AccountValues> {
         let this = self.clone();
+        Box::pin(async move { Some(values(this.account_at(B256::from(state_root), block, keccak256(address)).await?)) })
+    }
+
+    fn storage(&self, state_root: [u8; 32], block: u64, address: [u8; 20], position: [u8; 32]) -> Answer<(AccountValues, Vec<u8>)> {
+        let this = self.clone();
         Box::pin(async move {
-            let account = this.account_at(B256::from(state_root), block, keccak256(address)).await?;
-            Some(match account {
-                Some(a) => AccountValues {
-                    exists: true,
-                    nonce: a.nonce,
-                    balance: a.balance.to_be_bytes_trimmed_vec(),
-                    storage_root: a.storage_root.0,
-                    code_hash: a.code_hash.0,
-                },
-                None => AccountValues {
-                    exists: false,
-                    nonce: 0,
-                    balance: Vec::new(),
-                    storage_root: myotis_swarm_reader::state1::account::EMPTY_ROOT.0,
-                    code_hash: myotis_swarm_reader::state1::account::EMPTY_CODE.0,
-                },
-            })
+            let (account, value) = this.slot_at(B256::from(state_root), block, keccak256(address), B256::from(position)).await?;
+            Some((values(account), value.to_be_bytes_trimmed_vec()))
         })
+    }
+
+    fn code(&self, state_root: [u8; 32], block: u64, address: [u8; 20]) -> Answer<Vec<u8>> {
+        let this = self.clone();
+        Box::pin(async move { this.code_at(B256::from(state_root), block, keccak256(address)).await })
     }
 }
 
@@ -466,7 +658,7 @@ pub fn install(reader: &Arc<myotis_net::el::reader::ElReader>, rt: &tokio::runti
     let install = state.0.installs.fetch_add(1, Ordering::SeqCst) + 1;
     crate::swarmnode::set_wanted(crate::swarmnode::Reader::State, true);
     reader.set_state_source(Arc::new(state.clone()));
-    tracing::info!("state1: accounts are read from Swarm first (MYOTIS_SWARM_STATE)");
+    tracing::info!("state1: accounts, storage and code are read from Swarm first (MYOTIS_SWARM_STATE)");
     let (state, alive, dir) = (state.clone(), Arc::downgrade(reader), dir.map(std::path::Path::to_path_buf));
     rt.spawn(async move {
         // Until the reader is torn down or gone. A pause or stop stops the node right
@@ -605,7 +797,12 @@ mod tests {
     /// key, with versions up to `versions` blocks after the base and a `ready` record that
     /// names the last of them at the clock's slot.
     fn world(versions: u64) -> World {
-        let mut history = History::new(Cut::Mainnet, states());
+        world_of(states(), versions)
+    }
+
+    /// The same of these states.
+    fn world_of(states: Vec<State>, versions: u64) -> World {
+        let mut history = History::new(Cut::Mainnet, states);
         let mut roots = vec![history.version(S, &[])];
         for n in S + 1..=S + versions {
             // Every block a slice of its own, newest first.
@@ -624,11 +821,18 @@ mod tests {
     }
 
     fn reader(w: &World) -> SwarmState<Store> {
+        reader_with(w, false)
+    }
+
+    /// A reader whose catalog says the dataset's versions have storage and code, or the
+    /// accounts only.
+    fn reader_with(w: &World, storage: bool) -> SwarmState<Store> {
+        let more = if storage { format!(", {}, {}", storage::KIND_COMPANION, storage::KIND_CODE) } else { String::new() };
         let catalog = format!(
             r#"{{"catalog": {{"schema": 1, "updated": "2026-12-28T00:00:00Z", "movedTo": null, "datasets": [
                 {{"dataset": "state1", "chain": 1, "owner": "{:#x}", "status": "live", "base": {S}, "last": null,
-                  "versions": {{"accounts": true, "storage": false}},
-                  "kinds": [21, 22, 23, 24, 25, 26, 30, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 47],
+                  "versions": {{"accounts": true, "storage": {storage}}},
+                  "kinds": [21, 22, 23, 24, 25, 26, 30, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 47{more}],
                   "paidUntil": "2027-02-07", "batches": []}}]}}}}"#,
             w.owner
         );
@@ -701,6 +905,102 @@ mod tests {
             assert!(!absent.exists && absent.balance.is_empty() && absent.nonce == 0);
             assert_eq!(absent.storage_root, myotis_swarm_reader::state1::account::EMPTY_ROOT.0);
             assert_eq!(absent.code_hash, myotis_swarm_reader::state1::account::EMPTY_CODE.0);
+        });
+    }
+
+    #[test]
+    fn a_slot_of_an_account_without_storage_is_zero_and_any_other_needs_the_versions_storage() {
+        let w = world(1);
+        let root = w.roots[1];
+        for storage in [false, true] {
+            let state = reader_with(&w, storage);
+            rt().block_on(async {
+                read(&state, root, S + 1, key_of(1)).await.expect("the probe found the ready record");
+                // Block 1 made account 1 one without storage: every slot is zero, proved
+                // by the account alone.
+                let (held, value) = state.slot_at(root, S + 1, key_of(1), B256::ZERO).await.expect("answered");
+                assert_eq!(held.as_ref(), w.history.states[1].get(&key_of(1)));
+                assert!(!has_storage(held.as_ref().unwrap()));
+                assert_eq!(value, U256::ZERO);
+                // The account block 1 removed: no account, no slot.
+                assert_eq!(state.slot_at(root, S + 1, key_of(31), B256::ZERO).await, Some((None, U256::ZERO)));
+                // A contract: the history's versions publish no storage, whatever the
+                // catalog says, so the peers are asked. Never a zero for want of records.
+                assert!(has_storage(&w.history.states[1][&key_of(0)]));
+                assert_eq!(state.slot_at(root, S + 1, key_of(0), B256::ZERO).await, None);
+                // Through the seam: by address, the value without leading zeros.
+                let (account, value) = state.storage(root.0, S + 1, address_of(1), [0; 32]).await.expect("answered");
+                assert!(account.exists && value.is_empty());
+                assert_eq!(state.storage(root.0, S + 1, address_of(0), [0; 32]).await, None);
+                // An account proved is not proved again by the next read of it.
+                let asked = w.store.asked.lock().unwrap().len();
+                assert!(state.account_at(root, S + 1, key_of(1)).await.is_some());
+                assert_eq!(w.store.asked.lock().unwrap().len(), asked);
+            });
+        }
+    }
+
+    /// An account whose code is `code`.
+    fn with_code(code: &[u8]) -> Account {
+        Account { code_hash: keccak256(code), ..account(1) }
+    }
+
+    /// Stores `code`'s record as its publisher would: inline, or its chunks and their list.
+    fn add_code(w: &World, code: &[u8]) -> B256 {
+        let rec = if code.len() <= storage::MAX_INLINE_CODE {
+            storage::CodeRec::Inline(code.to_vec())
+        } else {
+            let chunks = code.chunks(storage::CODE_CHUNK).map(|part| w.store.add_file(part)).collect();
+            storage::CodeRec::Chunks { length: code.len() as u32, chunks }
+        };
+        let id = storage::id::code(CHAIN, &keccak256(code));
+        w.store.add_soc(&w.key, &id, &rec.encode().unwrap());
+        id
+    }
+
+    #[test]
+    fn code_is_read_inline_and_in_chunks_and_only_as_the_accounts_hash_names_it() {
+        let short = vec![0x60u8; 300];
+        let long: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        let other: Vec<u8> = (0..10_000u32).map(|i| (i % 241) as u8).collect();
+        let mut all = states();
+        all.truncate(2);
+        all[1].insert(key_of(3), with_code(&short));
+        all[1].insert(key_of(6), with_code(&long));
+        all[1].insert(key_of(9), with_code(&other));
+        let w = world_of(all, 1);
+        let root = w.roots[1];
+        add_code(&w, &short);
+        add_code(&w, &long);
+        // The record of `other` names the chunks of `long`: same length, another code.
+        let wrong = storage::id::code(CHAIN, &keccak256(&other));
+        let chunks: Vec<B256> = long.chunks(storage::CODE_CHUNK).map(|part| w.store.add_file(part)).collect();
+        w.store.add_soc(&w.key, &wrong, &storage::CodeRec::Chunks { length: other.len() as u32, chunks }.encode().unwrap());
+        let state = reader_with(&w, true);
+        rt().block_on(async {
+            read(&state, root, S + 1, key_of(3)).await.expect("the probe found the ready record");
+            assert_eq!(state.code_at(root, S + 1, key_of(3)).await, Some(short.clone()));
+            assert_eq!(state.code_at(root, S + 1, key_of(6)).await, Some(long.clone()));
+            // No code, and no account: empty, without a record.
+            assert_eq!(state.code_at(root, S + 1, key_of(1)).await, Some(Vec::new()));
+            assert_eq!(state.code_at(root, S + 1, key_of(31)).await, Some(Vec::new()));
+            // A code hash the dataset has no record of: the peers are asked.
+            assert_eq!(state.code_at(root, S + 1, key_of(0)).await, None);
+            // Chunks that are not the code: no answer, and the record is not kept.
+            assert_eq!(state.code_at(root, S + 1, key_of(9)).await, None);
+            assert!(!state.0.records.lock().unwrap().held.contains_key(&wrong), "the refused code record was kept");
+            // Put right: read again, and answered.
+            assert_eq!(add_code(&w, &other), wrong);
+            assert_eq!(state.code_at(root, S + 1, key_of(9)).await, Some(other.clone()));
+            // Through the seam, by address.
+            assert_eq!(state.code(root.0, S + 1, address_of(6)).await, Some(long.clone()));
+        });
+        // A catalog whose entry has no code records: not asked at all.
+        let bare = reader_with(&w, false);
+        rt().block_on(async {
+            read(&bare, root, S + 1, key_of(3)).await.expect("the probe found the ready record");
+            assert_eq!(bare.code_at(root, S + 1, key_of(3)).await, None);
+            assert_eq!(bare.code_at(root, S + 1, key_of(1)).await, Some(Vec::new()), "no code needs no record");
         });
     }
 
@@ -809,10 +1109,11 @@ mod tests {
             let held = Arc::clone(&good.0.permits).acquire_many_owned(PERMITS as u32).await.unwrap();
             good.0.records.lock().unwrap().held.clear();
             let asked = w.store.asked.lock().unwrap().len();
-            assert_eq!(good.account_at(w.roots[1], S + 1, key_of(0)).await, None);
+            // (Another account than the one just read, which is kept as proved.)
+            assert_eq!(good.account_at(w.roots[1], S + 1, key_of(1)).await, None);
             assert_eq!(w.store.asked.lock().unwrap().len(), asked);
             drop(held);
-            assert!(good.account_at(w.roots[1], S + 1, key_of(0)).await.is_some());
+            assert!(good.account_at(w.roots[1], S + 1, key_of(1)).await.is_some());
         });
     }
 
@@ -855,7 +1156,7 @@ mod tests {
             assert!(crate::swarmcatalog::ready(&fetch, Instant::now() + Duration::from_secs(60)).await);
             // The ready record: probed in the background by the first read of a block
             // above what is known.
-            let owner = state.place(u64::MAX / 2).expect("the shipped catalog names a live state1");
+            let owner = state.place(u64::MAX / 2, Part::Accounts).expect("the shipped catalog names a live state1");
             let mut ready = None;
             for _ in 0..120 {
                 state.reaches(owner, u64::MAX / 2, &B256::ZERO);
@@ -889,6 +1190,82 @@ mod tests {
                 let again = state.account(ready.state_root.0, ready.block, address).await;
                 println!("  again: {} in {:?}", if again.is_some() { "answered" } else { "no answer" }, warm.elapsed());
                 assert!(answer.is_some(), "{name} was not read");
+            }
+        });
+    }
+    /// Live, on Swarm mainnet: a slot of a small and of a large contract and a code, at the
+    /// newest block the dataset's `ready` record names. Prints how long reads take; asserts
+    /// what the contracts are known to hold (WETH's `decimals`, a non-zero USDT supply, a
+    /// code that hashes to its account's code hash, which the read itself checks).
+    #[test]
+    #[ignore]
+    fn slots_and_code_live() {
+        let node = Arc::new(myotis_swarm::SwarmNode::start(myotis_swarm::SwarmConfig::mainnet()).expect("the node starts"));
+        let fetch = Fetcher::new(Arc::clone(&node));
+        let state = SwarmState::new(fetch.clone(), Slots::MAINNET, Catalogs::new(Source::default(), []));
+        state.set_on(true);
+        let weth = [0xc0, 0x2a, 0xaa, 0x39, 0xb2, 0x23, 0xfe, 0x8d, 0x0a, 0x0e, 0x5c, 0x4f, 0x27, 0xea, 0xd9, 0x08, 0x3c, 0x75, 0x6c, 0xc2];
+        let usdt = [0xda, 0xc1, 0x7f, 0x95, 0x8d, 0x2e, 0xe5, 0x23, 0xa2, 0x20, 0x62, 0x06, 0x99, 0x45, 0x97, 0xc1, 0x3d, 0x83, 0x1e, 0xc7];
+        let position = |n: u8| {
+            let mut p = [0u8; 32];
+            p[31] = n;
+            p
+        };
+        rt().block_on(async {
+            let started = std::time::Instant::now();
+            assert!(crate::swarmcatalog::ready(&fetch, Instant::now() + Duration::from_secs(60)).await);
+            let owner = state.place(u64::MAX / 2, Part::Storage).expect("the shipped catalog names a live state1 with storage");
+            let mut ready = None;
+            for _ in 0..120 {
+                state.reaches(owner, u64::MAX / 2, &B256::ZERO);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                ready = state.0.reach.lock().unwrap().ready.clone();
+                if ready.is_some() {
+                    break;
+                }
+            }
+            let ready = ready.expect("a ready record within two minutes");
+            println!("ready record: block {} after {:?}", ready.block, started.elapsed());
+            let (root, n) = (ready.state_root.0, ready.block);
+            // Each read until it comes out, with the budget per try.
+            for (name, address, slot) in [("WETH decimals (slot 2)", weth, 2u8), ("USDT total supply (slot 1)", usdt, 1)] {
+                let (cold, mut tries, mut answer) = (std::time::Instant::now(), 0, None);
+                while answer.is_none() && tries < 60 {
+                    tries += 1;
+                    answer = state.storage(root, n, address, position(slot)).await;
+                    if answer.is_none() {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                }
+                let value = answer.as_ref().map(|(_, v)| v.iter().map(|b| format!("{b:02x}")).collect::<String>());
+                println!("{name}: {value:?} after {tries} tries, {:?} in all; {} records held", cold.elapsed(), state.0.records.lock().unwrap().held.len());
+                let warm = std::time::Instant::now();
+                let again = state.storage(root, n, address, position(slot)).await;
+                println!("  again: {} in {:?}", if again.is_some() { "answered" } else { "no answer" }, warm.elapsed());
+                let (account, value) = answer.unwrap_or_else(|| panic!("{name} was not read"));
+                assert!(account.exists);
+                if slot == 2 {
+                    assert_eq!(value, vec![18]);
+                } else {
+                    assert!(!value.is_empty());
+                }
+            }
+            for (name, address) in [("WETH", weth), ("USDT", usdt)] {
+                let (cold, mut tries, mut code) = (std::time::Instant::now(), 0, None);
+                while code.is_none() && tries < 60 {
+                    tries += 1;
+                    code = state.code(root, n, address).await;
+                    if code.is_none() {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                }
+                println!("{name} code: {:?} bytes after {tries} tries, {:?} in all", code.as_ref().map(Vec::len), cold.elapsed());
+                let warm = std::time::Instant::now();
+                let again = state.code(root, n, address).await;
+                println!("  again: {} in {:?}", if again.is_some() { "answered" } else { "no answer" }, warm.elapsed());
+                let code = code.unwrap_or_else(|| panic!("the code of {name} was not read"));
+                let account = state.account(root, n, address).await.expect("the account is kept as proved");
+                assert_eq!(keccak256(&code).0, account.code_hash);
             }
         });
     }

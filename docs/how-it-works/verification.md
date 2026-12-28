@@ -232,15 +232,18 @@ tied to the beacon chain. The decision logic lives in `rust/myotis-net/src/el/ve
   up to a block the beacon chain attested, whose state root is the one reported. See
   [address-activity.md](address-activity.md#answering-from-block-access-lists).
 
-- **`swarmState`** (Rust engine, account reads, only where reading state from Swarm is
-  switched on: `MYOTIS_SWARM_STATE=on`, mainnet, off by default) — no proof was fetched
-  from a peer. The engine read the account's records from the state dataset on Swarm
-  (state1) and rebuilt the state root from them; the answer is given only when that root
-  is the one the beacon chain attested for the block the read is anchored at. The engine
-  picks that block as for any other read, so `latest` is the same block whoever answers,
-  and when Swarm does not have the block or does not answer within two seconds, the
-  peers are asked for it as before. The dataset's publisher and its catalog only say
-  where to look. See [swarm-client-part3.md](../ideas/swarm-client-part3.md).
+- **`swarmState`** (Rust engine, account and storage reads, only where reading state
+  from Swarm is switched on: `MYOTIS_SWARM_STATE=on`, mainnet, off by default) — no proof
+  was fetched from a peer. The engine read the account's records from the state dataset
+  on Swarm (state1) and rebuilt the state root from them; the answer is given only when
+  that root is the one the beacon chain attested for the block the read is anchored at.
+  A storage slot is then proved against the storage root of the account so proved. The
+  engine picks the block as for any other read, so `latest` is the same block whoever
+  answers, and when Swarm does not have the block or does not answer within two seconds,
+  the peers are asked for it as before. The dataset's publisher and its catalog only say
+  where to look. Code is content-addressed whoever serves it: bytes from Swarm are the
+  answer only if they hash to the verified account's code hash, and the result keeps the
+  account's `verifyMethod`. See [swarm-client-part3.md](../ideas/swarm-client-part3.md).
 
 When none of these works, the result carries a `failReason` instead (`beaconNotSynced`,
 `peerProofInvalid`, `peerBlockBehindFinalized`, `peerBlockAheadOfAnchor`,

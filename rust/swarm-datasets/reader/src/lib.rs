@@ -14,6 +14,8 @@
 //! at the commit whose format crate this one uses.
 
 // Re-exported so dependents name the same types.
+/// The error type of this crate's reads, for a caller that names it in a signature.
+pub use anyhow;
 pub use ethswarm_format::{alloy_consensus, alloy_eips, alloy_primitives, alloy_rlp};
 pub use ethswarm_format::{bmt, chain, feed, file, format, manifest, soc};
 

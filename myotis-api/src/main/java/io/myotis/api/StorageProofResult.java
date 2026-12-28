@@ -38,7 +38,11 @@ import java.util.List;
  *                              one proven at the finality {@code finalizedSlot} (unless that
  *                              head or finality moved on during the read), one matched to an
  *                              earlier root still in the window a slot below the head
- * @param verifyMethod          "stateRootMatch" / "headerChain" / null
+ * @param verifyMethod          "stateRootMatch" / "headerChain" / "swarmState" (Rust engine,
+ *                              only where state from Swarm is switched on: the account was
+ *                              rebuilt to the attested state root from the state dataset on
+ *                              Swarm and the slot proved against its storage root, with no
+ *                              peer's proof; docs/how-it-works/verification.md) / null
  * @param failReason            null when verified; otherwise a stable reason token
  * @param peerBlockNumber       block the account proof anchors to. Java engine (and
  *                              the Rust engine's Tor path): the serving peer's

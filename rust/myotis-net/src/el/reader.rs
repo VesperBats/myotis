@@ -565,6 +565,17 @@ pub struct VerifiedStorage {
     pub finalized: bool,
 }
 
+/// The block a [`StateSource`](crate::el::statesource::StateSource) is asked for: the
+/// anchor's own, with what labels the answer.
+struct SourcePoint {
+    number: u64,
+    root: [u8; 32],
+    timestamp: u64,
+    slot: i64,
+    bls_verified: bool,
+    hash: Option<[u8; 32]>,
+}
+
 /// A verified contract-code query result (for `eth_getCode`). The bytecode is
 /// content-addressed: `snap_get_bytecode` checks `keccak256(code) == code_hash`,
 /// and `code_hash` itself comes from the beacon-anchored, proof-verified account,
@@ -6467,17 +6478,11 @@ impl ElReader {
         })
     }
 
-    /// The account from the installed [`StateSource`](crate::el::statesource::StateSource),
-    /// if there is one and it answers: at the block this read is anchored at (the
-    /// anchor's head, or its finalized block), under that block's attested state
-    /// root. `None` sends the read to the peers, for the same block: the source
-    /// never chooses it.
-    ///
-    /// The bar is the one a `stateRootMatch` proof clears: the root is one the
-    /// anchor attests, and the source rebuilt it from what it read. So the answer
-    /// is labelled as such a proof is (slot, BLS flag, `blockHash`), with its own
-    /// `verifyMethod`. Not under Tor: the source does not route through it.
-    async fn sourced_account(&self, anchor: ReadAnchor, address: [u8; 20]) -> Option<VerifiedAccount> {
+    /// The installed source and the block a read anchored at `anchor` asks it for, or
+    /// `None` when the source is not to be asked: none installed, Tor routing (the source
+    /// does not route through it), an anchor that does not follow the network, or a head
+    /// too old to be the latest data.
+    fn source_point(&self, anchor: ReadAnchor) -> Option<(&Arc<dyn crate::el::statesource::StateSource>, SourcePoint)> {
         let source = self.state_source.get()?;
         #[cfg(feature = "tor")]
         if crate::el::tor::is_enabled() {
@@ -6490,8 +6495,7 @@ impl ElReader {
         if !self.anchor.finality_is_current() {
             return None;
         }
-        // (number, root, timestamp, slot, BLS flag, hash) of the block answered at.
-        let (number, root, timestamp, slot, bls_verified, hash) = match anchor {
+        Some((source, match anchor {
             ReadAnchor::Head => {
                 let (number, root, timestamp) = self.anchor.optimistic_execution()?;
                 // For the latest data, a source's block older than this is stale, and
@@ -6503,13 +6507,28 @@ impl ElReader {
                     return None;
                 }
                 let attested = self.anchor.find_state_root(&root)?;
-                (number, root, timestamp, attested.slot as i64, attested.bls_verified, self.proven_block_hash(number, &root))
+                SourcePoint { number, root, timestamp, slot: attested.slot as i64, bls_verified: attested.bls_verified, hash: self.proven_block_hash(number, &root) }
             }
             ReadAnchor::Finalized => {
                 let fin = self.anchor.finalized_execution()?;
-                (fin.block_number, fin.state_root, fin.timestamp, fin.slot as i64, true, Some(fin.block_hash))
+                SourcePoint { number: fin.block_number, root: fin.state_root, timestamp: fin.timestamp, slot: fin.slot as i64, bls_verified: true, hash: Some(fin.block_hash) }
             }
-        };
+        }))
+    }
+
+    /// The account from the installed [`StateSource`](crate::el::statesource::StateSource),
+    /// if there is one and it answers: at the block this read is anchored at (the
+    /// anchor's head, or its finalized block), under that block's attested state
+    /// root. `None` sends the read to the peers, for the same block: the source
+    /// never chooses it.
+    ///
+    /// The bar is the one a `stateRootMatch` proof clears: the root is one the
+    /// anchor attests, and the source rebuilt it from what it read. So the answer
+    /// is labelled as such a proof is (slot, BLS flag, `blockHash`), with its own
+    /// `verifyMethod`. Not under Tor: the source does not route through it.
+    async fn sourced_account(&self, anchor: ReadAnchor, address: [u8; 20]) -> Option<VerifiedAccount> {
+        let (source, at) = self.source_point(anchor)?;
+        let SourcePoint { number, root, timestamp, slot, bls_verified, hash } = at;
         let values = source.account(root, number, address).await?;
         let (fin_num, opt_num, synced) = self.anchor_diagnostics();
         Some(VerifiedAccount {
@@ -6536,6 +6555,64 @@ impl ElReader {
             optimistic_block_number: opt_num,
             finalized: anchor == ReadAnchor::Finalized,
         })
+    }
+
+    /// The slot from the installed [`StateSource`](crate::el::statesource::StateSource),
+    /// as [`Self::sourced_account`] reads an account: at the anchor's own block, under
+    /// its attested state root, or `None` for the peers to answer for the same block.
+    /// The source proves the account under that root and the slot under the account's
+    /// storage root, which is what a peer's two proofs establish.
+    async fn sourced_storage(
+        &self,
+        anchor: ReadAnchor,
+        address: [u8; 20],
+        slot: u64,
+        holder: Option<[u8; 20]>,
+        storage_key: [u8; 32],
+    ) -> Option<VerifiedStorage> {
+        let (source, at) = self.source_point(anchor)?;
+        let (account, value) = source.storage(at.root, at.number, address, storage_key).await?;
+        // `value` is empty for a slot that holds none: no leading zeros, whatever the
+        // source hands over.
+        let value: Vec<u8> = value.into_iter().skip_while(|b| *b == 0).collect();
+        let (fin_num, opt_num, synced) = self.anchor_diagnostics();
+        Some(VerifiedStorage {
+            address,
+            slot,
+            holder,
+            storage_key,
+            slot_key_hash: keccak256(&storage_key),
+            found: !value.is_empty(),
+            value,
+            storage_root: if account.exists { account.storage_root } else { EMPTY_TRIE_ROOT },
+            storage_proof_valid: true,
+            block_number: at.number,
+            peer_state_root: at.root,
+            beacon_chain_verified: true,
+            bls_verified: at.bls_verified,
+            matched_beacon_slot: at.slot,
+            verify_method: Some(crate::el::statesource::VERIFY_SWARM_STATE),
+            fail_reason: None,
+            beacon_synced: synced,
+            finalized_block_number: fin_num,
+            optimistic_block_number: opt_num,
+            finalized: anchor == ReadAnchor::Finalized,
+        })
+    }
+
+    /// The code of a verified `account` from the installed source, or `None` for the
+    /// peers to serve it. Code is content-addressed: whoever hands the bytes over, they
+    /// are the answer only if they hash to the account's verified code hash, so the
+    /// verdict stays the account's. The source is asked at the block and root the
+    /// account was verified at; not under Tor, which it does not route through.
+    async fn sourced_code(&self, account: &VerifiedAccount) -> Option<Vec<u8>> {
+        let source = self.state_source.get()?;
+        #[cfg(feature = "tor")]
+        if crate::el::tor::is_enabled() {
+            return None;
+        }
+        let code = source.code(account.peer_state_root, account.block_number, account.address).await?;
+        (keccak256(&code) == account.code_hash).then_some(code)
     }
 
     /// Hand a verified head proof of a watched account to the activity
@@ -7262,6 +7339,9 @@ impl ElReader {
         storage_key: [u8; 32],
     ) -> Result<VerifiedStorage, String> {
         let fin = self.finalized_anchor_for(anchor, "a finalized storage read")?;
+        if let Some(sourced) = self.sourced_storage(anchor, address, slot, holder, storage_key).await {
+            return Ok(sourced);
+        }
         // The holder's peer order when the key names one (a token balance goes
         // where the holder's own account read goes), else the contract's
         // (punicus #253).
@@ -7668,6 +7748,10 @@ impl ElReader {
             || !account.exists
             || account.code_hash == EMPTY_CODE_HASH
         {
+            return Ok(result);
+        }
+        if let Some(code) = self.sourced_code(&account).await {
+            result.code = code;
             return Ok(result);
         }
         let started = Instant::now();
@@ -20228,12 +20312,27 @@ mod pre_broadcast_tests {
         root: [u8; 32],
         values: crate::el::statesource::AccountValues,
         asked: std::sync::Mutex<Vec<([u8; 32], u64, [u8; 20])>>,
+        /// What it says every slot holds, and every code is.
+        slot: Vec<u8>,
+        code: Vec<u8>,
     }
 
     impl crate::el::statesource::StateSource for OneRoot {
         fn account(&self, state_root: [u8; 32], block: u64, address: [u8; 20]) -> crate::el::statesource::Answer<crate::el::statesource::AccountValues> {
             self.asked.lock().unwrap().push((state_root, block, address));
             let answer = (state_root == self.root).then(|| self.values.clone());
+            Box::pin(async move { answer })
+        }
+
+        fn storage(&self, state_root: [u8; 32], block: u64, address: [u8; 20], _position: [u8; 32]) -> crate::el::statesource::Answer<(crate::el::statesource::AccountValues, Vec<u8>)> {
+            self.asked.lock().unwrap().push((state_root, block, address));
+            let answer = (state_root == self.root).then(|| (self.values.clone(), self.slot.clone()));
+            Box::pin(async move { answer })
+        }
+
+        fn code(&self, state_root: [u8; 32], block: u64, address: [u8; 20]) -> crate::el::statesource::Answer<Vec<u8>> {
+            self.asked.lock().unwrap().push((state_root, block, address));
+            let answer = (state_root == self.root).then(|| self.code.clone());
             Box::pin(async move { answer })
         }
     }
@@ -20249,7 +20348,7 @@ mod pre_broadcast_tests {
         // No source installed: the read goes to the peers, of which there are none.
         assert!(reader.get_account(ReadAnchor::Head, a).await.is_err());
         let values = AccountValues { exists: true, nonce: 3, balance: vec![1, 0], storage_root: [8; 32], code_hash: [9; 32] };
-        let source = Arc::new(OneRoot { root: [2; 32], values: values.clone(), asked: Default::default() });
+        let source = Arc::new(OneRoot { root: [2; 32], values: values.clone(), asked: Default::default(), slot: vec![], code: vec![] });
         reader.set_state_source(source.clone());
         let got = reader.get_account(ReadAnchor::Head, a).await.expect("answered with no peer");
         assert_eq!(source.asked.lock().unwrap().as_slice(), &[([2; 32], 100, a)], "asked for the anchor's own head");
@@ -20259,7 +20358,7 @@ mod pre_broadcast_tests {
         assert!(got.beacon_chain_verified && got.peer_proof_valid && !got.finalized && got.fail_reason.is_none());
         // A source that cannot say (another root than it holds) sends the read to the
         // peers: no answer from an older block.
-        let stale = Arc::new(OneRoot { root: [6; 32], values, asked: Default::default() });
+        let stale = Arc::new(OneRoot { root: [6; 32], values, asked: Default::default(), slot: vec![], code: vec![] });
         let other = offline_reader(Some(now_unix())).await;
         other.activity.lock().unwrap().install(vec![record(99, [5; 32], [0; 32], [6; 32]), record(100, [4; 32], [5; 32], [2; 32])], 100);
         other.anchor.set_finality_current(true);
@@ -20278,7 +20377,7 @@ mod pre_broadcast_tests {
         // The finalized block: asked for under its own root, and labelled finalized.
         reader.anchor.set_finality_current(true);
         if let Some(fin) = reader.anchor.finalized_execution() {
-            let at_fin = Arc::new(OneRoot { root: fin.state_root, values: source.values.clone(), asked: Default::default() });
+            let at_fin = Arc::new(OneRoot { root: fin.state_root, values: source.values.clone(), asked: Default::default(), slot: vec![], code: vec![] });
             let third = offline_reader(Some(now_unix())).await;
             third.anchor.set_finality_current(true);
             third.set_state_source(at_fin.clone());
@@ -20291,6 +20390,53 @@ mod pre_broadcast_tests {
         } else {
             panic!("the offline reader has no finalized block: the finalized case is not tested");
         }
+    }
+
+    #[tokio::test]
+    async fn a_state_source_answers_slots_and_code_for_the_anchors_block_and_code_only_by_its_hash() {
+        use crate::el::statesource::{AccountValues, VERIFY_SWARM_STATE};
+        let code = vec![0x60, 0x01, 0x60, 0x02];
+        let a = [0x77; 20];
+        let position = [0x05; 32];
+        let values = AccountValues { exists: true, nonce: 3, balance: vec![1], storage_root: [8; 32], code_hash: keccak256(&code) };
+        // Head 100 (hash [4; 32], root [2; 32]); no peers at all.
+        let with = |source: Arc<OneRoot>| async move {
+            let reader = offline_reader(Some(now_unix())).await;
+            reader.activity.lock().unwrap().install(vec![record(99, [5; 32], [0; 32], [6; 32]), record(100, [4; 32], [5; 32], [2; 32])], 100);
+            reader.anchor.set_finality_current(true);
+            reader.set_state_source(source);
+            reader
+        };
+        // A value with leading zeros, as no honest source hands it over: trimmed.
+        let source = Arc::new(OneRoot { root: [2; 32], values: values.clone(), asked: Default::default(), slot: vec![0, 0, 7, 9], code: code.clone() });
+        let reader = with(source.clone()).await;
+        let got = reader.get_storage_at(ReadAnchor::Head, a, position).await.expect("answered with no peer");
+        assert_eq!(source.asked.lock().unwrap().as_slice(), &[([2; 32], 100, a)], "asked for the anchor's own head");
+        assert_eq!((got.found, got.value.clone(), got.storage_root), (true, vec![7, 9], [8; 32]));
+        assert_eq!((got.storage_key, got.slot_key_hash), (position, keccak256(&position)));
+        assert_eq!((got.block_number, got.peer_state_root, got.verify_method), (100, [2; 32], Some(VERIFY_SWARM_STATE)));
+        assert!(got.storage_proof_valid && got.beacon_chain_verified && !got.finalized && got.fail_reason.is_none());
+        // The code: the account from the source, then its code, taken because it hashes
+        // to the account's code hash.
+        let got = reader.get_code(ReadAnchor::Head, a).await.expect("answered with no peer");
+        assert_eq!((got.code.clone(), got.code_hash, got.verify_method), (code.clone(), keccak256(&code), Some(VERIFY_SWARM_STATE)));
+        // An empty slot: not found, the same verdict.
+        let empty = Arc::new(OneRoot { root: [2; 32], values: values.clone(), asked: Default::default(), slot: vec![], code: vec![0xfe] });
+        let reader = with(empty.clone()).await;
+        let got = reader.get_storage_at(ReadAnchor::Head, a, position).await.expect("answered");
+        assert!(!got.found && got.value.is_empty() && got.verify_method == Some(VERIFY_SWARM_STATE));
+        // Bytes that are not the account's code are not the answer, whoever hands them
+        // over: the peers are asked, of which there are none.
+        assert!(reader.get_code(ReadAnchor::Head, a).await.is_err());
+        // A source that cannot say sends the slot to the peers as well.
+        let silent = Arc::new(OneRoot { root: [6; 32], values, asked: Default::default(), slot: vec![1], code });
+        let reader = with(silent.clone()).await;
+        assert!(reader.get_storage_at(ReadAnchor::Head, a, position).await.is_err());
+        assert_eq!(silent.asked.lock().unwrap().len(), 1);
+        // And an anchor that does not follow the network asks no source for a slot.
+        reader.anchor.set_finality_current(false);
+        assert!(reader.get_storage_at(ReadAnchor::Head, a, position).await.is_err());
+        assert_eq!(silent.asked.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
