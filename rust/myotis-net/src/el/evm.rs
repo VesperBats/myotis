@@ -900,7 +900,7 @@ impl PoolOracle {
     /// of block `block`, which the caller chose and the anchor attests: what the source
     /// answers it has rebuilt to that root, and what it cannot answer the peers are asked
     /// for, under the same root. The first read of this call it cannot answer in its
-    /// serial path, or a prefetch wave it answers nothing of, switches it off for the
+    /// serial path, or a prefetch wave that asks it something and gets no answer, switches it off for the
     /// rest of the call, and so does [`SOURCE_PER_CALL`] of waiting for it in all.
     pub fn with_state(mut self, source: Arc<dyn StateSource>, block: u64, state_root: [u8; 32]) -> PoolOracle {
         self.state = Some(SourcedState { source, block, state_root, off: std::sync::atomic::AtomicBool::new(false), waited: Mutex::default(), answered: Mutex::default() });
@@ -1248,14 +1248,17 @@ impl SnapStateOracle for PoolOracle {
         // answers goes into the sinks and the memo, and the peers' wave below skips
         // it. A wave it answers nothing of ends it for the call.
         if let Some((source, block)) = self.sourced(state_root) {
-            let answers = std::sync::atomic::AtomicUsize::new(0);
-            let answers = &answers;
+            // What the wave put to the source, and what of it came back: a wave that
+            // asked it nothing says nothing about it.
+            let (asked, answers) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
+            let (asked, answers) = (&asked, &answers);
             let wave = async {
                 futures::future::join_all(accounts.iter().map(|(address, slots)| async move {
                     let known = self.leaf_memo.lock().unwrap().get(address).cloned();
                     let leaf = match known {
                         Some(leaf) => leaf,
                         None => {
+                            asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let Some(values) = source.account(*state_root, block, *address).await else { return };
                             let leaf = sourced_leaf(values);
                             // An oversized balance is no account the EVM can hold: left
@@ -1280,6 +1283,7 @@ impl SnapStateOracle for PoolOracle {
                         return;
                     }
                     futures::future::join_all(missing.map(|slot| async move {
+                        asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let read = source.storage(*state_root, block, *address, slot.to_be_bytes::<32>()).await;
                         if let Some(value) = read.and_then(|(_, value)| u256_be(&value)) {
                             proof_sink.put_storage(state_root, address, slot, value);
@@ -1293,6 +1297,7 @@ impl SnapStateOracle for PoolOracle {
                 // hashed here, like a peer's.
                 futures::future::join_all(code_hashes.iter().filter(|hash| code_sink.get(hash).is_none()).map(|hash| async move {
                     let Some(address) = self.sourced_holder(hash) else { return };
+                    asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if let Some(code) = source.code(*state_root, block, address).await.filter(|code| keccak256(code) == *hash) {
                         code_sink.put(hash, code.into());
                         answers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1303,7 +1308,7 @@ impl SnapStateOracle for PoolOracle {
             let _ = self.wait_source(async {
                 let _ = tokio::time::timeout(SOURCE_WAVE, wave).await;
             });
-            if answers.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            if asked.load(std::sync::atomic::Ordering::Relaxed) > 0 && answers.load(std::sync::atomic::Ordering::Relaxed) == 0 {
                 self.give_up_source();
             }
         }
@@ -2138,6 +2143,13 @@ mod tests {
             empty.prefetch_batch(&ROOT, &[(UNKNOWN, vec![]), (BIG, vec![])], &[], &proofs, &codes);
             assert!(proofs.get_account(&ROOT, &BIG).is_none());
             assert!(empty.sourced(&ROOT).is_none(), "still on after a wave without one answer");
+            // A wave that asks it nothing leaves it on: codes whose accounts it did not
+            // answer, and slots of an account the call knows to be absent.
+            let idle = oracle(&runtime, &source);
+            idle.leaf_memo.lock().unwrap().insert(GONE, None);
+            idle.prefetch_batch(&ROOT, &[(GONE, vec![U256::from(1)])], &[[5; 32]], &proofs, &codes);
+            assert_eq!(proofs.get_storage(&ROOT, &GONE, &U256::from(1)), Some(U256::ZERO));
+            assert!(idle.sourced(&ROOT).is_some(), "a wave that asked the source nothing ended it");
             // The call's allowance of waiting, spent: not asked again, answer or not.
             let spent = oracle(&runtime, &source);
             assert!(spent.sourced(&ROOT).is_some());

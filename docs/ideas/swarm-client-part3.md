@@ -161,7 +161,7 @@ state reader off (the catalog names mainnet only).
    `prefetch_batch` asks it for every item at once (accounts, their slots, then the
    codes of the accounts it answered) under one two-second budget before the peers'
    wave, which skips what it answered; a single miss there does not switch it off, a
-   wave without one answer does. All of a call's waiting for the source, answered or
+   wave that asked it something and got no answer does. All of a call's waiting for the source, answered or
    not, is capped at four seconds (`SOURCE_PER_CALL`). An account with a balance over
    32 bytes is no answer. A run may start without a snap peer when a source is set. As
    built, each item is its own read of the source: they share its records, its version
