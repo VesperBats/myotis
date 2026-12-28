@@ -26,8 +26,14 @@
 //! Java side asserts them against `NetworkConfig` — if either side drifts,
 //! a golden test fails.
 
-/// Mainnet fork-id hash (post-BPO2 / Fusaka head), forkNext = 0.
+/// Mainnet fork-id hash (post-BPO2 / Fusaka head), forkNext = Amsterdam.
 pub const MAINNET_FORK_ID_HASH: [u8; 4] = [0x07, 0xc9, 0x46, 0x2e];
+
+/// Mainnet's next fork: Amsterdam (Glamsterdam's EL half), 2027-01-26 14:40:23
+/// UTC (eth-clients/mainnet#20; go-ethereum v1.17.12). Announced until then,
+/// folded into the hash after ([`fork_id_at`]): `successor(0x07c9462e, it) =
+/// 0xb58019c7`, the value geth's own fork-id test pins.
+pub const MAINNET_FORK_NEXT: u64 = 1_800_974_423;
 
 /// Gnosis fork-id hash (Fulu/Osaka head), forkNext = 0.
 pub const GNOSIS_FORK_ID_HASH: [u8; 4] = [0xcf, 0xca, 0x38, 0x7c];
@@ -60,7 +66,8 @@ pub fn fork_id_hash(network: &str) -> Option<[u8; 4]> {
 /// (0 = none) — twin of Java `NetworkConfig.forkNext`.
 pub fn fork_next(network: &str) -> Option<u64> {
     match network {
-        "mainnet" | "gnosis" | "chiado" => Some(0),
+        "gnosis" | "chiado" => Some(0),
+        "mainnet" => Some(MAINNET_FORK_NEXT),
         "sepolia" => Some(SEPOLIA_FORK_NEXT),
         _ => None,
     }
@@ -272,13 +279,24 @@ mod tests {
             fork_id_at(pin, SEPOLIA_FORK_NEXT, SEPOLIA_GLAMSTERDAM),
             (SEPOLIA_GLAMSTERDAM_FORK_ID, 0)
         );
-        // No known fork: the pin, forever. A block-number next never switches.
+        // Mainnet: geth v1.17.12's fork-id test has the same hash on both sides.
         let mainnet = u32::from_be_bytes(MAINNET_FORK_ID_HASH);
-        assert_eq!(fork_next("mainnet"), Some(0));
-        assert_eq!(fork_id_at(mainnet, 0, u64::MAX), (mainnet, 0));
+        assert_eq!(fork_next("mainnet"), Some(MAINNET_FORK_NEXT));
         assert_eq!(
-            fork_id_at(mainnet, 1_150_000, u64::MAX),
-            (mainnet, 1_150_000)
+            fork_id_at(mainnet, MAINNET_FORK_NEXT, MAINNET_FORK_NEXT - 1),
+            (mainnet, MAINNET_FORK_NEXT)
+        );
+        assert_eq!(
+            fork_id_at(mainnet, MAINNET_FORK_NEXT, MAINNET_FORK_NEXT),
+            (0xb580_19c7, 0)
+        );
+        // No known fork: the pin, forever. A block-number next never switches.
+        let gnosis = u32::from_be_bytes(GNOSIS_FORK_ID_HASH);
+        assert_eq!(fork_next("gnosis"), Some(0));
+        assert_eq!(fork_id_at(gnosis, 0, u64::MAX), (gnosis, 0));
+        assert_eq!(
+            fork_id_at(gnosis, 1_150_000, u64::MAX),
+            (gnosis, 1_150_000)
         );
         assert_eq!(fork_next("holesky"), None);
     }

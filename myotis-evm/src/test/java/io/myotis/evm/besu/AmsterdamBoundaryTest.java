@@ -25,10 +25,10 @@ import org.junit.jupiter.api.Test;
 /**
  * The AMSTERDAM fork boundary (Glamsterdam's EL half), twinned with the Rust
  * engine's `amsterdam_boundaries_map_on_every_chain` — deliberately ASYMMETRIC:
- * at Sepolia's activation the Rust engine selects revm's AMSTERDAM, while this
+ * at mainnet's and Sepolia's activation the Rust engine selects revm's AMSTERDAM, while this
  * engine REFUSES (Besu 26.4 cannot price Amsterdam) instead of silently
  * executing the block under Osaka rules. A second earlier is Osaka on both;
- * mainnet and gnosis have no Amsterdam date and stay Osaka on both.
+ * gnosis has no Amsterdam date and stays Osaka on both.
  */
 class AmsterdamBoundaryTest {
 
@@ -57,16 +57,20 @@ class AmsterdamBoundaryTest {
 
     @Test
     void secondBeforeAmsterdamStaysOsaka() {
-        EvmFactory.EvmAndPrecompiles built =
-                EvmFactory.buildForBlock(ctx(SEPOLIA, EvmFactory.SEPOLIA_AMSTERDAM_TIME - 1));
-        assertEquals(EvmSpecVersion.OSAKA, built.specVersion());
-        assertNotNull(built.precompiles().get(P256), "the Osaka precompile set is served");
+        for (BlockContext c : new BlockContext[] {
+                ctx(SEPOLIA, EvmFactory.SEPOLIA_AMSTERDAM_TIME - 1),
+                ctx(1L, EvmFactory.AMSTERDAM_TIME - 1)}) {
+            EvmFactory.EvmAndPrecompiles built = EvmFactory.buildForBlock(c);
+            assertEquals(EvmSpecVersion.OSAKA, built.specVersion());
+            assertNotNull(built.precompiles().get(P256), "the Osaka precompile set is served");
+        }
     }
 
     @Test
     void amsterdamTimestampIsRefusedNotPricedAsOsaka() {
-        for (long ts : new long[] {EvmFactory.SEPOLIA_AMSTERDAM_TIME, Long.MAX_VALUE}) {
-            BlockContext c = ctx(SEPOLIA, ts);
+        for (BlockContext c : new BlockContext[] {
+                ctx(SEPOLIA, EvmFactory.SEPOLIA_AMSTERDAM_TIME), ctx(SEPOLIA, Long.MAX_VALUE),
+                ctx(1L, EvmFactory.AMSTERDAM_TIME), ctx(1L, Long.MAX_VALUE)}) {
             assertUnsupportedFork(assertThrows(EvmExecutionException.class,
                     () -> EvmFactory.buildForBlock(c)));
             // The build-nothing check refuses too: callers that answer without an
@@ -77,14 +81,14 @@ class AmsterdamBoundaryTest {
     }
 
     @Test
-    void mainnetAndGnosisHaveNoAmsterdamDate() {
-        // Sepolia's activation must not flip them, nor may any far-future timestamp.
-        for (long chainId : new long[] {1L, 100L}) {
-            for (long ts : new long[] {EvmFactory.SEPOLIA_AMSTERDAM_TIME, Long.MAX_VALUE}) {
-                assertEquals(EvmSpecVersion.OSAKA,
-                        EvmFactory.buildForBlock(ctx(chainId, ts)).specVersion(),
-                        "chain " + chainId + " at " + ts);
-            }
+    void eachChainKeepsItsOwnAmsterdamDate() {
+        // Sepolia's activation must not flip mainnet.
+        assertEquals(EvmSpecVersion.OSAKA,
+                EvmFactory.buildForBlock(ctx(1L, EvmFactory.SEPOLIA_AMSTERDAM_TIME)).specVersion());
+        // Gnosis has no date: neither activation flips it, nor any far-future timestamp.
+        for (long ts : new long[] {EvmFactory.SEPOLIA_AMSTERDAM_TIME, EvmFactory.AMSTERDAM_TIME, Long.MAX_VALUE}) {
+            assertEquals(EvmSpecVersion.OSAKA,
+                    EvmFactory.buildForBlock(ctx(100L, ts)).specVersion(), "gnosis at " + ts);
         }
     }
 

@@ -12,11 +12,11 @@
 //! here: revm's `SpecId::SHANGHAI` predates the Cancun KZG point-evaluation
 //! precompile (0x0A), exactly as intended.
 //!
-//! One deliberate asymmetry with the Java cascade: the AMSTERDAM rung (sepolia
-//! only, [`SEPOLIA_AMSTERDAM_TIME`]). revm prices Amsterdam, so this table
+//! One deliberate asymmetry with the Java cascade: the AMSTERDAM rung (mainnet,
+//! [`AMSTERDAM_TIME`], and sepolia, [`SEPOLIA_AMSTERDAM_TIME`]). revm prices Amsterdam, so this table
 //! SERVES it; the Java engine's Besu (26.4) cannot, so `EvmFactory` REFUSES the
 //! same blocks with a permanent error until its Besu bump adds the rung. Both
-//! sides pin the same activation constant.
+//! sides pin the same activation constants.
 
 use revm::primitives::hardfork::SpecId;
 
@@ -36,6 +36,10 @@ pub const PRAGUE_TIME: u64 = 1_746_612_311;
 /// Mainnet Osaka (Fusaka's EL fork: CLZ, P256VERIFY, ModExp repricing) —
 /// go-ethereum MainnetChainConfig.OsakaTime (2025-12-03).
 pub const OSAKA_TIME: u64 = 1_764_798_551;
+/// Mainnet Amsterdam (Glamsterdam's EL fork) — go-ethereum MainnetChainConfig
+/// AmsterdamTime, eth-clients/mainnet#20: epoch 505600 (2027-01-26 14:40:23 UTC).
+/// Refused by the Java engine, like [`SEPOLIA_AMSTERDAM_TIME`].
+pub const AMSTERDAM_TIME: u64 = 1_800_974_423;
 
 /// Sepolia fork-activation timestamps (go-ethereum `SepoliaChainConfig`).
 /// Sepolia launched with London active and merged in mid-2022, so anything the
@@ -51,7 +55,7 @@ pub const SEPOLIA_OSAKA_TIME: u64 = 1_760_427_360;
 /// Sepolia Amsterdam — Glamsterdam's EL fork (EIP-8037 state gas, EIP-2780
 /// intrinsic gas, EIP-8038 access repricing, …): ethereum/pm#2205, epoch 353024
 /// (2026-10-06 13:53:36 UTC); alloy-hardforks `SEPOLIA_AMSTERDAM_TIMESTAMP`.
-/// Mainnet and gnosis have no Amsterdam date yet, so they stay on OSAKA.
+/// Gnosis and Chiado have no Amsterdam date yet, so they stay on OSAKA.
 ///
 /// The Java `EvmFactory` pins the same constant but REFUSES blocks at/after it
 /// (Besu 26.4 cannot price Amsterdam) — see the module docs. The twinned tests are
@@ -78,6 +82,9 @@ pub fn spec_for(chain_id: u64, block_number: u64, timestamp: u64) -> Result<Spec
 /// The mainnet cascade: pre-merge forks by block number, post-merge by timestamp
 /// (timestamp checked first — a post-merge block is always past the merge block).
 fn mainnet_spec(block_number: u64, timestamp: u64) -> Result<SpecId, EvmError> {
+    if timestamp >= AMSTERDAM_TIME {
+        return Ok(SpecId::AMSTERDAM);
+    }
     if timestamp >= OSAKA_TIME {
         return Ok(SpecId::OSAKA);
     }
@@ -252,7 +259,7 @@ mod tests {
     fn amsterdam_boundaries_map_on_every_chain() {
         // Twin of the Java AmsterdamBoundaryTest — which REFUSES at T where this
         // serves AMSTERDAM (Besu 26.4 cannot price it); T-1 is Osaka on both.
-        // Sepolia: the only chain with an Amsterdam date.
+        // Sepolia, on its own date.
         let s = 11_155_111u64;
         assert_eq!(
             spec_for(s, 10_000_000, SEPOLIA_AMSTERDAM_TIME).unwrap(),
@@ -266,13 +273,22 @@ mod tests {
             spec_for(s, 10_000_000, u64::MAX).unwrap(),
             SpecId::AMSTERDAM
         );
-        // Mainnet and gnosis have NO Amsterdam date: sepolia's activation must not
-        // flip them, and neither may any far-future timestamp.
+        // Mainnet, on its own: sepolia's activation must not flip it.
         assert_eq!(
             spec_for(1, 25_000_000, SEPOLIA_AMSTERDAM_TIME).unwrap(),
             SpecId::OSAKA
         );
-        assert_eq!(spec_for(1, 25_000_000, u64::MAX).unwrap(), SpecId::OSAKA);
+        assert_eq!(
+            spec_for(1, 25_000_000, AMSTERDAM_TIME - 1).unwrap(),
+            SpecId::OSAKA
+        );
+        assert_eq!(
+            spec_for(1, 25_000_000, AMSTERDAM_TIME).unwrap(),
+            SpecId::AMSTERDAM
+        );
+        assert_eq!(spec_for(1, 25_000_000, u64::MAX).unwrap(), SpecId::AMSTERDAM);
+        // Gnosis has NO Amsterdam date: neither activation may flip it, nor any
+        // far-future timestamp.
         let g = 100u64;
         assert_eq!(
             spec_for(g, 45_000_000, SEPOLIA_AMSTERDAM_TIME).unwrap(),
@@ -285,7 +301,9 @@ mod tests {
     fn amsterdam_time_pins_its_source() {
         // Cross-base pin, like osaka_times_pin_their_sources. Sources:
         // ethereum/pm#2205 (EL timestamp 1791294816) and alloy-hardforks
-        // SEPOLIA_AMSTERDAM_TIMESTAMP.
+        // SEPOLIA_AMSTERDAM_TIMESTAMP; for mainnet eth-clients/mainnet#20, whose
+        // chainspec.json writes the hex form.
+        assert_eq!(AMSTERDAM_TIME, 0x6b58_b057); // 1_800_974_423, 2027-01-26 14:40:23 UTC
         assert_eq!(SEPOLIA_AMSTERDAM_TIME, 0x6ac4_fd60); // 1_791_294_816, 2026-10-06 13:53:36 UTC
     }
 

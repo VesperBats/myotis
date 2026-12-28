@@ -73,10 +73,12 @@ policy, anchoring — is this module's own code, guided by `docs/spec/` and
    geometry — the decoders carry the Deneb and Electra/Fulu branch
    families only, and an unknown family (a Gloas update above all) is
    REFUSED by name at `DecodeUpdate`, never misparsed into the Deneb
-   shape; mainnet pins no Gloas epoch, so this is unreachable today
-   and honest the day one is (the normalized-branch verifier the Gloas
-   proofs need is already ported and fuzz-pinned, waiting for that
-   increment). LC responses carry their fork digest in the context
+   shape. Mainnet's Gloas epoch (505600, 2027-01-26) is not pinned in
+   this engine, so from the fork on it finds no beacon peers and refuses
+   every Gloas answer by its fork digest: the Go engine stops verifying
+   mainnet there until that increment lands (the normalized-branch
+   verifier the Gloas proofs need is already ported and fuzz-pinned,
+   waiting for it). LC responses carry their fork digest in the context
    bytes and the reader APPLIES it: an answer whose digest matches no
    digest this build's fork schedule can produce is refused, not
    silently decoded in the wrong-shape parser.

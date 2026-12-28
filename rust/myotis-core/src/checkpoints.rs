@@ -157,17 +157,18 @@ impl<'a> CheckpointTable<'a> {
 /// (block 26,467,328) through the old top (26,467,996), for v0.1.23 (2026-11-24), from the
 /// old last entry (block 26,476,544) through the old top (26,476,643), for v0.1.24
 /// (2026-11-25), from the old last entry (block 26,485,760) through the old top (26,485,995),
-/// and for v0.1.25 (2026-11-26), from the old last entry (block 26,490,880) through the old top
-/// (26,491,578).
+/// for v0.1.25 (2026-11-26), from the old last entry (block 26,490,880) through the old top
+/// (26,491,578), and for v0.1.26 (2026-12-28), from the old last entry (block 26,497,024)
+/// through the old top (26,497,669).
 /// Each top is the source node's finalized block, cross-checked against Geth 1.17.7 (203 entries
 /// and the top equal). The sidecar `mainnet-1024.hashes.json` records the same, `extended_from`
 /// included.
 pub const MAINNET_PIN: TablePin = TablePin {
-    keccak256: hex32("c4845cbee0b843ff581583c9c04b8b56b6671918146357e82036297779ac7ff1"),
-    entries: 25_877,
+    keccak256: hex32("98afa51c51391001f22e7ca957c2eb31a4e788b480983a0cade08d223f10c751"),
+    entries: 26_101,
     genesis_hash: hex32("d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"),
-    top_number: 26_497_669,
-    top_hash: hex32("b04001762fde59f34ac726578ba1d629836ffc5a9fd981819b8d43bd365b68a9"),
+    top_number: 26_726_488,
+    top_hash: hex32("b1c2c3e10af49f20630b5b26f599cb144e9471ef71a98f00a9f605f8fd0b3c60"),
 };
 
 /// Every mainnet table shipped so far, as `(entries, keccak256 of those entries)`, oldest
@@ -181,6 +182,7 @@ pub const MAINNET_SHIPPED: &[(u64, [u8; 32])] =
         (25_866, hex32("cb318629e238aa34b1439cc62e6ae3bcfc1a564906dcb0e7fc3b4cf5bb7c523a")),
         (25_871, hex32("010a1eb489899bb50571de634be2acf8ebaf3863dc8e3f6a5a120554f029f9be")),
         (25_877, hex32("c4845cbee0b843ff581583c9c04b8b56b6671918146357e82036297779ac7ff1")),
+        (26_101, hex32("98afa51c51391001f22e7ca957c2eb31a4e788b480983a0cade08d223f10c751")),
     ];
 
 /// The embedded mainnet table's bytes, as committed.

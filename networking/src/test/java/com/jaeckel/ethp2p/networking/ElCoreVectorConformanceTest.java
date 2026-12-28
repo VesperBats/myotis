@@ -382,7 +382,9 @@ class ElCoreVectorConformanceTest {
             w.writeString("eth");
             w.writeList(outer -> outer.writeList(tuple -> {
                 tuple.writeValue(Bytes.wrap(NetworkConfig.MAINNET.forkIdHash()));
-                tuple.writeLong(NetworkConfig.MAINNET.forkNext());
+                // A fixed 0, not the config's forkNext: the committed vector is a
+                // synthetic record and must not move with the fork schedule.
+                tuple.writeLong(0L);
             }));
             w.writeString("id");
             w.writeString("v4");
