@@ -19,11 +19,22 @@ pub trait RawChunks: Send + Sync + 'static {
     /// As [`myotis_swarm::SwarmNode::chunk`]: the chunk in wire form, `None` when it was not
     /// delivered (which is never proof that it does not exist).
     fn raw(&self, address: [u8; 32], expect_missing: bool) -> impl Future<Output = Result<Option<Vec<u8>>, SwarmError>> + Send;
+
+    /// How many peers the source reads through, where that is a question: a node with one
+    /// or two can report a chunk that exists as not found. `None` for a source without
+    /// peers of its own (a test's map), which is always ready.
+    fn peers(&self) -> Option<u32> {
+        None
+    }
 }
 
 impl RawChunks for myotis_swarm::SwarmNode {
     fn raw(&self, address: [u8; 32], expect_missing: bool) -> impl Future<Output = Result<Option<Vec<u8>>, SwarmError>> + Send {
         self.chunk(address, expect_missing)
+    }
+
+    fn peers(&self) -> Option<u32> {
+        Some(self.connected_peers())
     }
 }
 
@@ -143,6 +154,11 @@ impl<S: RawChunks> Fetcher<S> {
         Fetcher { source }
     }
 
+    /// The source's peers ([`RawChunks::peers`]).
+    pub fn peers(&self) -> Option<u32> {
+        self.source.peers()
+    }
+
     /// The payload of `owner`'s single-owner chunk with `identifier`: its signature recovers
     /// to `owner` and its address is the one asked for. `expect_missing` is for a record
     /// whose absence is an ordinary answer (a slot nothing was published for): fewer peers
@@ -246,7 +262,7 @@ impl<S: RawChunks> Fetcher<S> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use myotis_swarm_reader::alloy_primitives::keccak256;
     use std::collections::HashMap;
@@ -254,10 +270,29 @@ mod tests {
 
     /// Chunks by address, and how often each was asked for.
     #[derive(Default)]
-    struct Store {
-        chunks: Mutex<HashMap<[u8; 32], Vec<u8>>>,
-        asked: Mutex<Vec<[u8; 32]>>,
-        fail: Mutex<Option<SwarmError>>,
+    pub(crate) struct Store {
+        pub(crate) chunks: Mutex<HashMap<[u8; 32], Vec<u8>>>,
+        pub(crate) asked: Mutex<Vec<[u8; 32]>>,
+        pub(crate) fail: Mutex<Option<SwarmError>>,
+    }
+
+    impl Store {
+        /// Stores the chunk tree of `data`; its reference.
+        pub(crate) fn add_file(&self, data: &[u8]) -> B256 {
+            let mut chunks = self.chunks.lock().unwrap();
+            file::file_tree(data, &mut |address, span, payload| {
+                chunks.insert(address.0, file::chunk_wire(span, payload));
+                Ok(())
+            })
+            .unwrap()
+        }
+
+        /// Stores `key`'s single-owner chunk with `identifier`; its owner.
+        pub(crate) fn add_soc(&self, key: &myotis_core::nodekey::NodeKey, identifier: &B256, payload: &[u8]) -> Address {
+            let (owner, wire) = signed_soc(key, identifier, payload);
+            self.chunks.lock().unwrap().insert(soc::soc_address(identifier, &owner).0, wire);
+            owner
+        }
     }
 
     impl RawChunks for Store {
@@ -293,11 +328,11 @@ mod tests {
     }
 
     /// A deadline no test here reaches.
-    fn soon() -> tokio::time::Instant {
+    pub(crate) fn soon() -> tokio::time::Instant {
         tokio::time::Instant::now() + std::time::Duration::from_secs(30)
     }
 
-    fn rt() -> tokio::runtime::Runtime {
+    pub(crate) fn rt() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_time().build().unwrap()
     }
 
@@ -482,7 +517,7 @@ mod tests {
     }
 
     /// A SOC in wire form, signed by `key`.
-    fn signed_soc(key: &myotis_core::nodekey::NodeKey, identifier: &B256, payload: &[u8]) -> (Address, Vec<u8>) {
+    pub(crate) fn signed_soc(key: &myotis_core::nodekey::NodeKey, identifier: &B256, payload: &[u8]) -> (Address, Vec<u8>) {
         let owner = Address::from_slice(&keccak256(key.public_key_bytes())[12..]);
         let cac = myotis_swarm_reader::bmt::cac_address(payload.len() as u64, payload);
         let digest = soc::signing_digest(identifier, &cac);

@@ -1,6 +1,6 @@
 # The Swarm client: plan
 
-Status: plan, 2026-12-28. Part 1 is built; nothing calls its fetch layer yet. The rule this implements is
+Status: plan, 2026-12-28. Parts 1 and 2 are built; no dataset is read through them yet. The rule this implements is
 `.claude/agent/data-sources.md` (*Data from Swarm*); where the two differ, the rule
 holds. Branch: parts into `feature/swarm-datasets`.
 
@@ -65,7 +65,11 @@ than addr1 stay off unless the host turns them on.
    of `addrhist`; one change: a node replaced for another network is stopped at once)
    and `swarmfetch` (checked SOC, chunk and file reads). addr1 keeps working through
    the shared node.
-2. **The catalog.** Who decides the node's network and its stops (above). The default
+2. **The catalog (built, `swarmcatalog.rs`).** A feed's newest catalog read through
+   the checked reads, brought up to date when the reader crate says it is due, and kept
+   across restarts (`swarm-catalogs.json`). Not yet: the engine holding one, the setting
+   reaching it, and who decides the node's network and its stops; they come with the
+   first reader that needs them, part 3. As planned at first: the default
    catalog and the feed, kept across restarts; the
    setting (`Source`); which entry answers which block.
 3. **state1 in front of the snap reads.** The `ready` probe; account, storage and code
