@@ -1,0 +1,148 @@
+# The Swarm client, part 3: state1 in front of the snap reads (design)
+
+Status: design, 2026-12-28; nothing of it is built. Part of
+[swarm-client-plan.md](swarm-client-plan.md). `R` is `rust/swarm-datasets/reader/src`,
+`N` is `rust/myotis-net/src/el`, `E` is `rust/myotis-engine/src`; `F` is
+`ethswarm-format` at the pinned commit.
+
+## The rule it follows
+
+The engine picks the block, as today: the anchor's head for `latest`, its finalized
+block, or a block the caller names. Swarm answers a read only if all of these hold,
+otherwise the p2p path answers for the same state root:
+
+- the catalog names a state1 entry for chain 1 whose range holds the block:
+  `entry.base < n <= ready.block`;
+- at `n == ready.block`, the ready record's state root is the root asked for;
+- the read ends within its budget.
+
+So the source never chooses the block: `latest` is the same block whoever answers,
+and cannot go back. The 60-second rule needs nothing here; it matters once Swarm
+supplies the head (parts 5 and 7). Mainnet only. Off unless switched on
+(`MYOTIS_SWARM_STATE=on` until the API of part 7).
+
+## What "verified" means
+
+The root is the anchor's own (`optimistic_execution()`, `anchor.rs:661`, or
+`FinalizedExecution.state_root`), attested by the sync committee; the Swarm path is
+skipped unless `anchor.find_state_root(&root)` knows it. The reader then checks
+everything else: the version record is found by that root, and base records, crown
+and slices rebuild exactly that root or the step ends (`RootMismatch`); a slot
+against the proven `storage_root`; code against `code_hash`. The ready record and
+the catalog only locate. `OpenBase` and a verified header for the base's block are
+needed only for a read at the base block itself, which part 3 leaves to p2p.
+
+## The reader's steps (`R/state1/step.rs`, its module doc is the contract)
+
+- `Need<T> { Record(B256), Done(T) }`; `read_over(&e)`: the step ended, start anew.
+- Account at block n: `VersionRead::new(1, state_root, keccak(address))`. Round 1:
+  the version record. Round 2: `wave()`, all in parallel (path, bucket, three crown
+  parts, five chunks per cover slice). Then none to a few serial records. A cold
+  read is about 6 + 5 × cover records: 55 to 105.
+- Slot: `SlotRead::at_version(vr.version().unwrap(), key, account, slot)`; its
+  `wave()` depends on the address only, so it can go with the account's round 2. A
+  large contract adds one round.
+- Code: `CodeRead::at_version(version, account)`: one code record, then for
+  `Code::Chunks` parallel content-addressed chunks and
+  `sread::check_code_chunks(code_hash, length, &chunks, &data)`.
+- Every record is a single-owner chunk of the catalog entry's owner:
+  `View::new(catalog, 1, now).state(n, Part::Accounts | Storage | Code)`.
+- The newest readable block: `versions::Ready { block, block_hash, state_root }` at
+  `versions::id::ready(chain, slot)`, signed, not proved. Ask slots `s..s-8` at once
+  and take the newest; versions exist from base + 1 to `ready.block`.
+- The reference driver is the wasm crate (`rust/swarm-datasets/wasm/src/state1.rs`,
+  `s1v_read`, `s1v_wave`, `s1s_read`, `s1c_read`).
+
+## The seam
+
+`myotis-net` gets no new dependency. New `N/statesource.rs`:
+
+```rust
+pub const VERIFY_SWARM_STATE: &str = "swarmState";
+/// `None`: not available, ask the peers.
+pub type Answer<T> = Pin<Box<dyn Future<Output = Option<T>> + Send>>;
+pub trait StateSource: Send + Sync + 'static {
+    fn account(&self, root: [u8; 32], block: u64, address: [u8; 20]) -> Answer<Option<AccountLeaf>>;
+    fn storage(&self, root: [u8; 32], block: u64, address: [u8; 20], position: [u8; 32])
+        -> Answer<(Option<AccountLeaf>, Vec<u8>)>;
+    fn code(&self, code_hash: [u8; 32]) -> Answer<Vec<u8>>;
+}
+```
+
+Installed like the fork watch (`set_fork_watch`, `reader.rs`; a `OnceLock` field on
+`ElReader`): `set_state_source(Arc<dyn StateSource>)`, called by the host after the
+chain starts, for chain 1 with the `swarm` feature and the switch on.
+
+Call sites in `N/reader.rs`: in `get_account_following` after `followed_account`
+(the precedent: it answers before any peer) and before `get_account_proven`, never
+under Tor; at the top of `get_storage_keyed`; in `get_code_pinned` before
+`fetch_bytecode`. `get_proof` stays p2p (state1 gives values, not node lists).
+Results are built as `followed_account` builds them, with
+`verify_method: Some(VERIFY_SWARM_STATE)`; the caller checks
+`keccak256(code) == code_hash` itself.
+
+Where verify methods are listed, for the new one: `rust/include/myotis_engine.h`,
+`myotis-api` (`AccountProofResult.java`, `StorageProofResult.java`),
+`ui/.../NodeController.kt`, `docs/how-it-works/verification.md`,
+`docs/spec/04-engine-and-hosts.md`, `docs/ideas/state-on-swarm.md`; a golden test
+in `E/eljson.rs`; `rust/myotis-rpcd/src/rpc/tests.rs`;
+`RustVerifiedReadJsonTest.java`.
+
+## Budgets and the node
+
+- A read's budget: 2 s, below the peers' hedge delay (3 s), then the p2p path
+  unchanged. In the EVM's oracle, the first miss or timeout of a call switches
+  Swarm off for that call.
+- The node cannot cancel a lookup (60 s timeout). So every fetch is a detached task
+  that holds a permit of one semaphore (96) until the node returns, and writes into
+  a cache of records (id to payload, about 4,096 entries); a read waits for the
+  cache until its deadline. No permit free: `None` at once. A late answer is not
+  wasted: base records and slices never change.
+- Also cached: the catalog's entry; `Ready` per slot, with at most one probe per
+  slot, run in the background and never awaited by a read (`n > cached.block`:
+  `None`, and start a probe).
+- The node starts when the source is installed, off the read path. Not ready,
+  stopped, no peers: `None` at once.
+
+## Who decides about the node
+
+`swarmnode` owns the network: `set_network(Network)`, and `node()` takes no
+argument. `addrhist`'s config forwards its network there and no longer stops the
+node when it names no importer. `host.rs` calls `swarmnode::stop()` directly for
+Tor and idle chains; `tor_on()` moves to `swarmnode`. A dev network switches the
+state reader off (the catalog names mainnet only).
+
+## Two PRs
+
+1. **The source, the seam and the three reads.** `E/swarmnode.rs`, `E/addrhist.rs`,
+   `E/host.rs` (above); a reader-crate feature `testkit` exporting the synthetic
+   history of `R/state1/vtests.rs` with a `ready` writer; `N/statesource.rs` and
+   the three call sites; `E/swarmstate.rs` (`SwarmState<S: RawChunks>`: fetcher,
+   catalogs, record cache, permits, ready cache; `impl StateSource`; a generic
+   next/wave/feed loop; `install(reader, dir, chain_id)`); the docs and API
+   comments for the new verify method.
+2. **The EVM's oracle.** `PoolOracle::new(.., state: Option<(Arc<dyn StateSource>,
+   u64)>)`, Swarm first in `leaf()`, `fetch_storage`, `fetch_bytecode`, and in
+   `prefetch_batch` for all items at once under one budget; `snap_oracle` gets the
+   block number; a batched entry in `swarmstate` that shares the version record and
+   wave across addresses.
+
+## Tests without a network
+
+The synthetic history served through `swarmfetch::tests::Store`, with a
+`Source::Fixed` catalog of the test key: an account present and absent; a slot;
+inline and chunked code; a tampered record (`None`, and not reused); a block above
+the ready record; a ready root that differs; a node that is not ready; no permit
+free; the budget, with paused time. In `myotis-net`, a fake source: its answer
+carries `swarmState`, `None` falls to the peers, Tor skips it, `get_proof` never
+asks it.
+
+## Not known yet
+
+- How long a cold read of 55 to 105 records takes over 24 peers, so whether 2 s
+  ever succeeds; and how soon after a block its ready record appears. Both decide
+  the hit rate at `latest` and want a measurement before part 9.
+- How the node behaves with 96 lookups at once (its command channel holds 64).
+- The cost of the node's start on Android.
+- The postage batches end between 2027-01-18 and 2027-02-07: every miss stays a
+  silent fall to p2p.
