@@ -5,9 +5,14 @@
 //! because it is bound to one `eth_call` run):
 //!
 //! * [`StateProofCache`] — the CROSS-CALL cache, keyed by `stateRoot`. An entry
-//!   is stored only *after* its MPT proof verified against that root, and state
-//!   at a fixed `stateRoot` is immutable — so a cached `(stateRoot, address[,
-//!   slot]) → value` is a cryptographic fact, not peer-trusted data. Reusing it
+//!   is stored only *after* it is verified for that root, and state at a fixed
+//!   `stateRoot` is immutable — so a cached `(stateRoot, address[, slot]) →
+//!   value` is a cryptographic fact, not peer-trusted data. Verified means one
+//!   of two things: an MPT proof against that root, or (`myotis-net`'s activity
+//!   follower, #685) a proof against an ancestor's root carried to this one
+//!   through the verified block access list of every block in between. An
+//!   entry is therefore NOT always backed by a proof at its own root: serve
+//!   `eth_getProof` from fresh proofs, never from this cache. Reusing it
 //!   across any call pinned to that same root is sound, which is what lets a
 //!   MetaMask number-pinned retry (the identical call, over and over) converge
 //!   instead of re-fetching hundreds of proofs each time.
@@ -26,8 +31,9 @@ use revm::primitives::{Bytes, U256};
 
 use crate::oracle::OracleAccount;
 
-/// Cross-call, `stateRoot`-keyed cache of proof-verified account and storage
-/// facts. Every getter/putter takes the `stateRoot` the fact was proven against;
+/// Cross-call, `stateRoot`-keyed cache of verified account and storage facts
+/// (proven at that root, or carried to it through verified BALs; see the
+/// module docs). Every getter/putter takes the `stateRoot` the fact was proven against;
 /// implementations MUST NOT return a value cached under a different root.
 ///
 /// `get_account` returns `Option<Option<OracleAccount>>` so the two "absents" stay
