@@ -29,6 +29,9 @@ serde_json = "1.0.154"
 [features]
 # serde for the addr1 head record, for a caller that saves it.
 serde = ["ethswarm-format/serde"]
+# A synthetic state1 history for dependents' tests (`state1::history`): the engine's reads
+# of state1 are tested over it.
+testkit = ["ethswarm-format/testkit"]
 
 [dev-dependencies]
 # state1's synthetic bases; the same `rev` as above.
