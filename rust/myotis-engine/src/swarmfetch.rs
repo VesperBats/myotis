@@ -19,11 +19,22 @@ pub trait RawChunks: Send + Sync + 'static {
     /// As [`myotis_swarm::SwarmNode::chunk`]: the chunk in wire form, `None` when it was not
     /// delivered (which is never proof that it does not exist).
     fn raw(&self, address: [u8; 32], expect_missing: bool) -> impl Future<Output = Result<Option<Vec<u8>>, SwarmError>> + Send;
+
+    /// How many peers the source reads through, where that is a question: a node with one
+    /// or two can report a chunk that exists as not found. `None` for a source without
+    /// peers of its own (a test's map), which is always ready.
+    fn peers(&self) -> Option<u32> {
+        None
+    }
 }
 
 impl RawChunks for myotis_swarm::SwarmNode {
     fn raw(&self, address: [u8; 32], expect_missing: bool) -> impl Future<Output = Result<Option<Vec<u8>>, SwarmError>> + Send {
         self.chunk(address, expect_missing)
+    }
+
+    fn peers(&self) -> Option<u32> {
+        Some(self.connected_peers())
     }
 }
 
@@ -141,6 +152,11 @@ impl<S: RawChunks> Clone for Fetcher<S> {
 impl<S: RawChunks> Fetcher<S> {
     pub fn new(source: Arc<S>) -> Self {
         Fetcher { source }
+    }
+
+    /// The source's peers ([`RawChunks::peers`]).
+    pub fn peers(&self) -> Option<u32> {
+        self.source.peers()
     }
 
     /// The payload of `owner`'s single-owner chunk with `identifier`: its signature recovers
