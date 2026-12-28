@@ -233,3 +233,11 @@ takes milliseconds. That also answers the warm account read measured above (1.5 
   from Swarm at most every second time. A probe per slot in the keeper would remove that.
 - The decoders of `ethswarm-format` now run in the engine on bytes a publisher wrote,
   under `panic = "abort"`: the audit of part 8 covers them as well as the node.
+  With slots and code, `R/state1/svread.rs`, `sread.rs` and `codes.rs` run there too. Sites
+  the review of that part could not trace to a decoder's bound, for the audit:
+  `svread.rs` `groups[t - 1]` (an inline child change's depth), `m[t]` and `m[0]` (a
+  section-7 entry's chunk counts), `tops.swap_remove(mine)` on every source where only
+  the newest's count is checked; `sread.rs` `k[depth - 1]` as a split group goes down.
+- A slot's wave is about 115 lookups against 32 permits that account reads share: a
+  burst of slot reads (a token list) can take the Swarm answer from account reads. To
+  measure before the EVM's oracle uses this.
