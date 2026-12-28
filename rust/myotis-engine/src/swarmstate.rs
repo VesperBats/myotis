@@ -1,0 +1,623 @@
+//! Account state from the state1 dataset on Swarm (`docs/ideas/swarm-client-part3.md`):
+//! the engine's [`StateSource`], asked by the reader before it fetches a proof from a peer.
+//!
+//! **What it answers is verified here, against the state root it is given.** The reader
+//! crate's [`VersionRead`] rebuilds that root from the records read, or ends: an account's
+//! values come out only when the trie under the attested root holds them. The catalog and
+//! the dataset's `ready` record say where to look and how far the dataset reaches; neither
+//! is proof of anything, and a wrong one costs a read its Swarm answer, never its
+//! correctness.
+//!
+//! **It never chooses the block.** It answers for the block and root it is asked for, when
+//! the dataset holds that block and the read ends within its budget; otherwise it answers
+//! `None`, and the reader asks the peers for the same block. So `latest` is the same block
+//! whoever answers.
+//!
+//! **It never makes a read wait for Swarm beyond its budget**, and not at all where the
+//! answer is known to be `None`: switched off, no catalog entry for the block, a block
+//! above the newest `ready` record known (a probe for a newer one then runs in the
+//! background), a node that is not ready, or no fetch permit free.
+//!
+//! The node cannot cancel a lookup, so a read that gives up at its deadline leaves its
+//! lookups running. They are bounded by [`PERMITS`], and what they bring still lands in the
+//! record cache: base records and slices never change, so the next read finds them.
+
+use crate::swarmfetch::{FetchError, Fetcher, RawChunks};
+use myotis_net::el::statesource::{AccountValues, Answer, StateSource};
+use myotis_swarm_reader::alloy_primitives::{keccak256, Address, B256};
+use myotis_swarm_reader::catalog::{Catalogs, Coverage, Part, View};
+use myotis_swarm_reader::state1::step::{read_over, Need, VersionRead};
+use myotis_swarm_reader::state1::versions::{self, Ready};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{Notify, Semaphore};
+use tokio::time::Instant;
+
+/// What one read may take before the peers are asked: below their hedge delay (3 s), so a
+/// read Swarm does not answer costs less than one silent peer.
+pub const BUDGET: Duration = Duration::from_secs(2);
+
+/// Lookups in the node at once, the abandoned ones of reads that gave up included.
+const PERMITS: usize = 96;
+
+/// Records kept. A cold account read is 55 to 105 of them, most shared with every other
+/// read at the same block and many with reads at later blocks.
+const CACHED: usize = 4096;
+
+/// How long a record that was not delivered is not asked for again.
+const MISS_KEPT: Duration = Duration::from_secs(20);
+
+/// The `ready` record is looked for at the current slot and this many before it.
+const READY_BACK: u64 = 8;
+
+/// Clock and chain: what the `ready` probe needs to name the current slot.
+#[derive(Debug, Clone, Copy)]
+pub struct Slots {
+    pub chain: u64,
+    pub genesis_time: u64,
+    pub seconds_per_slot: u64,
+}
+
+impl Slots {
+    /// Ethereum mainnet's beacon chain.
+    pub const MAINNET: Slots = Slots { chain: 1, genesis_time: 1_606_824_023, seconds_per_slot: 12 };
+
+    fn at(&self, now: u64) -> u64 {
+        now.saturating_sub(self.genesis_time) / self.seconds_per_slot.max(1)
+    }
+}
+
+#[derive(Default)]
+struct Records {
+    held: HashMap<B256, Vec<u8>>,
+    /// Being fetched now.
+    flying: HashSet<B256>,
+    /// Not delivered, and when.
+    missed: HashMap<B256, Instant>,
+}
+
+#[derive(Default)]
+struct Reach {
+    /// The newest `ready` record found.
+    ready: Option<Ready>,
+    /// The slot the last probe ran at.
+    probed: Option<u64>,
+}
+
+struct Inner<S: RawChunks> {
+    fetch: Fetcher<S>,
+    slots: Slots,
+    now: Box<dyn Fn() -> u64 + Send + Sync>,
+    on: AtomicBool,
+    catalogs: Mutex<Catalogs>,
+    records: Mutex<Records>,
+    /// Signalled when a fetch ends, either way.
+    landed: Notify,
+    permits: Arc<Semaphore>,
+    reach: Mutex<Reach>,
+}
+
+/// The state reader. Cheap to clone: the clones share everything.
+pub struct SwarmState<S: RawChunks>(Arc<Inner<S>>);
+
+impl<S: RawChunks> Clone for SwarmState<S> {
+    fn clone(&self) -> Self {
+        SwarmState(Arc::clone(&self.0))
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+impl<S: RawChunks> SwarmState<S> {
+    /// A reader over `fetch`, with these catalogs, switched off.
+    pub fn new(fetch: Fetcher<S>, slots: Slots, catalogs: Catalogs) -> Self {
+        Self::with_clock(fetch, slots, catalogs, Box::new(unix_now))
+    }
+
+    fn with_clock(fetch: Fetcher<S>, slots: Slots, catalogs: Catalogs, now: Box<dyn Fn() -> u64 + Send + Sync>) -> Self {
+        SwarmState(Arc::new(Inner {
+            fetch,
+            slots,
+            now,
+            on: AtomicBool::new(false),
+            catalogs: Mutex::new(catalogs),
+            records: Mutex::default(),
+            landed: Notify::new(),
+            permits: Arc::new(Semaphore::new(PERMITS)),
+            reach: Mutex::default(),
+        }))
+    }
+
+    /// Switches the reader on or off. Off, every read is `None` at once.
+    pub fn set_on(&self, on: bool) {
+        self.0.on.store(on, Ordering::Relaxed);
+    }
+
+    /// The catalogs, for whoever keeps them up to date (`crate::swarmcatalog`).
+    pub fn catalogs(&self) -> &Mutex<Catalogs> {
+        &self.0.catalogs
+    }
+
+    /// Where the catalog in use says the accounts at block `n` are: the dataset's owner,
+    /// if `n` is above its base (the base's own block is read differently, and is left to
+    /// the peers).
+    fn place(&self, n: u64) -> Option<Address> {
+        let catalogs = self.0.catalogs.lock().ok()?;
+        let current = catalogs.current()?;
+        let entry = View::new(current.catalog, self.0.slots.chain, (self.0.now)()).state(n, Part::Accounts)?;
+        match entry.coverage {
+            Coverage::State { base, .. } if n > base => Some(entry.owner),
+            _ => None,
+        }
+    }
+
+    /// Whether the dataset is known to hold the version of block `n` with state root
+    /// `root`. When it is not known to, a probe for a newer `ready` record starts, at most
+    /// once a slot, and the answer is no: the read does not wait for it.
+    fn reaches(&self, owner: Address, n: u64, root: &B256) -> bool {
+        let slot = self.0.slots.at((self.0.now)());
+        let probe = {
+            let Ok(mut reach) = self.0.reach.lock() else { return false };
+            match &reach.ready {
+                Some(ready) if n < ready.block => return true,
+                Some(ready) if n == ready.block => return ready.state_root == *root,
+                _ => {}
+            }
+            let due = reach.probed != Some(slot);
+            reach.probed = Some(slot);
+            due
+        };
+        if probe {
+            let this = self.clone();
+            tokio::spawn(async move { this.probe(owner, slot).await });
+        }
+        false
+    }
+
+    /// Looks for the newest `ready` record at `slot` and the few before it, all at once.
+    /// The record is its publisher's word for how far the dataset reaches, which only
+    /// decides whether a read is tried: what a read answers is proved by the read.
+    async fn probe(&self, owner: Address, slot: u64) {
+        let mut reads = tokio::task::JoinSet::new();
+        for s in slot.saturating_sub(READY_BACK)..=slot {
+            let fetch = self.0.fetch.clone();
+            let id = versions::id::ready(self.0.slots.chain, s);
+            reads.spawn(async move { fetch.soc(&owner, &id, true).await });
+        }
+        let mut newest: Option<Ready> = None;
+        while let Some(read) = reads.join_next().await {
+            let Ok(Ok(payload)) = read else { continue };
+            let Ok(ready) = Ready::decode(&payload) else { continue };
+            if newest.as_ref().is_none_or(|n| ready.block > n.block) {
+                newest = Some(ready);
+            }
+        }
+        let (Some(found), Ok(mut reach)) = (newest, self.0.reach.lock()) else { return };
+        if reach.ready.as_ref().is_none_or(|r| found.block > r.block) {
+            reach.ready = Some(found);
+        }
+    }
+
+    /// Starts fetching the records of `ids` that are neither held, nor being fetched, nor
+    /// missed a moment ago, as far as permits are free. Each fetch runs to its end whoever
+    /// waits for it.
+    fn start(&self, owner: Address, ids: &[B256]) {
+        let Ok(mut records) = self.0.records.lock() else { return };
+        let now = Instant::now();
+        records.missed.retain(|_, at| now.duration_since(*at) < MISS_KEPT);
+        for id in ids {
+            if records.held.contains_key(id) || records.flying.contains(id) || records.missed.contains_key(id) {
+                continue;
+            }
+            let Ok(permit) = Arc::clone(&self.0.permits).try_acquire_owned() else { return };
+            records.flying.insert(*id);
+            let (this, id) = (self.clone(), *id);
+            tokio::spawn(async move {
+                let fetched = this.0.fetch.soc(&owner, &id, false).await;
+                drop(permit);
+                if let Ok(mut records) = this.0.records.lock() {
+                    records.flying.remove(&id);
+                    match fetched {
+                        Ok(payload) => {
+                            if records.held.len() >= CACHED {
+                                // Simple and rare: start over, the next reads fill it again.
+                                records.held.clear();
+                            }
+                            records.held.insert(id, payload);
+                        }
+                        Err(e) => {
+                            if !matches!(e, FetchError::NotDelivered) {
+                                tracing::debug!(error = %e, "state1: a record could not be read");
+                            }
+                            records.missed.insert(id, Instant::now());
+                        }
+                    }
+                }
+                this.0.landed.notify_waiters();
+            });
+        }
+    }
+
+    /// The record `id`, from the cache or a fetch, by `deadline`. `None`: not delivered,
+    /// not in time, or no permit was free to ask.
+    async fn record(&self, owner: Address, id: B256, deadline: Instant) -> Option<Vec<u8>> {
+        loop {
+            // Registered before the state is looked at, so that a fetch landing in between
+            // is not missed.
+            let landed = self.0.landed.notified();
+            tokio::pin!(landed);
+            landed.as_mut().enable();
+            {
+                let records = self.0.records.lock().ok()?;
+                if let Some(payload) = records.held.get(&id) {
+                    return Some(payload.clone());
+                }
+                if records.missed.contains_key(&id) {
+                    return None;
+                }
+            }
+            self.start(owner, &[id]);
+            if !self.0.records.lock().ok()?.flying.contains(&id) {
+                // Not started (no permit), or it ended already: one more look, then give up.
+                let records = self.0.records.lock().ok()?;
+                return records.held.get(&id).cloned();
+            }
+            tokio::time::timeout_at(deadline, landed).await.ok()?;
+        }
+    }
+
+    /// Forgets a record a read refused: the next read fetches it again.
+    fn forget(&self, id: &B256) {
+        if let Ok(mut records) = self.0.records.lock() {
+            records.held.remove(id);
+        }
+    }
+
+    /// The account with key hash `key` in the state under `root`, the state root of block
+    /// `n`, or `None` when this reader cannot say within its budget.
+    pub async fn account_at(&self, root: B256, n: u64, key: B256) -> Option<Option<myotis_swarm_reader::state1::account::Account>> {
+        if !self.0.on.load(Ordering::Relaxed) {
+            return None;
+        }
+        let owner = self.place(n)?;
+        if !self.reaches(owner, n, &root) {
+            return None;
+        }
+        // A node in its first seconds, or with a peer or two, misses records that exist:
+        // not asked.
+        if self.0.fetch.peers().is_some_and(|peers| peers < 4) {
+            return None;
+        }
+        let deadline = Instant::now() + BUDGET;
+        let mut read = VersionRead::new(self.0.slots.chain, root, key);
+        let mut waved = false;
+        loop {
+            let id = match read.next() {
+                Ok(Need::Done(account)) => return Some(account),
+                Ok(Need::Record(id)) => id,
+                Err(_) => return None,
+            };
+            let Some(payload) = self.record(owner, id, deadline).await else {
+                tracing::debug!(%id, "state1: a record was not read in time");
+                return None;
+            };
+            if let Err(e) = read.feed(id, payload) {
+                // The record alone was refused, or the step ended (the root did not come
+                // out, so one of its records is wrong and it cannot say which): either way
+                // nothing of this read is kept for the next one to trip over.
+                self.forget(&id);
+                if read_over(&e) {
+                    for id in read.wave() {
+                        self.forget(&id);
+                    }
+                }
+                tracing::debug!(error = %format!("{e:#}"), "state1: a read was refused");
+                return None;
+            }
+            if !waved && read.version().is_some() {
+                // The version record is in: everything the read asks for whatever the
+                // records hold, at once.
+                waved = true;
+                self.start(owner, &read.wave());
+            }
+        }
+    }
+}
+
+impl<S: RawChunks> StateSource for SwarmState<S> {
+    fn account(&self, state_root: [u8; 32], block: u64, address: [u8; 20]) -> Answer<AccountValues> {
+        let this = self.clone();
+        Box::pin(async move {
+            let account = this.account_at(B256::from(state_root), block, keccak256(address)).await?;
+            Some(match account {
+                Some(a) => AccountValues {
+                    exists: true,
+                    nonce: a.nonce,
+                    balance: a.balance.to_be_bytes_trimmed_vec(),
+                    storage_root: a.storage_root.0,
+                    code_hash: a.code_hash.0,
+                },
+                None => AccountValues {
+                    exists: false,
+                    nonce: 0,
+                    balance: Vec::new(),
+                    storage_root: myotis_swarm_reader::state1::account::EMPTY_ROOT.0,
+                    code_hash: myotis_swarm_reader::state1::account::EMPTY_CODE.0,
+                },
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::swarmfetch::tests::{rt, Store};
+    use myotis_core::nodekey::NodeKey;
+    use myotis_swarm_reader::catalog::Source;
+    use myotis_swarm_reader::state1::account::Account;
+    use myotis_swarm_reader::state1::history::{account, block_hash, History, State, CHAIN, S};
+    use myotis_swarm_reader::state1::records::Cut;
+
+    /// A clock the test sets: slot 1,000 of mainnet's beacon chain.
+    const NOW: u64 = Slots::MAINNET.genesis_time + 12_000;
+
+    /// The address of the history's account `i`, and its key.
+    fn address_of(i: u64) -> [u8; 20] {
+        [i as u8; 20]
+    }
+
+    fn key_of(i: u64) -> B256 {
+        keccak256(address_of(i))
+    }
+
+    /// A key no account has, in the bucket of account 0. (The synthetic history writes only
+    /// the buckets its accounts fall into; on mainnet every bucket exists.)
+    fn neighbour() -> B256 {
+        let mut key = key_of(0);
+        key.0[31] ^= 1;
+        key
+    }
+
+    /// Three blocks after the base: one account changes at each, one appears, one goes.
+    fn states() -> Vec<State> {
+        let base: State = (0..40).map(|i| (key_of(i), account(i))).collect();
+        let mut states = vec![base];
+        for n in 1..=3u64 {
+            let mut next = states.last().unwrap().clone();
+            next.insert(key_of(n), account(100 + n));
+            next.insert(key_of(50 + n), account(200 + n));
+            next.remove(&key_of(30 + n));
+            states.push(next);
+        }
+        states
+    }
+
+    struct World {
+        store: Arc<Store>,
+        owner: Address,
+        key: NodeKey,
+        history: History,
+        /// The state root of each block from the base on.
+        roots: Vec<B256>,
+    }
+
+    /// A history written as its publisher would, every record a single-owner chunk of one
+    /// key, with versions up to `versions` blocks after the base and a `ready` record that
+    /// names the last of them at the clock's slot.
+    fn world(versions: u64) -> World {
+        let mut history = History::new(Cut::Mainnet, states());
+        let mut roots = vec![history.version(S, &[])];
+        for n in S + 1..=S + versions {
+            // Every block a slice of its own, newest first.
+            let cover: Vec<(u8, u64)> = (S + 1..=n).rev().map(|b| (0, b)).collect();
+            roots.push(history.version(n, &cover));
+        }
+        let key = NodeKey::from_secret_bytes(&[11; 32]).unwrap();
+        let store = Arc::new(Store::default());
+        let mut owner = Address::ZERO;
+        for (id, payload) in &history.records {
+            owner = store.add_soc(&key, id, payload);
+        }
+        let ready = Ready { block: S + versions, block_hash: block_hash(S + versions), state_root: roots[versions as usize] };
+        store.add_soc(&key, &versions::id::ready(CHAIN, Slots::MAINNET.at(NOW)), &ready.encode().unwrap());
+        World { store, owner, key, history, roots }
+    }
+
+    fn reader(w: &World) -> SwarmState<Store> {
+        let catalog = format!(
+            r#"{{"catalog": {{"schema": 1, "updated": "2026-12-28T00:00:00Z", "movedTo": null, "datasets": [
+                {{"dataset": "state1", "chain": 1, "owner": "{:#x}", "status": "live", "base": {S}, "last": null,
+                  "versions": {{"accounts": true, "storage": false}},
+                  "kinds": [21, 22, 23, 24, 25, 26, 30, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 47],
+                  "paidUntil": "2027-02-07", "batches": []}}]}}}}"#,
+            w.owner
+        );
+        let source = Source::parse(&catalog).expect("the test's catalog");
+        let state = SwarmState::with_clock(Fetcher::new(Arc::clone(&w.store)), Slots::MAINNET, Catalogs::new(source, []), Box::new(|| NOW));
+        state.set_on(true);
+        state
+    }
+
+    /// Reads until the background probe has found the `ready` record (the first read never
+    /// waits for it).
+    async fn read(state: &SwarmState<Store>, root: B256, n: u64, key: B256) -> Option<Option<Account>> {
+        for _ in 0..200 {
+            if let Some(answer) = state.account_at(root, n, key).await {
+                return Some(answer);
+            }
+            if state.0.reach.lock().unwrap().ready.is_some() {
+                return state.account_at(root, n, key).await;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        None
+    }
+
+    #[test]
+    fn accounts_are_read_at_every_version_and_only_there() {
+        let w = world(3);
+        let state = reader(&w);
+        rt().block_on(async {
+            // The first read finds no `ready` record known: `None` at once, and a probe.
+            assert_eq!(state.account_at(w.roots[3], S + 3, key_of(0)).await, None);
+            for n in 1..=3u64 {
+                let (root, at) = (w.roots[n as usize], &w.history.states[n as usize]);
+                // Present, changed at this block, appeared, removed, never there.
+                for key in [key_of(0), key_of(n), key_of(50 + n), key_of(30 + n), neighbour()] {
+                    let got = read(&state, root, S + n, key).await.unwrap_or_else(|| panic!("no answer at block {}", S + n));
+                    assert_eq!(got.as_ref(), at.get(&key), "key {key} at block {}", S + n);
+                }
+            }
+            // The base's own block is left to the peers, and so is a block the catalog's
+            // entry does not hold.
+            assert_eq!(state.account_at(w.roots[0], S, key_of(0)).await, None);
+            assert_eq!(state.account_at(w.roots[0], S - 1, key_of(0)).await, None);
+            // A block above the newest ready record: no read is tried.
+            let asked = w.store.asked.lock().unwrap().len();
+            assert_eq!(state.account_at(w.roots[3], S + 4, key_of(0)).await, None);
+            assert_eq!(w.store.asked.lock().unwrap().len(), asked);
+            // The ready record's block under another root than it names (a fork): the same.
+            assert_eq!(state.account_at(w.roots[2], S + 3, key_of(0)).await, None);
+            // Switched off: nothing at all.
+            state.set_on(false);
+            assert_eq!(state.account_at(w.roots[1], S + 1, key_of(0)).await, None);
+        });
+    }
+
+    #[test]
+    fn the_answer_is_the_one_the_reader_hands_the_engine() {
+        let w = world(1);
+        let state = reader(&w);
+        rt().block_on(async {
+            read(&state, w.roots[1], S + 1, key_of(0)).await.expect("the probe found the ready record");
+            // By address: the engine's seam hashes it.
+            let held = state.account(w.roots[1].0, S + 1, address_of(0)).await.expect("answered");
+            let want = &w.history.states[1][&key_of(0)];
+            assert!(held.exists);
+            assert_eq!((held.nonce, held.storage_root, held.code_hash), (want.nonce, want.storage_root.0, want.code_hash.0));
+            assert_eq!(held.balance, want.balance.to_be_bytes_trimmed_vec());
+            // The account block 1 removed: absent, with the values of an empty account.
+            let absent = state.account(w.roots[1].0, S + 1, address_of(31)).await.expect("answered");
+            assert!(!absent.exists && absent.balance.is_empty() && absent.nonce == 0);
+            assert_eq!(absent.storage_root, myotis_swarm_reader::state1::account::EMPTY_ROOT.0);
+            assert_eq!(absent.code_hash, myotis_swarm_reader::state1::account::EMPTY_CODE.0);
+        });
+    }
+
+    #[test]
+    fn a_wrong_record_of_the_publisher_gives_no_answer_and_is_not_kept() {
+        let w = world(2);
+        let state = reader(&w);
+        rt().block_on(async {
+            let good = read(&state, w.roots[2], S + 2, key_of(2)).await.expect("answered");
+            assert_eq!(good.as_ref(), w.history.states[2].get(&key_of(2)));
+            // The publisher's key signs another version record for block 1's root: the one
+            // of block 2, whose cover also holds block 2's slice. Account 2 changed at
+            // block 2, so its bucket comes out as block 2 has it, and not under the root
+            // asked for. (An account block 2 left alone still reads, and rightly: its
+            // bucket is the same at both blocks, and proves against block 1's root.)
+            let id = versions::id::version(CHAIN, &w.roots[1]);
+            let other = w.history.records[&versions::id::version(CHAIN, &w.roots[2])].clone();
+            w.store.add_soc(&w.key, &id, &other);
+            assert_eq!(state.account_at(w.roots[1], S + 1, key_of(2)).await, None);
+            assert!(!state.0.records.lock().unwrap().held.contains_key(&id), "the refused record was kept");
+            // Put right: the next read fetches it again and answers.
+            w.store.add_soc(&w.key, &id, &w.history.records[&id]);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let again = state.account_at(w.roots[1], S + 1, key_of(2)).await.expect("answered once the record is right");
+            assert_eq!(again.as_ref(), w.history.states[1].get(&key_of(2)));
+            assert_ne!(again.as_ref(), w.history.states[2].get(&key_of(2)), "the test's account does not change at block 2");
+        });
+    }
+
+    #[test]
+    fn a_read_gives_up_at_its_budget_and_what_arrives_later_is_kept() {
+        /// Answers every chunk after a delay.
+        struct Slow(Store, Duration);
+        impl RawChunks for Slow {
+            fn raw(&self, address: [u8; 32], m: bool) -> impl std::future::Future<Output = Result<Option<Vec<u8>>, myotis_swarm::SwarmError>> + Send {
+                let (read, delay) = (self.0.raw(address, m), self.1);
+                async move {
+                    tokio::time::sleep(delay).await;
+                    read.await
+                }
+            }
+        }
+        let w = world(1);
+        // Each record takes 1.5 s: the version record arrives within the budget, the wave
+        // after it does not.
+        let slow = Arc::new(Slow(Store::default(), Duration::from_millis(1500)));
+        *slow.0.chunks.lock().unwrap() = w.store.chunks.lock().unwrap().clone();
+        let source = Source::parse(&format!(
+            r#"{{"catalog": {{"schema": 1, "updated": "2026-12-28T00:00:00Z", "movedTo": null, "datasets": [
+                {{"dataset": "state1", "chain": 1, "owner": "{:#x}", "status": "live", "base": {S}, "last": null,
+                  "versions": {{"accounts": true, "storage": false}},
+                  "kinds": [21, 22, 23, 24, 25, 26, 30, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 47],
+                  "paidUntil": "2027-02-07", "batches": []}}]}}}}"#,
+            w.owner
+        ))
+        .unwrap();
+        let state = SwarmState::with_clock(Fetcher::new(Arc::clone(&slow)), Slots::MAINNET, Catalogs::new(source, []), Box::new(|| NOW));
+        state.set_on(true);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().start_paused(true).build().unwrap();
+        rt.block_on(async {
+            assert_eq!(state.account_at(w.roots[1], S + 1, key_of(0)).await, None, "no ready record yet");
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let started = Instant::now();
+            assert_eq!(state.account_at(w.roots[1], S + 1, key_of(0)).await, None);
+            assert_eq!(started.elapsed(), BUDGET, "the read did not end at its budget");
+            // The lookups the read left behind end, and their records stay.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let started = Instant::now();
+            let got = state.account_at(w.roots[1], S + 1, key_of(0)).await.expect("answered from what arrived");
+            assert_eq!(got.as_ref(), w.history.states[1].get(&key_of(0)));
+            assert!(started.elapsed() < BUDGET);
+        });
+    }
+
+    #[test]
+    fn a_node_with_too_few_peers_or_no_permit_is_not_asked() {
+        struct Peers(Store, u32);
+        impl RawChunks for Peers {
+            fn raw(&self, address: [u8; 32], m: bool) -> impl std::future::Future<Output = Result<Option<Vec<u8>>, myotis_swarm::SwarmError>> + Send {
+                self.0.raw(address, m)
+            }
+            fn peers(&self) -> Option<u32> {
+                Some(self.1)
+            }
+        }
+        let w = world(1);
+        let few = Arc::new(Peers(Store::default(), 2));
+        *few.0.chunks.lock().unwrap() = w.store.chunks.lock().unwrap().clone();
+        let good = reader(&w);
+        let state = SwarmState::with_clock(Fetcher::new(Arc::clone(&few)), Slots::MAINNET, good.catalogs().lock().unwrap().clone(), Box::new(|| NOW));
+        state.set_on(true);
+        rt().block_on(async {
+            // The ready record is known (the probe may run with few peers: its miss costs
+            // nothing), the read is not tried.
+            for _ in 0..50 {
+                assert_eq!(state.account_at(w.roots[1], S + 1, key_of(0)).await, None);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(state.0.reach.lock().unwrap().ready.is_some());
+            let version = versions::id::version(CHAIN, &w.roots[1]);
+            let address = myotis_swarm_reader::soc::soc_address(&version, &w.owner);
+            assert!(!few.0.asked.lock().unwrap().contains(&address.0), "a read was tried through two peers");
+
+            // No permit free: `None` at once, nothing asked.
+            read(&good, w.roots[1], S + 1, key_of(0)).await.expect("answered");
+            let held = Arc::clone(&good.0.permits).acquire_many_owned(PERMITS as u32).await.unwrap();
+            good.0.records.lock().unwrap().held.clear();
+            let asked = w.store.asked.lock().unwrap().len();
+            assert_eq!(good.account_at(w.roots[1], S + 1, key_of(0)).await, None);
+            assert_eq!(w.store.asked.lock().unwrap().len(), asked);
+            drop(held);
+            assert!(good.account_at(w.roots[1], S + 1, key_of(0)).await.is_some());
+        });
+    }
+}

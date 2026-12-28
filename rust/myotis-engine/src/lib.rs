@@ -24,6 +24,9 @@ mod swarmfetch;
 #[allow(dead_code)] // its first reader is state1 (docs/ideas/swarm-client-plan.md, part 3)
 mod swarmcatalog;
 mod swarmnode;
+#[cfg(feature = "swarm")]
+#[allow(dead_code)] // installed by the host with the last step of part 3
+mod swarmstate;
 pub mod capi;
 pub mod catalog;
 mod eljson;
