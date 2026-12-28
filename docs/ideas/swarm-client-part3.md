@@ -257,5 +257,8 @@ takes milliseconds. That also answers the warm account read measured above (1.5 
   section-7 entry's chunk counts), `tops.swap_remove(mine)` on every source where only
   the newest's count is checked; `sread.rs` `k[depth - 1]` as a split group goes down.
 - A slot's wave is about 115 lookups against 32 permits that account reads share: a
-  burst of slot reads (a token list) can take the Swarm answer from account reads. To
-  measure before the EVM's oracle uses this.
+  burst of slot reads (a token list, an `eth_call`'s prefetch wave) can take the Swarm
+  answer from account reads. **Not measured, and the EVM's oracle uses this driver
+  since PR 3**, while the reader is off by default. Whether that order stands is the
+  owner's to say; the measurement is due before the reader is switched on by default
+  (plan, part 9).
