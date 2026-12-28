@@ -81,8 +81,9 @@ Ethereum mainnet (see the first entry).
 ### Changed
 
 - Trust anchors: the embedded checkpoints of mainnet, Gnosis, Sepolia and
-  Chiado moved to 2026-12-28 (CHECKPOINT_SLOTS) in the Java and Rust engines,
-  and mainnet's in the Go engine too. The mainnet checkpoint table extends to
+  Chiado moved to 2026-12-28 (mainnet slot 15,967,616, Gnosis slot 31,888,704,
+  Sepolia slot 11,891,904, Chiado slot 26,608,127) in the Java and Rust
+  engines, and mainnet's in the Go engine too. The mainnet checkpoint table extends to
   block 26,726,488, cross-checked against a second node. The mainnet
   bootnodes, devp2p's and Swarm's, were compared with their sources and are
   unchanged.

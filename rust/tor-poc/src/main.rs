@@ -52,7 +52,7 @@ fn mainnet_eth_config() -> EthConfig {
         network_id: 1,
         genesis_hash: genesis,
         fork_id_hash: [0x07, 0xc9, 0x46, 0x2e],
-        fork_next: 0,
+        fork_next: myotis_core::forkid::MAINNET_FORK_NEXT,
         // A light client advertises genesis as its head; peers gate on fork-id,
         // not on our claimed head (docs §-parity with the Java handshake).
         head_hash: genesis,

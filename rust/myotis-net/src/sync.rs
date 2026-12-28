@@ -428,11 +428,11 @@ impl ChainConfig {
             // `./gradlew refreshCheckpoint` rewrites both from one fetch, and
             // `java_and_rust_checkpoints_agree` fails if they ever diverge.
             // @checkpoint:mainnet:begin — managed by `./gradlew refreshCheckpoint`
-            // trusted checkpoint: recent finalized mainnet block root (slot 15737664, 2026-11-26, period 1921)
+            // trusted checkpoint: recent finalized mainnet block root (slot 15967616, 2026-12-28, period 1949)
             checkpoint_root: hex32(
-                "bb2b802050c9c4c84ad08ef33dce8b9d5f109ed6633f5043f12161d7eb27ae98",
+                "f191105019f939a3a6f7edb0ca0d30adb06c8cc1901dd2c06a8bc43c5f493220",
             ),
-            checkpoint_slot: 15_737_664,
+            checkpoint_slot: 15_967_616,
             // @checkpoint:mainnet:end
             static_peers: MAINNET_STATIC_PEERS.iter().map(|s| s.to_string()).collect(),
             bootstrap_enrs: MAINNET_BOOTSTRAP_ENRS.iter().map(|s| s.to_string()).collect(),
@@ -510,11 +510,11 @@ impl ChainConfig {
             // serving node's trustedNodeSync point, or that node cannot answer
             // the bootstrap for it (docs/guides/dedicated-sepolia-node.md §5).
             // @checkpoint:sepolia:begin — managed by `./gradlew refreshCheckpoint`
-            // trusted checkpoint: recent finalized sepolia block root (slot 11661888, 2026-11-26, period 1423)
+            // trusted checkpoint: recent finalized sepolia block root (slot 11891904, 2026-12-28, period 1451)
             checkpoint_root: hex32(
-                "1d3f31f9668c0ded142d10d90e33d9e1b17d3e4f1f735d9f021bc77e6ad54b46",
+                "8262101f0fb694167a3803064edf272f9313063b08111757e0b9561b945bed74",
             ),
-            checkpoint_slot: 11_661_888,
+            checkpoint_slot: 11_891_904,
             // @checkpoint:sepolia:end
             static_peers: SEPOLIA_STATIC_PEERS.iter().map(|s| s.to_string()).collect(),
             bootstrap_enrs: SEPOLIA_BOOTSTRAP_ENRS.iter().map(|s| s.to_string()).collect(),
@@ -591,11 +591,11 @@ impl ChainConfig {
             // anything older than a few periods anyway — and use `-Pperiod=<n>`
             // only to pin a retained state for testing, never one below the floor.
             // @checkpoint:gnosis:begin — managed by `./gradlew refreshCheckpoint`
-            // trusted checkpoint: recent finalized gnosis block root (slot 31336704, 2026-11-26, period 3825)
+            // trusted checkpoint: recent finalized gnosis block root (slot 31888704, 2026-12-28, period 3892)
             checkpoint_root: hex32(
-                "fec8e1e8f4855485416b2592097801b71a04373dd87fa11ee5cb49ea031ccf15",
+                "7779cfcac8a13378f95c717f5b63e1eba335de52062ed7d9dc0823ae844f037c",
             ),
-            checkpoint_slot: 31_336_704,
+            checkpoint_slot: 31_888_704,
             // @checkpoint:gnosis:end
             static_peers: GNOSIS_STATIC_PEERS.iter().map(|s| s.to_string()).collect(),
             bootstrap_enrs: GNOSIS_BOOTSTRAP_ENRS.iter().map(|s| s.to_string()).collect(),
@@ -661,11 +661,11 @@ impl ChainConfig {
             // `./gradlew refreshCheckpoint` rewrites both from one fetch, and
             // `java_and_rust_checkpoints_agree` fails if they ever diverge.
             // @checkpoint:chiado:begin — managed by `./gradlew refreshCheckpoint`
-            // trusted checkpoint: recent finalized chiado block root (slot 26056176, 2026-11-26, period 3180)
+            // trusted checkpoint: recent finalized chiado block root (slot 26608127, 2026-12-28, period 3248)
             checkpoint_root: hex32(
-                "1e547491c1b4e20474d0d98e71b8a469e4fbbef562f3aa148c183c3fe6c92285",
+                "086c5226280e4aa9c63291566122822dab148eb85489835c0abf4b0596346c9d",
             ),
-            checkpoint_slot: 26_056_176,
+            checkpoint_slot: 26_608_127,
             // @checkpoint:chiado:end
             static_peers: CHIADO_STATIC_PEERS.iter().map(|s| s.to_string()).collect(),
             bootstrap_enrs: CHIADO_BOOTSTRAP_ENRS.iter().map(|s| s.to_string()).collect(),
@@ -5143,10 +5143,10 @@ mod tests {
         assert_eq!(c.fork_schedule.lc_fork_at_slot(16_179_199), LcFork::PreGloas);
         assert_eq!(c.fork_schedule.lc_fork_at_slot(16_179_200), LcFork::Gloas);
         // @checkpoint:mainnet:test:begin — managed by `./gradlew refreshCheckpoint`
-        assert_eq!(c.checkpoint_slot, 15_737_664);
+        assert_eq!(c.checkpoint_slot, 15_967_616);
         assert_eq!(
             hex_str(&c.checkpoint_root),
-            "bb2b802050c9c4c84ad08ef33dce8b9d5f109ed6633f5043f12161d7eb27ae98"
+            "f191105019f939a3a6f7edb0ca0d30adb06c8cc1901dd2c06a8bc43c5f493220"
         );
         // @checkpoint:mainnet:test:end
         assert_eq!(
@@ -5300,10 +5300,10 @@ mod tests {
         assert_eq!(sig(11_296_768), [0x90, 0x00, 0x00, 0x75]);
         assert_eq!(sig(11_296_769), [0x90, 0x00, 0x00, 0x76]);
         // @checkpoint:sepolia:test:begin — managed by `./gradlew refreshCheckpoint`
-        assert_eq!(c.checkpoint_slot, 11_661_888);
+        assert_eq!(c.checkpoint_slot, 11_891_904);
         assert_eq!(
             hex_str(&c.checkpoint_root),
-            "1d3f31f9668c0ded142d10d90e33d9e1b17d3e4f1f735d9f021bc77e6ad54b46"
+            "8262101f0fb694167a3803064edf272f9313063b08111757e0b9561b945bed74"
         );
         // @checkpoint:sepolia:test:end
         assert_eq!(
@@ -5417,10 +5417,10 @@ mod tests {
         assert_eq!(c.fork_schedule.version_for_signature_slot(27_435_008), [0x05, 0, 0, 0x64]);
         assert_eq!(c.fork_schedule.version_for_signature_slot(27_435_009), [0x06, 0, 0, 0x64]);
         // @checkpoint:gnosis:test:begin — managed by `./gradlew refreshCheckpoint`
-        assert_eq!(c.checkpoint_slot, 31_336_704);
+        assert_eq!(c.checkpoint_slot, 31_888_704);
         assert_eq!(
             hex_str(&c.checkpoint_root),
-            "fec8e1e8f4855485416b2592097801b71a04373dd87fa11ee5cb49ea031ccf15"
+            "7779cfcac8a13378f95c717f5b63e1eba335de52062ed7d9dc0823ae844f037c"
         );
         // @checkpoint:gnosis:test:end
         assert_eq!(
@@ -5518,10 +5518,10 @@ mod tests {
         assert_eq!(c.fork_schedule.version_for_signature_slot(21_651_456), [0x05, 0, 0, 0x6f]);
         assert_eq!(c.fork_schedule.version_for_signature_slot(21_651_457), [0x06, 0, 0, 0x6f]);
         // @checkpoint:chiado:test:begin — managed by `./gradlew refreshCheckpoint`
-        assert_eq!(c.checkpoint_slot, 26_056_176);
+        assert_eq!(c.checkpoint_slot, 26_608_127);
         assert_eq!(
             hex_str(&c.checkpoint_root),
-            "1e547491c1b4e20474d0d98e71b8a469e4fbbef562f3aa148c183c3fe6c92285"
+            "086c5226280e4aa9c63291566122822dab148eb85489835c0abf4b0596346c9d"
         );
         // @checkpoint:chiado:test:end
         assert_eq!(

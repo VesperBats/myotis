@@ -41,8 +41,9 @@ import org.hyperledger.besu.evm.precompile.PrecompileContractRegistry;
  * timestamp because a single block-number boundary doesn't cleanly capture
  * the timestamp-keyed forks.
  *
- * <p>Amsterdam (Glamsterdam's EL fork) is REFUSED, not built: Sepolia blocks
- * at/after {@link #SEPOLIA_AMSTERDAM_TIME} fail with
+ * <p>Amsterdam (Glamsterdam's EL fork) is REFUSED, not built: mainnet blocks
+ * at/after {@link #AMSTERDAM_TIME} and Sepolia blocks at/after
+ * {@link #SEPOLIA_AMSTERDAM_TIME} fail with
  * {@link EvmExecutionError.UnsupportedFork} because Besu 26.4 cannot price
  * them, and falling through to the Osaka rung would price them with the wrong
  * gas model and nobody could tell. This is deliberately asymmetric with the

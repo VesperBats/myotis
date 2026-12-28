@@ -29,7 +29,7 @@ type branchGeom struct {
 var (
 	geomDeneb = branchGeom{105, 6, 54, 5, 55, 5, 25, 4}
 	// Fulu speaks Electra geometry (the widened state); with no Gloas epoch
-	// pinned for mainnet, this is the head geometry. Gloas's fixed
+	// pinned in this engine, this is its head geometry. Gloas's fixed
 	// geometry (735/9, 2945/11, 2946/11, 2856/11 — spec.rs:25-36) gets a
 	// var here the day a Gloas epoch is pinned in chain/lc.go; until then
 	// the numbers live only in this comment, so no unselected geometry
@@ -387,8 +387,8 @@ func DecodeUpdate(b []byte) (*Update, error) {
 	// Gloas update's next-committee branch as the finality branch
 	// would misparse the object into plausible wrong values (a review
 	// finding; go/README lists Gloas geometry as a deliberate cut —
-	// mainnet pins no Gloas epoch, so refusing is unreachable today
-	// and honest the day one is pinned).
+	// this engine pins no Gloas epoch; from mainnet's fork, 2027-01-26,
+	// this refusal is what a Gloas update meets).
 	scNodes, finNodes := 5, 6
 	switch totalBranch {
 	case 5*32 + 6*32:

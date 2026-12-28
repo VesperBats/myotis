@@ -240,7 +240,8 @@ impl ElConfig {
             network_id: 1,
             genesis_hash: hex32("d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"),
             fork_id_hash: [0x07, 0xc9, 0x46, 0x2e],
-            fork_next: 0,
+            // Amsterdam, 2027-01-26: announced until then, folded into the hash after.
+            fork_next: myotis_core::forkid::MAINNET_FORK_NEXT,
             bootnodes: MAINNET_BOOTNODES.iter().filter_map(|s| s.parse().ok()).collect(),
             discv4_port: 0,
             listen_port: 30303,
@@ -14638,6 +14639,15 @@ mod tests {
         let c = ElConfig::mainnet();
         assert_eq!(c.network_id, 1);
         assert_eq!(c.fork_id_hash, [0x07, 0xc9, 0x46, 0x2e]);
+        assert_eq!(c.fork_next, 1_800_974_423, "Amsterdam, announced ahead");
+        // What the Status, the ENR entry and the peer filter send: the pin until
+        // the fork, geth's post-fork id from it on.
+        let pin = u32::from_be_bytes(c.fork_id_hash);
+        assert_eq!(
+            myotis_core::forkid::fork_id_at(pin, c.fork_next, c.fork_next - 1),
+            (0x07c9_462e, 1_800_974_423)
+        );
+        assert_eq!(myotis_core::forkid::fork_id_at(pin, c.fork_next, c.fork_next), (0xb580_19c7, 0));
         assert_eq!(
             c.genesis_hash,
             hex32("d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3")

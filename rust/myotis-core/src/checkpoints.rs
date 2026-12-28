@@ -158,7 +158,7 @@ impl<'a> CheckpointTable<'a> {
 /// old last entry (block 26,476,544) through the old top (26,476,643), for v0.1.24
 /// (2026-11-25), from the old last entry (block 26,485,760) through the old top (26,485,995),
 /// for v0.1.25 (2026-11-26), from the old last entry (block 26,490,880) through the old top
-/// (26,491,578), and for v0.1.26 (2026-12-28), from the old last entry (block 26,496,000)
+/// (26,491,578), and for v0.1.26 (2026-12-28), from the old last entry (block 26,497,024)
 /// through the old top (26,497,669).
 /// Each top is the source node's finalized block, cross-checked against Geth 1.17.7 (203 entries
 /// and the top equal). The sidecar `mainnet-1024.hashes.json` records the same, `extended_from`
