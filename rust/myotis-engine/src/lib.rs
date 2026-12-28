@@ -25,6 +25,8 @@ mod swarmnode;
 #[cfg(feature = "swarm")]
 mod swarmstate;
 #[cfg(feature = "swarm")]
+mod swarmblocks;
+#[cfg(feature = "swarm")]
 mod swarmlc;
 pub mod capi;
 pub mod catalog;

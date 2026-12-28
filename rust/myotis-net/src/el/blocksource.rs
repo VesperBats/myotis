@@ -1,0 +1,29 @@
+//! A source of block bodies and receipts besides the peers
+//! (`docs/ideas/swarm-client-part5.md`): asked where no peer served them, for a block
+//! whose header the reader has verified. The peers are asked first and exactly as
+//! without a source, and are judged by their own answers.
+//!
+//! **A source is a transport, never an authority.** It hands over bytes in the shape a
+//! peer's response carries them, and the reader checks them as it checks a peer's: a body
+//! against the verified header's `transactionsRoot`, `ommersHash` and `withdrawalsRoot`,
+//! receipts against its `receiptsRoot`. Bytes that fail are dropped, and the read fails
+//! as the peers left it. The seam keeps this crate free of the source
+//! itself: the engine implements it over the block dataset on Swarm (`myotis-engine`,
+//! feature `swarm`) and installs it on the reader
+//! ([`ElReader::set_block_source`](super::reader::ElReader::set_block_source)).
+
+use std::future::Future;
+use std::pin::Pin;
+
+/// The bytes, or `None`: not available from this source, ask the peers.
+pub type Answer = Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send>>;
+
+pub trait BlockSource: Send + Sync + 'static {
+    /// The body of block `number` with hash `hash`, as one item of an eth `BlockBodies`
+    /// response: the RLP list `[transactions, ommers, withdrawals?]`.
+    fn body(&self, number: u64, hash: [u8; 32]) -> Answer;
+
+    /// The receipts of that block as one block's list of an eth/69 `Receipts` response:
+    /// the RLP list of `[txType, statusOrState, cumulativeGas, logs]`.
+    fn receipts(&self, number: u64, hash: [u8; 32]) -> Answer;
+}
