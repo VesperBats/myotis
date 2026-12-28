@@ -57,13 +57,15 @@ func ConsensusMainnet() *Consensus {
 		BlobParamsMaxBlobs: 21,
 		// Epoch → version (EIP-7801 names aside, these are the fork
 		// versions mainnet actually activates; Fulu epoch 411392 is the
-		// head). Mainnet has NO scheduled Gloas epoch. Pinning one into
-		// THIS build is not just a line here: the Go lc has no Gloas
-		// geometry, so DecodeUpdate would (by design) refuse every
-		// Gloas-era update until the Gloas increment lands (lc/geomAtSlot
-		// comment, go/README §deliberate cuts). Sepolia's Gloas is
-		// epoch 353024, version 90000076, in the Rust config as the
-		// example.
+		// head). Mainnet's Gloas epoch is 505600 (2027-01-26 14:40:23
+		// UTC, version 07000000) and is NOT pinned here on purpose: the Go
+		// lc has no Gloas geometry (lc/geomAtSlot comment, go/README
+		// §deliberate cuts). Without the entry this build cannot produce
+		// the Gloas fork digest, so from that epoch on it finds no beacon
+		// peers and refuses every Gloas answer by its context bytes
+		// (clwire.KnownForkDigests): the Go engine stops verifying mainnet
+		// at the fork until the Gloas increment lands. The Rust and Java
+		// engines carry the entry.
 		Forks: []ForkAt{
 			{Epoch: 0, Version: [4]byte{0x00, 0x00, 0x00, 0x00}},
 			{Epoch: 74240, Version: [4]byte{0x01, 0x00, 0x00, 0x00}},

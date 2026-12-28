@@ -5,12 +5,15 @@
 // (rust/myotis-net/src/el/reader.rs) and geth's params/bootnodes.go. The pin
 // test binds the fork id to the shared conformance corpus
 // (rust/testdata/el/core/expected.txt, which forces Rust and Java together),
-// pins the bootnode endpoints as strings, and trips when the corpus
-// schedules the next fork; the bootnodes also carry a CLAUDE.md release
+// pins the bootnode endpoints as strings, and follows the corpus across
+// the next scheduled fork; the bootnodes also carry a CLAUDE.md release
 // checklist entry.
 package chain
 
 import (
+	"encoding/binary"
+	"hash/crc32"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/p2p/enode"
 )
@@ -41,12 +44,13 @@ func Mainnet() *Network {
 		Name:        "mainnet",
 		NetworkID:   1,
 		GenesisHash: common.HexToHash("0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"),
-		// Matches the corpus keys forkid.mainnet / forkid.forkNext.mainnet;
-		// TestMainnetPins fails if the corpus moves or schedules a next fork
-		// (TestMainnetForkIDNotSuperseded), which is when this pin must be
-		// updated — peers validate our fork id and drop mismatches.
+		// Matches the corpus keys forkid.mainnet / forkid.forkNext.mainnet
+		// (TestMainnetForkIDMatchesCorpus) — peers validate our fork id and
+		// drop mismatches. ForkNext is Amsterdam (Glamsterdam's EL half),
+		// 2027-01-26 14:40:23 UTC (eth-clients/mainnet#20): announced until
+		// then, folded into the hash after (ForkIDAt).
 		ForkIDHash: [4]byte{0x07, 0xc9, 0x46, 0x2e},
-		ForkNext:   0,
+		ForkNext:   1800974423,
 		// go-ethereum params/bootnodes.go MainnetBootnodes as of 2026-11-10
 		// (master), i.e. after ethereum/go-ethereum#35682 replaced the EF fleet
 		// with the NodeOps ones. Mirror any change into Rust ElConfig::mainnet
@@ -68,6 +72,27 @@ func Mainnet() *Network {
 		ENRTreeURL: "enrtree://AKA3AM6LPBYEUDMVNU3BSVQJ5AD45Y7YPOHJLEF6W26QOE4VTUDPE@all.mainnet.ethdisco.net",
 		ListenPort: 30303,
 	}
+}
+
+// timestampThreshold separates block-number activations from timestamp
+// ones (geth's threshold, the Frontier genesis timestamp). Twin of the Rust
+// forkid::TIMESTAMP_THRESHOLD.
+const timestampThreshold = 1438269973
+
+// ForkIDAt is the EIP-2124 fork id in effect at unixSec: the pin with
+// ForkNext announced until that fork's timestamp, then its successor (CRC32
+// continued over the big-endian activation) with no next fork. Twin of the
+// Rust forkid::fork_id_at and Java ForkIds.effective; a block-number
+// ForkNext never switches.
+func (n *Network) ForkIDAt(unixSec int64) (hash [4]byte, next uint64) {
+	if n.ForkNext < timestampThreshold || unixSec < 0 || uint64(unixSec) < n.ForkNext {
+		return n.ForkIDHash, n.ForkNext
+	}
+	var be [8]byte
+	binary.BigEndian.PutUint64(be[:], n.ForkNext)
+	sum := crc32.Update(binary.BigEndian.Uint32(n.ForkIDHash[:]), crc32.IEEETable, be[:])
+	binary.BigEndian.PutUint32(hash[:], sum)
+	return hash, 0
 }
 
 // ParseBootnode turns one Bootnodes entry ("enr:…" or "enode://…") into a

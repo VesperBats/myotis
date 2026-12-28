@@ -103,7 +103,10 @@ public record NetworkConfig(
             Bytes32.fromHexString("d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"),
             Bytes32.fromHexString("d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"), // genesis (honest)
             new byte[]{(byte) 0x07, (byte) 0xc9, (byte) 0x46, (byte) 0x2e}, // post-BPO2 (Fusaka)
-            0L,
+            // forkNext: Amsterdam (Glamsterdam's EL half), 2027-01-26 14:40:23 UTC
+            // (eth-clients/mainnet#20). Announced until then; afterwards the fork id is
+            // successor(0x07c9462e, it) = 0xb58019c7 — see forkIdAt.
+            1_800_974_423L,
             // discv4 bootnodes = go-ethereum params/bootnodes.go MainnetBootnodes
             // (labels and order are geth's), re-synced 2026-10-04 after
             // ethereum/go-ethereum#35682 put five EF NodeOps nodes ahead of the
@@ -132,7 +135,9 @@ public record NetworkConfig(
             15737664L, // checkpoint slot (epoch = slot/32). Must stay in sync with the root above.
             // @checkpoint:mainnet:end
             // Fork schedule — consensus-specs configs/mainnet.yaml *_FORK_EPOCH /
-            // *_FORK_VERSION. Fulu activated at epoch 411392 = slot 13164544 (2025-12-03).
+            // *_FORK_VERSION. Fulu activated at epoch 411392 = slot 13164544 (2025-12-03);
+            // Gloas (Glamsterdam's CL half) activates at epoch 505600 = slot 16179200,
+            // 2027-01-26 14:40:23 UTC, pinned ahead of activation.
             ForkSchedule.of(32,
                     ForkSchedule.fork(0, 0x00000000),      // phase0 (genesis)
                     ForkSchedule.fork(74240, 0x01000000),  // altair
@@ -140,8 +145,9 @@ public record NetworkConfig(
                     ForkSchedule.fork(194048, 0x03000000), // capella
                     ForkSchedule.fork(269568, 0x04000000), // deneb
                     ForkSchedule.fork(364032, 0x05000000), // electra
-                    ForkSchedule.fork(411392, 0x06000000)  // fulu
-            ),
+                    ForkSchedule.fork(411392, 0x06000000), // fulu
+                    ForkSchedule.fork(505600, 0x07000000)  // gloas
+            ).withGloasEpoch(505600),
             // EIP-7892 BLOB_SCHEDULE — latest active entry on mainnet.
             // BPO2 (Fusaka) at epoch 419072, MAX_BLOBS_PER_BLOCK=21, 2026-01-07.
             // Feeds into compute_fork_digest (XOR of base_digest with sha256 of

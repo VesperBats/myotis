@@ -1749,7 +1749,7 @@ mod tests {
             prev_randao: [0x33; 32],
             chain_id: 1,
             gas_limit: 30_000_000,
-            slot_number: None, // mainnet has no Amsterdam date: no slot in the header
+            slot_number: None, // blocks before Amsterdam: no slot in the header
             excess_blob_gas: None, // what BLOBBASEFEE needs, for the tests that read it
         }
     }
@@ -4387,7 +4387,7 @@ mod tests {
     #[test]
     fn a_slot_before_amsterdam_is_refused_before_any_fetch() {
         // A slot number in the header means an Amsterdam block. If the fork
-        // table disagrees — no Amsterdam date (mainnet), or a later one — the
+        // table disagrees — no Amsterdam date, or a later one (mainnet's) — the
         // network moved the fork after this build shipped: refused for good
         // rather than answered under the older fork's opcodes and gas.
         let exec = EvmExecutor::new(

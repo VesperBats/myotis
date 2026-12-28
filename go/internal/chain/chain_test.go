@@ -132,23 +132,44 @@ func TestMainnetForkIDMatchesCorpus(t *testing.T) {
 	if m.ForkIDHash != ([4]byte)(wantBytes) {
 		t.Errorf("ForkIDHash = %x, corpus says %s", m.ForkIDHash, wantHash)
 	}
-	if wantNext, ok := keys["forkid.forkNext.mainnet"]; !ok || wantNext != "0" || m.ForkNext != 0 {
+	if wantNext, ok := keys["forkid.forkNext.mainnet"]; !ok || wantNext != strconv.FormatUint(m.ForkNext, 10) {
 		t.Errorf("ForkNext = %d, corpus says %q", m.ForkNext, wantNext)
 	}
 }
 
-// TestMainnetForkIDNotSuperseded is the forward tripwire: the corpus records
-// the NEXT scheduled fork (forkid.afterNext.mainnet); "none" means the pinned
-// id is current. The day a fork gets scheduled on mainnet, this test fails in
-// the Go engine too, telling the author to move the pin (real CRC32 fork-id
-// computation would retire it).
-func TestMainnetForkIDNotSuperseded(t *testing.T) {
+// TestMainnetForkIDFollowsTheCorpusAcrossTheFork binds ForkIDAt to the
+// corpus on both sides of the scheduled fork: the pin with ForkNext
+// announced until its timestamp, the corpus's forkid.afterNext.mainnet with
+// no next fork from it on ("none" there means no fork is scheduled and the
+// pin never moves). A corpus that schedules a fork this engine does not
+// carry, or carries another one, fails here.
+func TestMainnetForkIDFollowsTheCorpusAcrossTheFork(t *testing.T) {
+	m := Mainnet()
 	keys := corpusKeys(t)
 	after, ok := keys["forkid.afterNext.mainnet"]
 	if !ok {
 		t.Fatal("corpus has no forkid.afterNext.mainnet key")
 	}
-	if after != "none" {
-		t.Errorf("mainnet has a fork scheduled (next fork id %s); the pinned ForkIDHash/ForkNext in chain.go must move", after)
+	if after == "none" {
+		if m.ForkNext != 0 {
+			t.Fatalf("ForkNext = %d, corpus schedules no fork", m.ForkNext)
+		}
+		if h, next := m.ForkIDAt(1 << 40); h != m.ForkIDHash || next != 0 {
+			t.Errorf("no fork scheduled: ForkIDAt = %x/%d, want the pin", h, next)
+		}
+		return
+	}
+	at := int64(m.ForkNext)
+	if h, next := m.ForkIDAt(at - 1); h != m.ForkIDHash || next != m.ForkNext {
+		t.Errorf("before the fork: ForkIDAt = %x/%d, want %x/%d", h, next, m.ForkIDHash, m.ForkNext)
+	}
+	h, next := m.ForkIDAt(at)
+	if got := hex.EncodeToString(h[:]); got != after || next != 0 {
+		t.Errorf("from the fork on: ForkIDAt = %s/%d, corpus says %s/0", got, next, after)
+	}
+	// A block-number next never switches (every live fork is timestamped).
+	old := &Network{ForkIDHash: m.ForkIDHash, ForkNext: 1_150_000}
+	if h, next := old.ForkIDAt(1 << 40); h != old.ForkIDHash || next != 1_150_000 {
+		t.Errorf("block-number next switched: %x/%d", h, next)
 	}
 }

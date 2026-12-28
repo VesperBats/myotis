@@ -397,7 +397,10 @@ impl ChainConfig {
             name: "mainnet",
             chain_id: 1,
             // consensus-specs configs/mainnet.yaml *_FORK_EPOCH / *_FORK_VERSION.
-            // Fulu activated at epoch 411392 = slot 13164544 (2025-12-03).
+            // Fulu activated at epoch 411392 = slot 13164544 (2025-12-03); Gloas
+            // (Glamsterdam's CL half) activates at epoch 505600 = slot 16179200,
+            // 2027-01-26 14:40:23 UTC (eth-clients/mainnet#20), pinned ahead of
+            // activation.
             fork_schedule: ForkSchedule::new(slots_per_epoch, &[
                 (0, [0x00, 0x00, 0x00, 0x00]),       // phase0 (genesis)
                 (74_240, [0x01, 0x00, 0x00, 0x00]),  // altair
@@ -406,7 +409,10 @@ impl ChainConfig {
                 (269_568, [0x04, 0x00, 0x00, 0x00]), // deneb
                 (364_032, [0x05, 0x00, 0x00, 0x00]), // electra
                 (411_392, [0x06, 0x00, 0x00, 0x00]), // fulu
-            ]),
+                (505_600, [0x07, 0x00, 0x00, 0x00]), // gloas
+            ])
+            // Gloas changes the light-client wire format and proof indices.
+            .with_gloas_epoch(505_600),
             accept_prior_fork_digest: false,
             genesis_validators_root: hex32(
                 "4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95",
@@ -5106,7 +5112,9 @@ mod tests {
     #[test]
     fn mainnet_config_matches_networkconfig_java() {
         let c = ChainConfig::mainnet();
-        assert_eq!(c.current_fork_version(), [6, 0, 0, 0]);
+        // Gloas is pinned ahead of its activation (2027-01-26): keyed by epoch.
+        assert_eq!(c.fork_version_at_epoch(505_599), [6, 0, 0, 0]); // Fulu
+        assert_eq!(c.fork_version_at_epoch(505_600), [7, 0, 0, 0]); // Gloas
         assert_eq!(c.prior_fork_version(), None); // fallback digest off
         // The FULL schedule (consensus-specs configs/mainnet.yaml) — the Java
         // twin (NetworkConfigForkScheduleTest) pins the same list.
@@ -5121,12 +5129,19 @@ mod tests {
                 (269_568, [0x04, 0x00, 0x00, 0x00]),
                 (364_032, [0x05, 0x00, 0x00, 0x00]),
                 (411_392, [0x06, 0x00, 0x00, 0x00]),
+                (505_600, [0x07, 0x00, 0x00, 0x00]),
             ]
         );
         // Fulu's first slot (13164544) still verifies under Electra; the next
         // slot switches — the spec's max(signature_slot,1)-1.
         assert_eq!(c.fork_schedule.version_for_signature_slot(13_164_544), [5, 0, 0, 0]);
         assert_eq!(c.fork_schedule.version_for_signature_slot(13_164_545), [6, 0, 0, 0]);
+        // Gloas's (16179200) likewise, while its objects are already Gloas-shaped.
+        assert_eq!(c.fork_schedule.version_for_signature_slot(16_179_200), [6, 0, 0, 0]);
+        assert_eq!(c.fork_schedule.version_for_signature_slot(16_179_201), [7, 0, 0, 0]);
+        assert_eq!(c.fork_schedule.gloas_epoch(), Some(505_600));
+        assert_eq!(c.fork_schedule.lc_fork_at_slot(16_179_199), LcFork::PreGloas);
+        assert_eq!(c.fork_schedule.lc_fork_at_slot(16_179_200), LcFork::Gloas);
         // @checkpoint:mainnet:test:begin — managed by `./gradlew refreshCheckpoint`
         assert_eq!(c.checkpoint_slot, 15_737_664);
         assert_eq!(
@@ -5147,9 +5162,17 @@ mod tests {
             spec::compute_sync_committee_period(c.checkpoint_slot),
             spec::compute_sync_committee_period_with(c.checkpoint_slot, c.slots_per_period())
         );
-        // The live digest the Java computes (verified against jshell).
-        assert_eq!(c.current_fork_digest(), [0x8C, 0x9F, 0x62, 0xFE]);
-        assert_eq!(c.accepted_fork_digests(), vec![[0x8C, 0x9F, 0x62, 0xFE]]);
+        // The digests the Java computes, keyed by epoch because Gloas flips it.
+        // Fulu's is live-verified; Gloas's is the same formula over 0x07000000 with
+        // the unchanged BPO2 params, derived until mainnet peers show it.
+        const FULU: [u8; 4] = [0x8C, 0x9F, 0x62, 0xFE];
+        const GLOAS: [u8; 4] = [0xCE, 0x21, 0x53, 0xED];
+        assert_eq!(c.fork_digest_at_epoch(505_599), FULU);
+        assert_eq!(c.fork_digest_at_epoch(505_600), GLOAS);
+        assert_eq!(c.accepted_fork_digests(), vec![c.current_fork_digest()]);
+        let update = LightClientUpdate::GLOAS_SIZE;
+        assert_eq!(c.lc_fork_of_chunk(&GLOAS, 27_000, update), LcFork::Gloas);
+        assert_eq!(c.lc_fork_of_chunk(&FULU, 27_000, update), LcFork::PreGloas);
         // The FULL list, order and addresses — same discipline as the sepolia
         // test below, and the Java twin (NetworkConfigGnosisTest
         // .mainnetPinsRoostFirst) pins the same strings, so a one-sided edit
@@ -5324,9 +5347,9 @@ mod tests {
         assert_eq!(c.lc_fork_of_chunk(&[9, 9, 9, 9], boot, boot), LcFork::Gloas);
         assert_eq!(c.fork_schedule.lc_fork_at_slot(11_296_767), LcFork::PreGloas);
         assert_eq!(c.fork_schedule.lc_fork_at_slot(11_296_768), LcFork::Gloas);
-        // No Gloas date on mainnet or gnosis yet: nothing is Gloas there, by
+        // No Gloas date on gnosis or chiado yet: nothing is Gloas there, by
         // digest or by size.
-        for other in [ChainConfig::mainnet(), ChainConfig::gnosis()] {
+        for other in [ChainConfig::gnosis(), ChainConfig::chiado()] {
             assert_eq!(other.fork_schedule.gloas_epoch(), None);
             assert_eq!(other.lc_fork_of_chunk(&GLOAS, upd_len, update), LcFork::PreGloas);
             assert_eq!(other.lc_fork_of_chunk(&GLOAS, update, update), LcFork::PreGloas);

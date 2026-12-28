@@ -68,6 +68,9 @@ public final class EvmFactory {
     /** Fusaka's EL fork (CLZ, P256VERIFY, ModExp repricing) — go-ethereum
      *  MainnetChainConfig.OsakaTime (2025-12-03). */
     public static final long OSAKA_TIME     = 1_764_798_551L;
+    /** Glamsterdam's EL fork — go-ethereum MainnetChainConfig.AmsterdamTime, epoch
+     *  505600 (2027-01-26 14:40:23 UTC). Refused, as {@link #SEPOLIA_AMSTERDAM_TIME} is. */
+    public static final long AMSTERDAM_TIME = 1_800_974_423L;
 
     // Sepolia fork-activation timestamps (go-ethereum SepoliaChainConfig).
     // Sepolia merged before Shanghai; below Shanghai fails closed as too old.
@@ -80,7 +83,7 @@ public final class EvmFactory {
      *  REFUSED ({@link EvmExecutionError.UnsupportedFork}): Besu 26.4's early
      *  {@code MainnetEVMs.amsterdam} predates the schedule Sepolia activates (it
      *  has no EIP-2780 intrinsic-gas model), so neither it nor the Osaka rung may
-     *  price them. Mainnet and gnosis have no Amsterdam date yet (both Osaka). */
+     *  price them. Gnosis and Chiado have no Amsterdam date yet (both Osaka). */
     public static final long SEPOLIA_AMSTERDAM_TIME = 1_791_294_816L;
 
     // Gnosis fork-activation timestamps (nethermind gnosis.json, hex-sourced:
@@ -214,10 +217,12 @@ public final class EvmFactory {
                         + "never silently applying mainnet fork rules)");
     }
 
-    /** Mainnet: pre-merge forks by block number, post-merge by timestamp. */
+    /** Mainnet: pre-merge forks by block number, post-merge by timestamp.
+     *  Amsterdam onward is refused (see {@link #AMSTERDAM_TIME}). */
     private static EvmSpecVersion mainnetSpec(BlockContext ctx) {
         long ts = ctx.timestamp();
         long blockNumber = ctx.blockNumber();
+        if (ts >= AMSTERDAM_TIME) throw amsterdamUnsupported(ctx);
         if (ts >= OSAKA_TIME) return EvmSpecVersion.OSAKA;
         if (ts >= PRAGUE_TIME) return EvmSpecVersion.PRAGUE;
         if (ts >= CANCUN_TIME) return EvmSpecVersion.CANCUN;

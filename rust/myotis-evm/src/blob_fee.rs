@@ -15,7 +15,7 @@ use revm::primitives::U256;
 /// the fraction of the one before it.
 type Eras = &'static [(u64, u64)];
 
-/// Mainnet: Cancun, Prague (Osaka keeps it), BPO1, BPO2.
+/// Mainnet: Cancun, Prague (Osaka keeps it), BPO1, BPO2 (Amsterdam keeps it).
 const MAINNET: Eras = &[
     (crate::fork::CANCUN_TIME, 3_338_477),
     (crate::fork::PRAGUE_TIME, 5_007_716),
