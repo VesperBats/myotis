@@ -158,6 +158,23 @@ impl Fed {
         }
     }
 
+    /// Stores a record the caller holds already, before the read asks for it and without
+    /// running the read: [`Self::feed`] runs it once for every record, which a caller that
+    /// holds a whole wave pays for with the square of their number. Nothing is checked
+    /// here. A record offered is checked when a run reaches it, and what that run refuses
+    /// is then reported by the `next` or `feed` that ran it, for the record *fed*: after
+    /// any refusal, a caller that offered records must take every one of them for
+    /// suspect, not the fed one alone. An oversized payload and one for an ended step are
+    /// dropped; a record already held is kept.
+    fn offer(&mut self, id: B256, payload: Vec<u8>) {
+        if payload.len() > MAX_RECORD || self.ended.is_some() || self.records.contains_key(&id) {
+            return;
+        }
+        self.records.insert(id, payload);
+        // The record the last run stopped at may be this one.
+        self.want = None;
+    }
+
     /// Stores `payload` as `id` if `id` is what `next` asks for, then runs the read again so
     /// that what can be checked now is. A refusal for which `ends` holds ends the step.
     fn feed<T>(
@@ -356,6 +373,14 @@ impl VersionRead {
         })
     }
 
+    /// Hands over a record the caller holds already, one of [`Self::wave`], before the
+    /// read asks for it and without running the read. It is checked when a run reaches
+    /// it: after any refusal by `next` or `feed`, every record offered is suspect, not
+    /// only the one fed.
+    pub fn offer(&mut self, id: B256, payload: Vec<u8>) {
+        self.fed.offer(id, payload);
+    }
+
     /// The key hash this read is of.
     pub fn key(&self) -> B256 {
         self.key
@@ -462,6 +487,14 @@ impl SlotRead {
             ids.extend(more);
         }
         ids
+    }
+
+    /// Hands over a record the caller holds already, one of [`Self::wave`], before the
+    /// read asks for it and without running the read. It is checked when a run reaches
+    /// it: after any refusal by `next` or `feed`, every record offered is suspect, not
+    /// only the one fed.
+    pub fn offer(&mut self, id: B256, payload: Vec<u8>) {
+        self.fed.offer(id, payload);
     }
 
     /// The next record to fetch, or the slot's value (zero when it holds none).
@@ -605,6 +638,14 @@ impl CodeRead {
             }
             _ => vec![],
         }
+    }
+
+    /// Hands over a record the caller holds already, one of [`Self::wave`], before the
+    /// read asks for it and without running the read. It is checked when a run reaches
+    /// it: after any refusal by `next` or `feed`, every record offered is suspect, not
+    /// only the one fed.
+    pub fn offer(&mut self, id: B256, payload: Vec<u8>) {
+        self.fed.offer(id, payload);
     }
 
     /// The next record to fetch, or the code (for long code, the chunks to fetch and check

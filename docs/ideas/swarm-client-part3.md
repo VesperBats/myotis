@@ -137,8 +137,10 @@ state reader off (the catalog names mainnet only).
    docs and API comments for the new verify method.
 2. **Slots and code.** The seam's `storage` and `code` with their call sites; in
    `E/swarmstate.rs` one driver for the reader crate's three steps (`drive` over a
-   private `Step` trait: fetch the step's wave at once, feed what it asks for, give up
-   a code slice whose record is not to be had), `slot_at` and `code_at`, a second
+   private `Step` trait: fetch the step's wave at once, hand over what is held of it
+   ahead (`offer`, new on the reader crate's three steps), feed what it asks for, give
+   up a code slice whose record is not to be had; after a refusal every record given is
+   dropped from the cache, since nothing says which was wrong), `slot_at` and `code_at`, a second
    shelf for the content-addressed chunks of a long code, and the accounts proved kept
    by `(state root, key)` with their version (256), so that a slot or code read after
    an account read does not prove the account again. One budget covers the account and
@@ -192,10 +194,28 @@ About 92 records per account. What it shows:
   is not measured yet; if it is not far below the budget, the step needs a way to take
   many records at once.
 
+### Slots and code (the same day, one run, a debug build)
+
+`swarmstate::tests::slots_and_code_live`, the node again about 20 s old:
+
+| Read | First answer | Read again |
+|---|---|---|
+| WETH `decimals` (slot 2), 18 | 27th try, 18.5 s | 71 ms |
+| USDT total supply (slot 1) | 18th try, 15.8 s | 77 ms |
+| WETH code, 3,124 bytes (its account proved before) | first try, 0.2 s | 4 ms |
+| USDT code, 11,075 bytes in three chunks | first try, 0.4 s | 61 ms |
+
+A slot's wave at a version is about 115 records. The first cut of this read never came
+out, with every record held: the step ran once for each record fed, and two seconds
+were not enough for that in a debug build. The steps now take the held records of their
+wave ahead (`offer`), so a read runs the step once per round of fetching and a warm read
+takes milliseconds. That also answers the warm account read measured above (1.5 to
+1.8 s), which went through the same loop.
+
 ## Not known yet
 
-- A warm read's time in a release build, and a cold read's from a node that has run
-  for minutes (above: a node 20 s old).
+- A cold read's time from a node that has run for minutes (above: a node 20 s old),
+  and any read's in a release build.
 - How soon after a block its ready record appears, which decides the hit rate at
   `latest`.
 - The cost of the node's start on Android.

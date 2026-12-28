@@ -1402,6 +1402,46 @@ fn a_slot_is_read_step_by_step_at_a_version() {
     assert_eq!(r.next().unwrap(), Need::Done(U256::ZERO));
 }
 
+/// Records of the wave handed over ahead are read without a run for each, and are checked
+/// like fed ones when a run reaches them.
+#[test]
+fn a_wave_offered_ahead_reads_in_one_run_and_is_checked_all_the_same() {
+    let small = slots(0, 4, 3);
+    let small1 = with(small.clone(), |s| set(s, 2, 77));
+    let state = |b: &Slots| State::from([(B, (Form::Small, b.clone()))]);
+    let mut h = History::new(Cut::Mainnet, vec![state(&small), state(&small1)]);
+    let v = h.version(S + 1, &[0]);
+    let want = small1.get(&slot_key(&pos(2))).copied().unwrap();
+    let mut r = SlotRead::at_version(v.clone(), B, account(&small1), pos(2));
+    let wave = r.wave();
+    assert!(!wave.is_empty());
+    for id in &wave {
+        r.offer(*id, h.fetch(*id).unwrap());
+    }
+    assert_eq!(
+        r.next().unwrap(),
+        Need::Done(want),
+        "the waves name every record here"
+    );
+    // An offered record that is wrong: the run that reaches it refuses, as for a fed one.
+    let mut r = SlotRead::at_version(v.clone(), B, account(&small1), pos(2));
+    for (i, id) in wave.iter().enumerate() {
+        let mut rec = h.fetch(*id).unwrap();
+        if i == 0 {
+            *rec.last_mut().unwrap() ^= 1;
+        }
+        r.offer(*id, rec);
+    }
+    assert!(r.next().is_err());
+    // Offered after the read asked for it: the next run finds it.
+    let mut r = SlotRead::at_version(v, B, account(&small1), pos(2));
+    let Need::Record(first) = r.next().unwrap() else {
+        panic!("a slot of a contract with storage needs a record")
+    };
+    r.offer(first, h.fetch(first).unwrap());
+    assert_ne!(r.next().unwrap(), Need::Record(first));
+}
+
 #[test]
 fn a_cover_as_long_as_its_version_allows_and_no_longer() {
     let version = |n: usize| versions::Version {

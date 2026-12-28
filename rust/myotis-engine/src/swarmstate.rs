@@ -33,7 +33,7 @@ use myotis_swarm_reader::catalog::{Catalogs, Coverage, Part, View};
 use myotis_swarm_reader::state1::account::Account;
 use myotis_swarm_reader::state1::sproof::{code_needed, has_storage};
 use myotis_swarm_reader::state1::sread::{check_code_chunks, Code};
-use myotis_swarm_reader::state1::step::{read_over, CodeRead, Need, SlotRead, VersionRead};
+use myotis_swarm_reader::state1::step::{CodeRead, Need, SlotRead, VersionRead};
 use myotis_swarm_reader::state1::storage;
 use myotis_swarm_reader::state1::versions::{self, Ready};
 use myotis_swarm_reader::state1::vread::OpenVersion;
@@ -340,26 +340,45 @@ impl<S: RawChunks> SwarmState<S> {
     /// refused is kept for the next read to trip over.
     async fn drive<R: Step>(&self, owner: Address, read: &mut R, deadline: Instant) -> Option<R::Out> {
         let what = What::Record(owner);
-        let mut fed = Vec::new();
+        // Every record handed to the step, offered or fed.
+        let mut given: HashSet<B256> = HashSet::new();
+        let refused = |this: &Self, given: &HashSet<B256>| {
+            // What the step rebuilt did not come out, or it refused a record: one of those
+            // given is wrong, and with records offered ahead nothing says which. None is
+            // kept for the next read to trip over.
+            for id in given {
+                this.forget(what, id);
+            }
+        };
         loop {
-            // Also with every record held: a step is run again for each record fed, which
-            // is work, and it gives way to other tasks and ends at its deadline like a
-            // read that waits.
+            // A run of the step is work: it gives way to other tasks, and ends at its
+            // deadline like a read that waits.
             tokio::task::yield_now().await;
             if Instant::now() >= deadline {
                 return None;
+            }
+            // Everything the step is known to ask for: fetched at once, and what is held
+            // of it handed over before the step runs, so that it runs once for what is
+            // there and not once for each record.
+            let wave = read.wave();
+            self.start(what, &wave);
+            if let Ok(records) = self.0.records.lock() {
+                for id in &wave {
+                    if let Some(payload) = records.held.get(id).filter(|_| !given.contains(id)) {
+                        read.offer(*id, payload.clone());
+                        given.insert(*id);
+                    }
+                }
             }
             let id = match read.next() {
                 Ok(Need::Done(out)) => return Some(out),
                 Ok(Need::Record(id)) => id,
                 Err(e) => {
+                    refused(self, &given);
                     tracing::debug!(error = %format!("{e:#}"), "state1: a read cannot go on");
                     return None;
                 }
             };
-            // Everything the step is known to ask for, at once; what found no permit
-            // before starts as others land.
-            self.start(what, &read.wave());
             let Some(payload) = self.record(what, id, deadline).await else {
                 if read.skip(id) {
                     continue;
@@ -367,22 +386,12 @@ impl<S: RawChunks> SwarmState<S> {
                 tracing::debug!(%id, "state1: a record was not read in time");
                 return None;
             };
+            given.insert(id);
             if let Err(e) = read.feed(id, payload) {
-                // The record alone was refused, or the step ended (what it rebuilt did not
-                // come out, so one of the records fed is wrong and it cannot say which):
-                // either way nothing of it is kept.
-                self.forget(what, &id);
-                if read_over(&e) {
-                    for id in &fed {
-                        self.forget(what, id);
-                    }
-                } else if read.skip(id) {
-                    continue;
-                }
+                refused(self, &given);
                 tracing::debug!(error = %format!("{e:#}"), "state1: a read was refused");
                 return None;
             }
-            fed.push(id);
         }
     }
 
@@ -429,7 +438,11 @@ impl<S: RawChunks> SwarmState<S> {
     /// `None` when this reader cannot say within its budget: one budget for the account
     /// and the slot. The slot is proved against the storage root of the account proved.
     pub async fn slot_at(&self, root: B256, n: u64, key: B256, position: B256) -> Option<(Option<Account>, U256)> {
-        let deadline = Instant::now() + BUDGET;
+        self.slot_by(root, n, key, position, Instant::now() + BUDGET).await
+    }
+
+    /// [`Self::slot_at`] by `deadline`.
+    async fn slot_by(&self, root: B256, n: u64, key: B256, position: B256, deadline: Instant) -> Option<(Option<Account>, U256)> {
         let (version, account) = self.proved(root, n, key, deadline).await?;
         let Some(held) = account.clone() else { return Some((None, U256::ZERO)) };
         if !has_storage(&held) {
@@ -493,6 +506,8 @@ trait Step {
     fn feed(&mut self, id: B256, payload: Vec<u8>) -> myotis_swarm_reader::anyhow::Result<()>;
     /// The records the read is known to ask for, which are fetched at once.
     fn wave(&self) -> Vec<B256>;
+    /// Hands over a record of the wave ahead of the read, unchecked until a run reaches it.
+    fn offer(&mut self, id: B256, payload: Vec<u8>);
     /// Gives up record `id`, which the read asked for and did not get: whether it goes on
     /// without it.
     fn skip(&mut self, _id: B256) -> bool {
@@ -511,6 +526,9 @@ impl Step for VersionRead {
     fn wave(&self) -> Vec<B256> {
         VersionRead::wave(self)
     }
+    fn offer(&mut self, id: B256, payload: Vec<u8>) {
+        VersionRead::offer(self, id, payload)
+    }
 }
 
 impl Step for SlotRead {
@@ -524,6 +542,9 @@ impl Step for SlotRead {
     fn wave(&self) -> Vec<B256> {
         SlotRead::wave(self)
     }
+    fn offer(&mut self, id: B256, payload: Vec<u8>) {
+        SlotRead::offer(self, id, payload)
+    }
 }
 
 impl Step for CodeRead {
@@ -536,6 +557,9 @@ impl Step for CodeRead {
     }
     fn wave(&self) -> Vec<B256> {
         CodeRead::wave(self)
+    }
+    fn offer(&mut self, id: B256, payload: Vec<u8>) {
+        CodeRead::offer(self, id, payload)
     }
     /// A slice of small codes whose record is not to be had is given up: the code may be
     /// in another, or have a record of its own.
@@ -1227,7 +1251,14 @@ mod tests {
             let ready = ready.expect("a ready record within two minutes");
             println!("ready record: block {} after {:?}", ready.block, started.elapsed());
             let (root, n) = (ready.state_root.0, ready.block);
-            // Each read until it comes out, with the budget per try.
+            // How long a read takes when it is given the time: the account, then the slot.
+            let t = std::time::Instant::now();
+            let long = Instant::now() + Duration::from_secs(90);
+            let account = state.proved(B256::from(root), n, keccak256(weth), long).await;
+            println!("WETH account with 90 s: {} in {:?}; {} records held", account.is_some(), t.elapsed(), state.0.records.lock().unwrap().held.len());
+            let t = std::time::Instant::now();
+            let slot = state.slot_by(B256::from(root), n, keccak256(weth), B256::from(position(2)), Instant::now() + Duration::from_secs(90)).await;
+            println!("WETH slot 2 with 90 s: {:?} in {:?}; {} records held", slot.map(|(_, v)| v), t.elapsed(), state.0.records.lock().unwrap().held.len());
             for (name, address, slot) in [("WETH decimals (slot 2)", weth, 2u8), ("USDT total supply (slot 1)", usdt, 1)] {
                 let (cold, mut tries, mut answer) = (std::time::Instant::now(), 0, None);
                 while answer.is_none() && tries < 60 {
