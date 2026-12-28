@@ -18,6 +18,8 @@ pub use ethswarm_format::state1::{
 
 #[cfg(any(test, feature = "testkit"))]
 pub mod history;
+#[cfg(any(test, feature = "testkit"))]
+pub mod shistory;
 #[cfg(test)]
 mod synthetic;
 #[cfg(test)]

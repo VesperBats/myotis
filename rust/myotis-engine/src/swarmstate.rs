@@ -491,6 +491,11 @@ impl<S: RawChunks> SwarmState<S> {
             return Some((account, U256::ZERO));
         }
         let owner = self.place(n, Part::Storage)?;
+        // A catalog that names another dataset for this part than for the accounts: the
+        // version proved is the accounts' dataset's, and names no record of this one.
+        if Some(owner) != self.place(n, Part::Accounts) {
+            return None;
+        }
         let mut read = SlotRead::at_version(version, key, held, position);
         match self.drive(owner, &mut read, deadline).await {
             Ok(value) => Some((account, value)),
@@ -512,6 +517,11 @@ impl<S: RawChunks> SwarmState<S> {
         let Some(account) = account else { return Some(Vec::new()) };
         let Some(code_hash) = code_needed(&account) else { return Some(Vec::new()) };
         let owner = self.place(n, Part::Code)?;
+        // A catalog that names another dataset for this part than for the accounts: the
+        // version proved is the accounts' dataset's, and names no record of this one.
+        if Some(owner) != self.place(n, Part::Accounts) {
+            return None;
+        }
         let mut read = CodeRead::at_version(version, account);
         let code = match self.drive(owner, &mut read, deadline).await {
             Ok(code) => code,
@@ -848,6 +858,9 @@ mod tests {
     use myotis_swarm_reader::state1::account::Account;
     use myotis_swarm_reader::state1::history::{account, block_hash, History, State, CHAIN, S};
     use myotis_swarm_reader::state1::records::Cut;
+    use myotis_swarm_reader::state1::shistory;
+    use myotis_swarm_reader::state1::sproof::slot_key;
+    use myotis_swarm_reader::state1::sslice::Form;
 
     /// A clock the test sets: slot 1,000 of mainnet's beacon chain.
     const NOW: u64 = Slots::MAINNET.genesis_time + 12_000;
@@ -908,6 +921,13 @@ mod tests {
             let cover: Vec<(u8, u64)> = (S + 1..=n).rev().map(|b| (0, b)).collect();
             roots.push(history.version(n, &cover));
         }
+        published(history, roots)
+    }
+
+    /// Every record of `history` as a single-owner chunk of one key, and a `ready` record
+    /// that names the last of `roots` at the clock's slot.
+    fn published(history: History, roots: Vec<B256>) -> World {
+        let versions = roots.len() as u64 - 1;
         let key = NodeKey::from_secret_bytes(&[11; 32]).unwrap();
         let store = Arc::new(Store::default());
         let mut owner = Address::ZERO;
@@ -917,6 +937,37 @@ mod tests {
         let ready = Ready { block: S + versions, block_hash: block_hash(S + versions), state_root: roots[versions as usize] };
         store.add_soc(&key, &versions::id::ready(CHAIN, Slots::MAINNET.at(NOW)), &ready.encode().unwrap());
         World { store, owner, key, history, roots }
+    }
+
+    /// The slots of the two contracts of [`storage_world`] at block 1, by slot key.
+    struct Contracts {
+        small: shistory::Slots,
+        large: shistory::Slots,
+    }
+
+    /// One block after the base, with two contracts that have storage, a small one (key 3)
+    /// and a large one (key 6), whose slots change at that block: the account history and
+    /// the storage history of the reader crate, joined as a publisher that follows storage
+    /// writes them.
+    fn storage_world() -> (World, Contracts) {
+        use shistory::{set, slots, with};
+        let small0 = slots(0, 4, 3);
+        let small1 = with(small0.clone(), |s| set(s, 2, 77));
+        let large0 = slots(0, 400, 5);
+        let large1 = with(large0.clone(), |s| (0..40).for_each(|p| set(s, p, p + 1000)));
+        let contracts = |small: &shistory::Slots, large: &shistory::Slots| {
+            shistory::State::from([(key_of(3), (Form::Small, small.clone())), (key_of(6), (Form::Large(3), large.clone()))])
+        };
+        let mut storage = shistory::History::new(Cut::Mainnet, vec![contracts(&small0, &large0), contracts(&small1, &large1)]);
+        let mut all = states();
+        all.truncate(2);
+        for (state, (small, large)) in all.iter_mut().zip([(&small0, &large0), (&small1, &large1)]) {
+            state.insert(key_of(3), shistory::account(small));
+            state.insert(key_of(6), shistory::account(large));
+        }
+        let mut history = History::new(Cut::Mainnet, all);
+        let roots = vec![history.version(S, &[]), storage.join(&mut history, S + 1, &[0])];
+        (published(history, roots), Contracts { small: small1, large: large1 })
     }
 
     fn reader(w: &World) -> SwarmState<Store> {
@@ -1037,6 +1088,59 @@ mod tests {
                 assert_eq!(w.store.asked.lock().unwrap().len(), asked);
             });
         }
+    }
+
+    #[test]
+    fn the_slots_of_a_small_and_of_a_large_contract_are_read_and_zero_where_they_hold_none() {
+        let (w, contracts) = storage_world();
+        let root = w.roots[1];
+        let state = reader_with(&w, true);
+        rt().block_on(async {
+            read(&state, root, S + 1, key_of(3)).await.expect("the probe found the ready record");
+            for (key, slots) in [(key_of(3), &contracts.small), (key_of(6), &contracts.large)] {
+                // Changed at this block, left alone, and never written.
+                for p in [0u64, 2, 39, 399, 5000] {
+                    let position = shistory::pos(p);
+                    let (account, value) = state.slot_at(root, S + 1, key, position).await.unwrap_or_else(|| panic!("slot {p} of {key} was not read"));
+                    assert_eq!(account.as_ref(), w.history.states[1].get(&key));
+                    assert_eq!(value, slots.get(&slot_key(&position)).copied().unwrap_or_default(), "slot {p} of {key}");
+                }
+            }
+            // Through the seam: the value without leading zeros.
+            let (_, value) = state.storage(root.0, S + 1, address_of(3), shistory::pos(2).0).await.expect("answered");
+            assert_eq!(value, vec![77]);
+        });
+    }
+
+    #[test]
+    fn a_refused_slot_read_keeps_nothing_it_was_given_nor_the_version_it_started_from() {
+        let (w, contracts) = storage_world();
+        let root = w.roots[1];
+        let key = key_of(3);
+        let state = reader_with(&w, true);
+        rt().block_on(async {
+            read(&state, root, S + 1, key).await.expect("the probe found the ready record");
+            let version = state.0.proved.lock().unwrap()[&(root, key)].0.clone();
+            let wave = version.storage_wave(&key);
+            let (companion, version_record) = (wave[0], versions::id::version(CHAIN, &root));
+            // The publisher's key signs a companion that says something else of the
+            // contract: the slots no longer come out at the account's storage root.
+            let honest = w.history.records[&companion].clone();
+            let mut wrong = honest.clone();
+            *wrong.last_mut().unwrap() ^= 1;
+            w.store.add_soc(&w.key, &companion, &wrong);
+            assert_eq!(state.slot_at(root, S + 1, key, shistory::pos(2)).await, None);
+            let held = |id: &B256| state.0.records.lock().unwrap().held.contains_key(id);
+            assert!(wave.iter().all(|id| !held(id)), "a record handed to the refused read was kept");
+            assert!(!held(&version_record), "the version record the refused read started from was kept");
+            assert!(state.0.proved.lock().unwrap().keys().all(|(r, _)| *r != root), "an account proved with that version record was kept");
+            // Wrong again on the next read, which starts from the version record anew.
+            assert_eq!(state.slot_at(root, S + 1, key, shistory::pos(2)).await, None);
+            // Put right: answered.
+            w.store.add_soc(&w.key, &companion, &honest);
+            let (_, value) = state.slot_at(root, S + 1, key, shistory::pos(2)).await.expect("answered once the record is right");
+            assert_eq!(value, contracts.small[&slot_key(&shistory::pos(2))]);
+        });
     }
 
     /// An account whose code is `code`.

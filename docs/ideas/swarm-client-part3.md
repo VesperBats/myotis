@@ -142,11 +142,13 @@ state reader off (the catalog names mainnet only).
    private `Step` trait: fetch the step's wave at once, hand over what is held of it
    ahead (`offer`, new on the reader crate's three steps), feed what it asks for, give
    up a code slice whose record is not to be had; after a refusal every record given is
-   dropped from the cache, since nothing says which was wrong), `slot_at` and `code_at`, a second
+   dropped from the cache, since nothing says which was wrong, and the reader crate
+   ends a step at its first refusal once a record was offered), `slot_at` and `code_at`, a second
    shelf for the content-addressed chunks of a long code, and the accounts proved kept
    by `(state root, key)` with their version (256), so that a slot or code read after
    an account read does not prove the account again. One budget covers the account and
-   what is read under it. A slot or code step that is refused also drops the accounts
+   what is read under it. Where the catalog names another dataset for storage or code
+   than for the accounts at that block, the read is left to the peers. A slot or code step that is refused also drops the accounts
    proved under that root and the version record: what such a step uses of it (chunk
    counts, where the small codes start) no account read checks.
 3. **The EVM's oracle.** `PoolOracle::new(.., state: Option<(Arc<dyn StateSource>,
@@ -165,13 +167,12 @@ free; the budget, with paused time. A slot of an account without storage and of 
 account; a contract's slot where the version publishes no storage (`None`, never a zero
 for want of records); inline and chunked code, a code record whose chunks are another
 code's (`None`, not kept, read again once right), a catalog entry without code
-records. **Not covered offline: a slot of a contract that has storage.** The reader
-crate tests that read against its own synthetic storage history
-(`R/state1/svtests.rs`), which stands apart from the account history the engine's tests
-serve; the engine's driver is the same for all three steps, and the live test below
-reads real slots. A joined history in `testkit` would close the gap. In `myotis-net`, a fake source: its answer
-carries `swarmState`, `None` falls to the peers, Tor skips it, `get_proof` never
-asks it.
+records. A small and a large contract's slots, changed, unchanged and never written, over the
+reader crate's storage history joined with its account history (`R/state1/shistory.rs`,
+`History::join`, feature `testkit`); a companion the publisher signed wrong (`None`,
+nothing given to the read kept, nor the version record and the accounts proved with it,
+and answered once it is right). **Not covered offline:** a small code found in a slice
+(the histories write no code slices), so `skip` is reached only on mainnet.
 
 ## Measured (2026-12-28, Swarm mainnet, one run, a debug build)
 
