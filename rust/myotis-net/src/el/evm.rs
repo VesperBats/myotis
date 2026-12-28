@@ -42,6 +42,8 @@ use crate::el::peer::ManagedPeer;
 use crate::el::readstats::{AccountFact, ReadStats};
 use crate::el::snap::fetch::AccountOutcome;
 use crate::el::verify::{walked_block_hashes, ChainHeader};
+use crate::el::statesource::{AccountValues, StateSource};
+use myotis_core::keccak::keccak256;
 
 /// A walked block hash's key: the anchor hash it was proven down from, and
 /// the block number.
@@ -725,6 +727,8 @@ pub struct PoolOracle {
     /// it may keep starting passes ([`DISCOVERY_TIME_BUDGET`]).
     discovery_started: Mutex<Option<std::time::Instant>>,
     discovery_budget: std::time::Duration,
+    /// A source of state asked before the peers ([`Self::with_state`]).
+    state: Option<SourcedState>,
 }
 
 /// The counters behind [`PoolOracle`]'s [`SnapStateOracle::wire_cost`]
@@ -829,6 +833,28 @@ fn wave_positions(order: &[usize], lost: &[bool]) -> (Vec<usize>, usize) {
     (healthy.into_iter().chain(losers).collect(), count)
 }
 
+/// A [`StateSource`] an oracle asks before its peers, for one call.
+struct SourcedState {
+    source: Arc<dyn StateSource>,
+    block: u64,
+    state_root: [u8; 32],
+    /// Set by the first serial read the source could not answer.
+    off: std::sync::atomic::AtomicBool,
+}
+
+/// What a source says of an account, as the leaf a proof gives (`None`: absent).
+fn sourced_leaf(values: AccountValues) -> Option<AccountLeaf> {
+    values.exists.then_some(AccountLeaf {
+        nonce: values.nonce,
+        balance: values.balance,
+        storage_root: values.storage_root,
+        code_hash: values.code_hash,
+    })
+}
+
+/// How long the prefetch wave waits for the source in all, before the peers' wave.
+const SOURCE_WAVE: std::time::Duration = std::time::Duration::from_secs(2);
+
 impl PoolOracle {
     pub fn new(
         peers: Vec<Arc<ManagedPeer>>,
@@ -855,6 +881,32 @@ impl PoolOracle {
             wire: WireCounters::default(),
             discovery_started: Mutex::new(None),
             discovery_budget: DISCOVERY_TIME_BUDGET,
+            state: None,
+        }
+    }
+
+    /// Asks `source` before the peers for every read under `state_root`, the state root
+    /// of block `block`, which the caller chose and the anchor attests: what the source
+    /// answers it has rebuilt to that root, and what it cannot answer the peers are asked
+    /// for, under the same root. The first read of this call it cannot answer in its
+    /// serial path switches it off for the rest of the call, so a call waits for the
+    /// source's budget at most once.
+    pub fn with_state(mut self, source: Arc<dyn StateSource>, block: u64, state_root: [u8; 32]) -> PoolOracle {
+        self.state = Some(SourcedState { source, block, state_root, off: std::sync::atomic::AtomicBool::new(false) });
+        self
+    }
+
+    /// The source to ask for a read under `state_root`, and the block: none installed,
+    /// another root than it was installed for, or given up for this call.
+    fn sourced(&self, state_root: &[u8; 32]) -> Option<(&Arc<dyn StateSource>, u64)> {
+        let state = self.state.as_ref()?;
+        (state.state_root == *state_root && !state.off.load(std::sync::atomic::Ordering::Relaxed)).then_some((&state.source, state.block))
+    }
+
+    /// The source could not answer a read of this call: the peers answer the rest.
+    fn give_up_source(&self) {
+        if let Some(state) = &self.state {
+            state.off.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -1019,6 +1071,16 @@ impl PoolOracle {
         if let Some(cached) = self.leaf_memo.lock().unwrap().get(&address) {
             return Ok(cached.clone());
         }
+        if let Some((source, block)) = self.sourced(state_root) {
+            match self.wait(source.account(*state_root, block, address))? {
+                Some(values) => {
+                    let leaf = sourced_leaf(values);
+                    self.leaf_memo.lock().unwrap().insert(address, leaf.clone());
+                    return Ok(leaf);
+                }
+                None => self.give_up_source(),
+            }
+        }
         // No lock held across the network fetch.
         let quality = self.quality.clone();
         let started = std::time::Instant::now();
@@ -1131,7 +1193,52 @@ impl SnapStateOracle for PoolOracle {
         const MAX_ATTEMPTS: usize = 3; // Java DEFAULT_MAX_ATTEMPTS
         const WAVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-        if self.peers.is_empty() || (accounts.is_empty() && code_hashes.is_empty()) {
+        if accounts.is_empty() && code_hashes.is_empty() {
+            return;
+        }
+        // The source first, every item at once and all of it within one budget: what it
+        // answers goes into the sinks and the memo, and the peers' wave below skips
+        // it. What it does not answer costs the call nothing but that budget, once.
+        if let Some((source, block)) = self.sourced(state_root) {
+            let wave = futures::future::join_all(accounts.iter().map(|(address, slots)| async move {
+                let known = self.leaf_memo.lock().unwrap().get(address).cloned();
+                let leaf = match known {
+                    Some(leaf) => leaf,
+                    None => {
+                        let Some(values) = source.account(*state_root, block, *address).await else { return };
+                        let leaf = sourced_leaf(values);
+                        // An oversized balance is no account the EVM can hold: left
+                        // to the peers' path, which reports it.
+                        let account = match &leaf {
+                            Some(l) => match leaf_account(l) {
+                                Some(account) => Some(account),
+                                None => return,
+                            },
+                            None => None,
+                        };
+                        proof_sink.put_account(state_root, address, account);
+                        self.leaf_memo.lock().unwrap().insert(*address, leaf.clone());
+                        leaf
+                    }
+                };
+                let missing = slots.iter().filter(|s| proof_sink.get_storage(state_root, address, s).is_none());
+                if leaf.as_ref().is_none_or(|l| l.storage_root == EMPTY_TRIE_ROOT) {
+                    missing.for_each(|slot| proof_sink.put_storage(state_root, address, slot, U256::ZERO));
+                    return;
+                }
+                futures::future::join_all(missing.map(|slot| async move {
+                    let read = source.storage(*state_root, block, *address, slot.to_be_bytes::<32>()).await;
+                    if let Some(value) = read.and_then(|(_, value)| u256_be(&value)) {
+                        proof_sink.put_storage(state_root, address, slot, value);
+                    }
+                }))
+                .await;
+            }));
+            let _ = self.wait(async {
+                let _ = tokio::time::timeout(SOURCE_WAVE, wave).await;
+            });
+        }
+        if self.peers.is_empty() {
             return;
         }
         // Counted as asked for. The executor leaves out what the caches hold,
@@ -1435,6 +1542,14 @@ impl SnapStateOracle for PoolOracle {
             return Ok(U256::ZERO);
         }
         let position = slot.to_be_bytes::<32>();
+        if let Some((source, block)) = self.sourced(state_root) {
+            // The source proves the slot against the account it proves under this
+            // root itself, which is the account the leaf above is.
+            match self.wait(source.storage(*state_root, block, address, position))?.and_then(|(_, value)| u256_be(&value)) {
+                Some(value) => return Ok(value),
+                None => self.give_up_source(),
+            }
+        }
         let quality = self.quality.clone();
         let started = std::time::Instant::now();
         let (asked, peers) = self.ladder();
@@ -1533,7 +1648,18 @@ impl SnapStateOracle for PoolOracle {
     fn fetch_bytecode(&self, code_hash: &[u8; 32]) -> Result<Vec<u8>, OracleError> {
         let _timer = self.wire.serial();
         // Content-addressed: snap_get_bytecode checks keccak(code) == code_hash,
-        // so any peer's bytes are trusted iff they hash correctly.
+        // so any peer's bytes are trusted iff they hash correctly. The source's
+        // too: it finds a code by its account, so it is asked for an account this
+        // call read with that code hash, and its bytes are hashed here.
+        if let Some(state) = &self.state {
+            let holder = self.leaf_memo.lock().unwrap().iter().find_map(|(address, leaf)| leaf.as_ref().is_some_and(|l| l.code_hash == *code_hash).then_some(*address));
+            if let (Some(address), Some((source, block))) = (holder, self.sourced(&state.state_root)) {
+                match self.wait(source.code(state.state_root, block, address))? {
+                    Some(code) if keccak256(&code) == *code_hash => return Ok(code),
+                    _ => self.give_up_source(),
+                }
+            }
+        }
         let quality = self.quality.clone();
         let started = std::time::Instant::now();
         let (asked, peers) = self.ladder();
@@ -1802,6 +1928,131 @@ mod tests {
         // No budget: no discovery pass at all.
         oracle.discovery_budget = std::time::Duration::ZERO;
         assert!(!oracle.keep_discovering(0));
+    }
+
+    mod sourced {
+        use super::*;
+        use crate::el::statesource::Answer;
+        use myotis_evm::InMemoryStateProofCache;
+
+        const ROOT: [u8; 32] = [2; 32];
+        const A: [u8; 20] = [0x77; 20];
+        const GONE: [u8; 20] = [0x78; 20];
+        const UNKNOWN: [u8; 20] = [0x79; 20];
+
+        /// Answers under [`ROOT`] at block 100: `A` is a contract with `CODE` whose every
+        /// slot holds 9, `GONE` is absent, and of `UNKNOWN` it cannot say.
+        #[derive(Default)]
+        struct Source {
+            asked: Mutex<Vec<&'static str>>,
+            /// What it hands over as `A`'s code.
+            code: Mutex<Vec<u8>>,
+        }
+
+        fn code() -> Vec<u8> {
+            vec![0x60, 0x01, 0x60, 0x02]
+        }
+
+        fn values() -> AccountValues {
+            AccountValues { exists: true, nonce: 3, balance: vec![1, 0], storage_root: [8; 32], code_hash: keccak256(&code()) }
+        }
+
+        impl StateSource for Source {
+            fn account(&self, state_root: [u8; 32], block: u64, address: [u8; 20]) -> Answer<AccountValues> {
+                self.asked.lock().unwrap().push("account");
+                assert_eq!((state_root, block), (ROOT, 100));
+                let answer = match address {
+                    A => Some(values()),
+                    GONE => Some(AccountValues { exists: false, nonce: 0, balance: vec![], storage_root: EMPTY_TRIE_ROOT, code_hash: [0; 32] }),
+                    _ => None,
+                };
+                Box::pin(async move { answer })
+            }
+
+            fn storage(&self, state_root: [u8; 32], block: u64, address: [u8; 20], _position: [u8; 32]) -> Answer<(AccountValues, Vec<u8>)> {
+                self.asked.lock().unwrap().push("storage");
+                assert_eq!((state_root, block), (ROOT, 100));
+                let answer = (address == A).then(|| (values(), vec![9]));
+                Box::pin(async move { answer })
+            }
+
+            fn code(&self, state_root: [u8; 32], block: u64, address: [u8; 20]) -> Answer<Vec<u8>> {
+                self.asked.lock().unwrap().push("code");
+                assert_eq!((state_root, block, address), (ROOT, 100, A));
+                let answer = Some(self.code.lock().unwrap().clone());
+                Box::pin(async move { answer })
+            }
+        }
+
+        fn runtime() -> tokio::runtime::Runtime {
+            tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_time().build().unwrap()
+        }
+
+        /// An oracle with no peer at all: what it answers, the source answered.
+        fn oracle(runtime: &tokio::runtime::Runtime, source: &Arc<Source>) -> PoolOracle {
+            *source.code.lock().unwrap() = code();
+            PoolOracle::new(Vec::new(), runtime.handle().clone(), None, Arc::new(ReadStats::default()), false).with_state(source.clone(), 100, ROOT)
+        }
+
+        #[test]
+        fn the_source_answers_accounts_slots_and_code_before_any_peer() {
+            let (runtime, source) = (runtime(), Arc::new(Source::default()));
+            let oracle = oracle(&runtime, &source);
+            let account = oracle.fetch_account(&ROOT, A).unwrap().expect("present");
+            assert_eq!((account.nonce, account.balance, account.storage_root, account.code_hash), (3, U256::from(256), [8; 32], keccak256(&code())));
+            assert_eq!(oracle.fetch_storage(&ROOT, A, U256::from(5)).unwrap(), U256::from(9));
+            assert_eq!(oracle.fetch_bytecode(&keccak256(&code())).unwrap(), code());
+            // An account the source proves absent: no account, every slot zero, and no
+            // second question for the slot.
+            assert_eq!(oracle.fetch_account(&ROOT, GONE).unwrap(), None);
+            assert_eq!(oracle.fetch_storage(&ROOT, GONE, U256::from(5)).unwrap(), U256::ZERO);
+            // The account was asked for once: the slot read found it in the call's memo.
+            assert_eq!(source.asked.lock().unwrap().as_slice(), ["account", "storage", "code", "account"]);
+        }
+
+        #[test]
+        fn the_first_read_the_source_cannot_answer_ends_it_for_the_call() {
+            let (runtime, source) = (runtime(), Arc::new(Source::default()));
+            let oracle = oracle(&runtime, &source);
+            // No peer either: the read fails, as it would have without a source.
+            assert!(matches!(oracle.fetch_account(&ROOT, UNKNOWN), Err(OracleError::StateUnavailable { .. })));
+            assert!(matches!(oracle.fetch_account(&ROOT, A), Err(OracleError::StateUnavailable { .. })));
+            assert_eq!(source.asked.lock().unwrap().as_slice(), ["account"], "asked again after it could not answer");
+        }
+
+        #[test]
+        fn a_read_under_another_root_and_bytes_that_are_not_the_code_go_to_the_peers() {
+            let (runtime, source) = (runtime(), Arc::new(Source::default()));
+            let oracle = oracle(&runtime, &source);
+            assert!(oracle.fetch_account(&[3; 32], A).is_err());
+            assert!(source.asked.lock().unwrap().is_empty(), "asked for a root it was not installed for");
+            // A code nobody's account in this call has: the source has no way to it.
+            assert!(oracle.fetch_bytecode(&[5; 32]).is_err());
+            assert!(source.asked.lock().unwrap().is_empty());
+            // Bytes that do not hash to the code hash are not the code.
+            oracle.fetch_account(&ROOT, A).unwrap();
+            *source.code.lock().unwrap() = vec![0xfe];
+            assert!(matches!(oracle.fetch_bytecode(&keccak256(&code())), Err(OracleError::BytecodeUnavailable { .. })));
+        }
+
+        #[test]
+        fn the_prefetch_wave_fills_the_caches_from_the_source_and_its_misses_do_not_end_it() {
+            let (runtime, source) = (runtime(), Arc::new(Source::default()));
+            let oracle = oracle(&runtime, &source);
+            let proofs = InMemoryStateProofCache::new(64);
+            let codes = myotis_evm::InMemoryBytecodeCache::new();
+            let items = [(A, vec![U256::from(1), U256::from(2)]), (GONE, vec![U256::from(1)]), (UNKNOWN, vec![U256::from(1)])];
+            oracle.prefetch_batch(&ROOT, &items, &[], &proofs, &codes);
+            assert_eq!(proofs.get_account(&ROOT, &A).unwrap().unwrap().nonce, 3);
+            assert_eq!(proofs.get_storage(&ROOT, &A, &U256::from(2)), Some(U256::from(9)));
+            assert_eq!(proofs.get_account(&ROOT, &GONE), Some(None));
+            assert_eq!(proofs.get_storage(&ROOT, &GONE, &U256::from(1)), Some(U256::ZERO));
+            assert_eq!(proofs.get_account(&ROOT, &UNKNOWN), None);
+            // The wave's miss left the source on for the serial reads.
+            let before = source.asked.lock().unwrap().len();
+            assert_eq!(oracle.fetch_storage(&ROOT, A, U256::from(7)).unwrap(), U256::from(9));
+            assert_eq!(source.asked.lock().unwrap().len(), before + 1, "the account came from the wave's memo, the slot from the source");
+        }
     }
 
     mod prefetch_wave {

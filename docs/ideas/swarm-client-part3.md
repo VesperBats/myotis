@@ -1,8 +1,8 @@
 # The Swarm client, part 3: state1 in front of the snap reads (design)
 
 Status: design, 2026-12-28. Built: the node's ownership, the seam, its install behind
-`MYOTIS_SWARM_STATE=on`, and the three reads: accounts (PR 1 below), slots and code
-(PR 2). Not built: the EVM's oracle (PR 3). Part of
+`MYOTIS_SWARM_STATE=on`, the three reads: accounts (PR 1 below), slots and code
+(PR 2), and the EVM's oracle (PR 3). Part of
 [swarm-client-plan.md](swarm-client-plan.md). `R` is `rust/swarm-datasets/reader/src`,
 `N` is `rust/myotis-net/src/el`, `E` is `rust/myotis-engine/src`; `F` is
 `ethswarm-format` at the pinned commit.
@@ -151,11 +151,18 @@ state reader off (the catalog names mainnet only).
    than for the accounts at that block, the read is left to the peers. A slot or code step that is refused also drops the accounts
    proved under that root and the version record: what such a step uses of it (chunk
    counts, where the small codes start) no account read checks.
-3. **The EVM's oracle.** `PoolOracle::new(.., state: Option<(Arc<dyn StateSource>,
-   u64)>)`, Swarm first in `leaf()`, `fetch_storage`, `fetch_bytecode`, and in
-   `prefetch_batch` for all items at once under one budget; `snap_oracle` gets the
-   block number; a batched entry in `swarmstate` that shares the version record and
-   wave across addresses.
+3. **The EVM's oracle.** `PoolOracle::with_state(source, block, state_root)`, set by
+   `evm_executor_for` through `evm_state`: only for a run at the very block
+   `source_point` names (the anchor's head or finalized block, under its attested
+   root), so a run at an older block or a root that moved on uses the peers alone. The
+   source is asked first in `leaf()`, `fetch_storage` and `fetch_bytecode` (for an
+   account this call read with that code hash; the bytes are hashed in the oracle), and
+   the first of these it cannot answer switches it off for the rest of the call: a call
+   waits for its budget at most once. `prefetch_batch` asks it for every item at once
+   under one two-second budget before the peers' wave, which skips what it answered;
+   a miss there does not switch it off. As built, each item is its own read of the
+   source: they share its records, its version and its accounts proved, not a batched
+   entry. An answer from the source is not counted in the shadow-cache statistics.
 
 ## Tests without a network
 
@@ -173,6 +180,13 @@ reader crate's storage history joined with its account history (`R/state1/shisto
 nothing given to the read kept, nor the version record and the accounts proved with it,
 and answered once it is right). **Not covered offline:** a small code found in a slice
 (the histories write no code slices), so `skip` is reached only on mainnet.
+
+For the oracle (`N/evm.rs`, `tests::sourced`), with no peer at all: account, slot and
+code from the source; an absent account; the first miss ends it for the call; another
+root is not asked; bytes that are not the code are refused; the prefetch wave fills the
+caches and its misses do not end it. `evm_state` gives the source only for the anchor's
+own block and root. **Not tested: an `eth_call` end to end over Swarm**, which needs a
+running engine on mainnet with the switch on (part 9's live tests).
 
 ## Measured (2026-12-28, Swarm mainnet, one run, a debug build)
 
