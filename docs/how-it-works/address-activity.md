@@ -282,8 +282,8 @@ source.
   server (benched, never evicted, for 5 minutes after its last verified BAL). If
   no pooled peer served one lately, it dials for a peer speaking eth/71 or snap/2,
   one slot past the target at most. Since eth/71, the pool rarely needs the hunt.
-- **Mainnet and Gnosis** have no Amsterdam yet: their blocks commit to no BAL,
-  and their account side stays a gap until the fork.
+- **Mainnet** (until Amsterdam, 2027-01-26) **and Gnosis** (no date yet): their
+  blocks commit to no BAL, and their account side stays a gap until the fork.
 - **Shared with #685:** the fetch-and-verify step is
   `ManagedPeer::get_block_access_lists` (eth/71, snap/2 as the fallback).
 - The Node addon and the JVM daemon do not expose the calls yet.

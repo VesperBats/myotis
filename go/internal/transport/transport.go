@@ -245,19 +245,19 @@ func Dial(ctx context.Context, cfg Config) (*Session, error) {
 	s.Snap = snap
 
 	// --- eth Status ---
-	// Fork id: the pin as-is. (The Rust twin also rolls to a pinned
-	// forkNext successor once it passes — mainnet's pin has no scheduled
-	// next fork, so that step is a no-op here; add it with the next fork.)
+	// Fork id: the pin with its forkNext until that fork passes, then its
+	// successor (chain.ForkIDAt, as both other engines do).
+	forkHash, forkNext := cfg.Network.ForkIDAt(time.Now().Unix())
 	genesis := cfg.Network.GenesisHash
 	var status []byte
 	if ethVersion >= 69 {
 		// We hold no headers yet, so we SERVE only [0,0] (genesis window);
 		// claiming more invites header requests we cannot answer.
-		status = ethwire.EncodeStatus69(ethVersion, cfg.Network.NetworkID, genesis, genesis, cfg.Network.ForkIDHash, cfg.Network.ForkNext, 0, 0)
+		status = ethwire.EncodeStatus69(ethVersion, cfg.Network.NetworkID, genesis, genesis, forkHash, forkNext, 0, 0)
 	} else {
 		// Post-Merge td is empty; a light client may send genesis as best
 		// hash — peers gate on the fork id, not it.
-		status = ethwire.EncodeStatus(ethVersion, cfg.Network.NetworkID, genesis, genesis, cfg.Network.ForkIDHash, cfg.Network.ForkNext)
+		status = ethwire.EncodeStatus(ethVersion, cfg.Network.NetworkID, genesis, genesis, forkHash, forkNext)
 	}
 	if err := s.send(ethwire.StatusMsg, status, deadline); err != nil {
 		return nil, err

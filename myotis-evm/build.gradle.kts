@@ -64,6 +64,9 @@ tasks.test {
         rootProject.file("rust/testdata/evm/relayadapt7702-shield.json"),
         shieldFixtureOverride?.let { file(it) },
     )).withPropertyName("shieldFixtures").withPathSensitivity(PathSensitivity.NONE)
+    // BlobBaseFeeTest reads it.
+    inputs.file(rootProject.file("rust/testdata/evm/blob-base-fees.txt"))
+        .withPropertyName("blobBaseFees").withPathSensitivity(PathSensitivity.NONE)
 }
 
 // ----------------------------------------------------------------------------

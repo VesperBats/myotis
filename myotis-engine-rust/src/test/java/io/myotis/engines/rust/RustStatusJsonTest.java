@@ -46,8 +46,8 @@ class RustStatusJsonTest {
             + "\"backedOffPeers\":0,\"blacklistedPeers\":0,\"optimisticBlockNumber\":0,"
             + "\"finalizedBlockNumber\":0,\"executionBlockNumber\":0,\"elHunting\":false,"
             + "\"peerHeaderRequests\":0,\"peerHeaderRequestsServed\":0,"
-            + "\"peerBodyRequests\":0,\"peerBodyRequestsServed\":0,\"upgradeAdvisory\":null,"
-            + "\"dataUsage\":null,\"networkMetering\":\"UNKNOWN\",\"dnsDiscovery\":null}";
+            + "\"peerBodyRequests\":0,\"peerBodyRequestsServed\":0,\"upgradeAdvisory\":null,\"checkpointAlarm\":null,"
+            + "\"dataUsage\":null,\"networkMetering\":\"UNKNOWN\",\"dnsDiscovery\":null,\"earlyHead\":null}";
 
     /** A synthetic catching-up shape (real running numbers, incl. EL counts). */
     private static final String CATCHING_UP_JSON =

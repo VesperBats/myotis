@@ -240,7 +240,8 @@ impl ElConfig {
             network_id: 1,
             genesis_hash: hex32("d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"),
             fork_id_hash: [0x07, 0xc9, 0x46, 0x2e],
-            fork_next: 0,
+            // Amsterdam, 2027-01-26: announced until then, folded into the hash after.
+            fork_next: myotis_core::forkid::MAINNET_FORK_NEXT,
             bootnodes: MAINNET_BOOTNODES.iter().filter_map(|s| s.parse().ok()).collect(),
             discv4_port: 0,
             listen_port: 30303,
@@ -7382,7 +7383,10 @@ impl ElReader {
     /// `eth_getProof` (EIP-1186): the account's proof and one proof per storage
     /// key, every one fetched and verified at ONE root — the attested root of
     /// exactly the block `block` names, by the pin rules of
-    /// [`crate::el::getproof`] — or refused. Hedged across peers like the
+    /// [`crate::el::getproof`], or, with the early head on, an early head's
+    /// state root for that head's own number or hash while it is above the
+    /// optimistic head ([`ExecAnchor::early_proof_target`]) — or refused.
+    /// Hedged across peers like the
     /// other state reads; an attempt is the whole proof from one peer, so a
     /// peer that fails any part of it is a miss and another peer's attempt
     /// answers. Unlike those reads, there is no fallback to a peer's own head:
@@ -7432,7 +7436,9 @@ impl ElReader {
         // refused for good, as its number would be; one this node cannot place
         // at all may be ahead of the head, and stays retryable.
         if let crate::el::getproof::ProofBlock::Hash(hash) = block {
-            if self.anchor.attested_block_of(&hash).is_none() {
+            if self.anchor.attested_block_of(&hash).is_none()
+                && self.anchor.early_proof_target(None, Some(&hash)).is_none()
+            {
                 let placed = match self.lookup_block_number(&hash) {
                     Some(n) => Some(n),
                     None => self.resolve_block_hash(hash).await.ok().flatten(),
@@ -7463,12 +7469,26 @@ impl ElReader {
             },
             _ => None,
         };
+        // An early head above the optimistic head, at two thirds of the committee
+        // (`ExecAnchor::early_proof_target`), answers for its own number and
+        // hash beside the recent heads: attested for exactly that block by
+        // the sync committee's gossiped signatures, at the optimistic head's
+        // own ≥ 2/3 bar (owner's decision, 2026-12-09).
         let target = resolve_target(
             block,
             head,
             finalized,
-            |n| recent.filter(|(m, _)| *m == n).map(|(_, root)| root),
-            |hash| self.anchor.attested_block_of(hash),
+            |n| {
+                recent
+                    .filter(|(m, _)| *m == n)
+                    .map(|(_, root)| root)
+                    .or_else(|| self.anchor.early_proof_target(Some(n), None).map(|(_, root)| root))
+            },
+            |hash| {
+                self.anchor
+                    .attested_block_of(hash)
+                    .or_else(|| self.anchor.early_proof_target(None, Some(hash)))
+            },
         )?;
         // This address's own peer order, as for an account read (punicus #253).
         let peers = self.pool.snap_peers_for(&address).await;
@@ -14714,6 +14734,15 @@ mod tests {
         let c = ElConfig::mainnet();
         assert_eq!(c.network_id, 1);
         assert_eq!(c.fork_id_hash, [0x07, 0xc9, 0x46, 0x2e]);
+        assert_eq!(c.fork_next, 1_800_974_423, "Amsterdam, announced ahead");
+        // What the Status, the ENR entry and the peer filter send: the pin until
+        // the fork, geth's post-fork id from it on.
+        let pin = u32::from_be_bytes(c.fork_id_hash);
+        assert_eq!(
+            myotis_core::forkid::fork_id_at(pin, c.fork_next, c.fork_next - 1),
+            (0x07c9_462e, 1_800_974_423)
+        );
+        assert_eq!(myotis_core::forkid::fork_id_at(pin, c.fork_next, c.fork_next), (0xb580_19c7, 0));
         assert_eq!(
             c.genesis_hash,
             hex32("d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3")

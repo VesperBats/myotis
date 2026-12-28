@@ -71,6 +71,8 @@ class BlockKeyTest {
                 b.baseFeePerGas(), b.coinbase(), b.prevRandao(), BigInteger.valueOf(100), b.gasLimit()));
         sameRootUnlessNamed.put("gas limit", new BlockContext(b.stateRoot(), b.blockNumber(), b.timestamp(),
                 b.baseFeePerGas(), b.coinbase(), b.prevRandao(), b.chainId(), b.gasLimit() + 1));
+        sameRootUnlessNamed.put("excess blob gas", new BlockContext(b.stateRoot(), b.blockNumber(), b.timestamp(),
+                b.baseFeePerGas(), b.coinbase(), b.prevRandao(), b.chainId(), b.gasLimit(), 0L));
 
         Map<String, String> owner = new LinkedHashMap<>();
         sameRootUnlessNamed.forEach((what, block) -> {
@@ -85,7 +87,7 @@ class BlockKeyTest {
     @Test
     void blockKeyNamesEveryBlockContextComponent() {
         Set<String> keyed = Set.of("stateRoot", "blockNumber", "timestamp", "baseFeePerGas",
-                "gasLimit", "coinbase", "prevRandao", "chainId");
+                "gasLimit", "coinbase", "prevRandao", "chainId", "excessBlobGas");
         Set<String> components = Arrays.stream(BlockContext.class.getRecordComponents())
                 .map(RecordComponent::getName).collect(Collectors.toSet());
         assertEquals(keyed, components,

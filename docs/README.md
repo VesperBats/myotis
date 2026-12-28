@@ -25,6 +25,7 @@ that gets built moves to `design-history/`, and its user-facing behaviour gets a
 - [implementation-status.md](how-it-works/implementation-status.md): the architecture compared with what is implemented, engine by engine.
 - [benefits-doc.md](how-it-works/benefits-doc.md): why a trustless wallet matters, for readers new to the project.
 - [verification.md](how-it-works/verification.md): how every answer is verified, from sync-committee signatures to Merkle proofs.
+- [early-head.md](how-it-works/early-head.md): the early head, a gossiped block counted against the sync committee's own messages seconds into its slot (Rust engine, p2p hosts, off by default).
 - [readiness-and-verified-head-age.md](how-it-works/readiness-and-verified-head-age.md): when a node counts as synced and ready, and what "verified head age" means.
 - [status-screen.md](how-it-works/status-screen.md): every item on the Status screen explained.
 - [data-usage.md](how-it-works/data-usage.md): the per-network data meter and the metered/unmetered split.

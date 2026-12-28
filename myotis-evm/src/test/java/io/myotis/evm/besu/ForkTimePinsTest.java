@@ -19,6 +19,8 @@ class ForkTimePinsTest {
         assertEquals(0x65f1_b057L, EvmFactory.CANCUN_TIME);
         assertEquals(0x681b_3057L, EvmFactory.PRAGUE_TIME);
         assertEquals(0x6930_b057L, EvmFactory.OSAKA_TIME);
+        // Refused, not served (eth-clients/mainnet#20, chainspec.json writes the hex).
+        assertEquals(0x6b58_b057L, EvmFactory.AMSTERDAM_TIME);
     }
 
     @Test

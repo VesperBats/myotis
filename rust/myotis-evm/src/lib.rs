@@ -35,6 +35,7 @@
 //! let ret = exec.call_view(token, &balance_of_calldata, &ctx)?; // BlockContext ctx
 //! ```
 
+mod blob_fee;
 pub mod block;
 pub mod cache;
 pub mod database;

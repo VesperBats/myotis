@@ -97,6 +97,11 @@ pub const MAINNET_NETWORK_ID: u64 = 1;
 /// 1.1.1.1 and 8.8.8.8, the root and all three regions: the same seven leaves, so the list
 /// is unchanged; started from them alone, the node had its first BZZ peer after 10.1 s, its
 /// first serving peer after 15.2 s and 17 serving peers (24 connections) after 20 s.
+/// Walked again for v0.1.26 (2026-12-28, release step 2), the root and all three regions:
+/// the same seven leaves, so the list is unchanged. An eighth host, 5.78.94.214, is listed
+/// with a secure-WebSocket address only (`/tcp/1635/tls/…/ws`), which is no leaf of this
+/// list. Started from the seven alone, the node had its first BZZ peer after 10.2 s, its
+/// first serving peer after 10.5 s and 8 serving peers (24 connections) after 15.9 s.
 /// The reader keeps no peer store
 /// ([`SwarmConfig::mainnet`]'s `peerstore_path` is `None`), so every start joins through this
 /// list; one live entry is enough, as peers then come through hive gossip. Refreshed in a

@@ -6,6 +6,7 @@
 //! select the fork (see [`crate::fork`]); the rest feed EVM opcodes.
 
 use revm::context::BlockEnv;
+use revm::context_interface::block::BlobExcessGasAndPrice;
 use revm::primitives::{Address, B256, U256};
 
 /// Verified block-level context for one view call.
@@ -45,9 +46,22 @@ pub struct BlockContext {
     /// with it ([`EvmError::UnexpectedSlotNumber`](crate::EvmError::UnexpectedSlotNumber)):
     /// an Amsterdam block the fork table does not know about.
     pub slot_number: Option<u64>,
+    /// EIP-4844 `excessBlobGas` from the verified header: what the blob base fee,
+    /// the BLOBBASEFEE opcode, follows from ([`Self::blob_base_fee`]). `None`
+    /// before Cancun, whose headers carry no such field, and for a fixture
+    /// recorded before this field existed: from Cancun on, a run that reads
+    /// BLOBBASEFEE is then refused
+    /// ([`EvmError::BlobBaseFeeUnknown`](crate::EvmError::BlobBaseFeeUnknown)).
+    pub excess_blob_gas: Option<u64>,
 }
 
 impl BlockContext {
+    /// The block's blob base fee in wei; `None` where it is not known
+    /// ([`crate::blob_fee`]).
+    pub fn blob_base_fee(&self) -> Option<u128> {
+        crate::blob_fee::blob_base_fee(self.chain_id, self.timestamp, self.excess_blob_gas?)
+    }
+
     /// The revm [`BlockEnv`] for this context.
     ///
     /// Post-merge (every spec this engine serves), the DIFFICULTY opcode reads
@@ -55,10 +69,12 @@ impl BlockContext {
     /// the true value in a post-merge header. It is deliberately NOT fed from the
     /// mixHash bytes: a pre-London..Paris block would then read a wrong difficulty,
     /// but such blocks aren't servable anyway (no snap state, outside the anchored
-    /// head window). Likewise BLOBBASEFEE reads revm's default floor because
-    /// `BlockContext` carries no excess-blob-gas field yet (matching the Java
-    /// `BlockContextValues`, which maps no blob fields). Add a `difficulty` /
-    /// `excess_blob_gas` field here if pre-merge or blob-fee `eth_call` is ever needed.
+    /// head window). Add a `difficulty` field here if a pre-merge `eth_call` is
+    /// ever needed.
+    ///
+    /// BLOBBASEFEE reads `blob_gasprice`. Where the fee is unknown the executor
+    /// refuses the run that reads it, so the `0` fallback below is never
+    /// observable.
     ///
     /// SLOTNUM (EIP-7843) reads `slot_num`. It is an invalid opcode before
     /// Amsterdam, so the value is never read there; from Amsterdam the executor
@@ -74,6 +90,10 @@ impl BlockContext {
             difficulty: U256::ZERO,
             prevrandao: Some(B256::from(self.prev_randao)),
             slot_num: self.slot_number.unwrap_or(0),
+            blob_excess_gas_and_price: Some(BlobExcessGasAndPrice {
+                excess_blob_gas: self.excess_blob_gas.unwrap_or(0),
+                blob_gasprice: self.blob_base_fee().unwrap_or(0),
+            }),
             ..BlockEnv::default()
         }
     }

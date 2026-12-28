@@ -38,9 +38,18 @@ class NetworkConfigForkScheduleTest {
     void mainnetSchedule() {
         NetworkConfig c = NetworkConfig.MAINNET;
         assertSchedule(c.forkSchedule(), 32,
-                new long[]{0, 74240, 144896, 194048, 269568, 364032, 411392},
-                new int[]{0x00000000, 0x01000000, 0x02000000, 0x03000000, 0x04000000, 0x05000000, 0x06000000});
-        assertArrayEquals(new byte[]{0x06, 0, 0, 0}, c.currentForkVersion());
+                new long[]{0, 74240, 144896, 194048, 269568, 364032, 411392, 505600},
+                new int[]{0x00000000, 0x01000000, 0x02000000, 0x03000000, 0x04000000, 0x05000000, 0x06000000,
+                        0x07000000});
+        // Gloas is pinned ahead of its activation (2027-01-26): keyed by epoch. Its first
+        // slot (16179200) still verifies under Fulu, but its objects are Gloas-shaped.
+        assertArrayEquals(new byte[]{0x06, 0, 0, 0}, c.forkVersionAtEpoch(505599));
+        assertArrayEquals(new byte[]{0x07, 0, 0, 0}, c.forkVersionAtEpoch(505600));
+        assertArrayEquals(new byte[]{0x06, 0, 0, 0}, c.forkSchedule().versionForSignatureSlot(16179200L));
+        assertArrayEquals(new byte[]{0x07, 0, 0, 0}, c.forkSchedule().versionForSignatureSlot(16179201L));
+        assertEquals(OptionalLong.of(505600), c.forkSchedule().gloasEpoch());
+        assertEquals(LcFork.PRE_GLOAS, c.forkSchedule().lcForkAtSlot(16179199L));
+        assertEquals(LcFork.GLOAS, c.forkSchedule().lcForkAtSlot(16179200L));
         assertFalse(c.acceptPriorForkDigest());
         assertNull(c.priorForkVersion(), "fallback digest off on mainnet");
         // Fulu's first slot (411392 * 32 = 13164544) still verifies under Electra;
@@ -131,7 +140,12 @@ class NetworkConfigForkScheduleTest {
     /** The digest inputs are unchanged by the schedule refactor (live-verified values). */
     @Test
     void digestsUnchanged() {
-        assertArrayEquals(new byte[]{(byte) 0x8C, (byte) 0x9F, 0x62, (byte) 0xFE}, NetworkConfig.MAINNET.currentForkDigest());
+        // Mainnet, keyed by epoch because Gloas flips it on 2027-01-26: Fulu's is live-verified,
+        // Gloas's derived like Sepolia's below (the Rust twin pins both).
+        assertArrayEquals(new byte[]{(byte) 0x8C, (byte) 0x9F, 0x62, (byte) 0xFE},
+                NetworkConfig.MAINNET.forkDigestAtEpoch(505599));
+        assertArrayEquals(new byte[]{(byte) 0xCE, 0x21, 0x53, (byte) 0xED},
+                NetworkConfig.MAINNET.forkDigestAtEpoch(505600));
         // Sepolia, keyed by epoch because Gloas flips it on 2026-10-06. Fulu's is live-verified;
         // Gloas's is the same Fulu/EIP-7892 formula over 0x90000076 with the BPO2 blob params
         // (unchanged at Gloas) — derived, to be confirmed against live peers after the fork.

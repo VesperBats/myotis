@@ -7,6 +7,7 @@ import io.myotis.evm.EvmExecutionException;
 import org.hyperledger.besu.evm.EVM;
 import org.hyperledger.besu.evm.EvmSpecVersion;
 import org.hyperledger.besu.evm.MainnetEVMs;
+import org.hyperledger.besu.evm.frame.MessageFrame;
 import org.hyperledger.besu.evm.gascalculator.CancunGasCalculator;
 import org.hyperledger.besu.evm.gascalculator.GasCalculator;
 import org.hyperledger.besu.evm.gascalculator.LondonGasCalculator;
@@ -14,6 +15,7 @@ import org.hyperledger.besu.evm.gascalculator.PragueGasCalculator;
 import org.hyperledger.besu.evm.gascalculator.OsakaGasCalculator;
 import org.hyperledger.besu.evm.gascalculator.ShanghaiGasCalculator;
 import org.hyperledger.besu.evm.internal.EvmConfiguration;
+import org.hyperledger.besu.evm.operation.AbstractOperation;
 import org.hyperledger.besu.evm.precompile.MainnetPrecompiledContracts;
 import org.hyperledger.besu.evm.precompile.PrecompileContractRegistry;
 
@@ -39,8 +41,9 @@ import org.hyperledger.besu.evm.precompile.PrecompileContractRegistry;
  * timestamp because a single block-number boundary doesn't cleanly capture
  * the timestamp-keyed forks.
  *
- * <p>Amsterdam (Glamsterdam's EL fork) is REFUSED, not built: Sepolia blocks
- * at/after {@link #SEPOLIA_AMSTERDAM_TIME} fail with
+ * <p>Amsterdam (Glamsterdam's EL fork) is REFUSED, not built: mainnet blocks
+ * at/after {@link #AMSTERDAM_TIME} and Sepolia blocks at/after
+ * {@link #SEPOLIA_AMSTERDAM_TIME} fail with
  * {@link EvmExecutionError.UnsupportedFork} because Besu 26.4 cannot price
  * them, and falling through to the Osaka rung would price them with the wrong
  * gas model and nobody could tell. This is deliberately asymmetric with the
@@ -54,6 +57,9 @@ import org.hyperledger.besu.evm.precompile.PrecompileContractRegistry;
  */
 public final class EvmFactory {
 
+    /** EIP-7516's opcode. */
+    private static final int BLOBBASEFEE = 0x4a;
+
     // Mainnet fork-transition boundaries; revisit these whenever Besu is upgraded.
     public static final long LONDON_BLOCK   = 12_965_000L;
     public static final long PARIS_BLOCK    = 15_537_394L;
@@ -63,6 +69,9 @@ public final class EvmFactory {
     /** Fusaka's EL fork (CLZ, P256VERIFY, ModExp repricing) — go-ethereum
      *  MainnetChainConfig.OsakaTime (2025-12-03). */
     public static final long OSAKA_TIME     = 1_764_798_551L;
+    /** Glamsterdam's EL fork — go-ethereum MainnetChainConfig.AmsterdamTime, epoch
+     *  505600 (2027-01-26 14:40:23 UTC). Refused, as {@link #SEPOLIA_AMSTERDAM_TIME} is. */
+    public static final long AMSTERDAM_TIME = 1_800_974_423L;
 
     // Sepolia fork-activation timestamps (go-ethereum SepoliaChainConfig).
     // Sepolia merged before Shanghai; below Shanghai fails closed as too old.
@@ -75,7 +84,7 @@ public final class EvmFactory {
      *  REFUSED ({@link EvmExecutionError.UnsupportedFork}): Besu 26.4's early
      *  {@code MainnetEVMs.amsterdam} predates the schedule Sepolia activates (it
      *  has no EIP-2780 intrinsic-gas model), so neither it nor the Osaka rung may
-     *  price them. Mainnet and gnosis have no Amsterdam date yet (both Osaka). */
+     *  price them. Gnosis and Chiado have no Amsterdam date yet (both Osaka). */
     public static final long SEPOLIA_AMSTERDAM_TIME = 1_791_294_816L;
 
     // Gnosis fork-activation timestamps (nethermind gnosis.json, hex-sourced:
@@ -102,12 +111,15 @@ public final class EvmFactory {
      * unknown chain id fails closed exactly like the Rust engine's UnsupportedChain
      * rather than silently getting mainnet fork times). Refuses exactly what
      * {@link #specFor} refuses.
+     *
+     * <p>From Cancun on, an EVM for a block whose blob base fee is not known refuses the
+     * run that reads it ({@link EvmExecutionError.BlobBaseFeeUnknown}).
      */
     public static EvmAndPrecompiles buildForBlock(BlockContext ctx) {
         EvmSpecVersion spec = specFor(ctx);
         java.math.BigInteger chainId = ctx.chainId();
         EvmConfiguration cfg = EvmConfiguration.DEFAULT;
-        return switch (spec) {
+        EvmAndPrecompiles built = switch (spec) {
             case OSAKA -> osaka(chainId, cfg);
             case PRAGUE -> prague(chainId, cfg);
             case CANCUN -> cancun(chainId, cfg);
@@ -116,6 +128,19 @@ public final class EvmFactory {
             case LONDON -> london(chainId, cfg);
             default -> throw new IllegalStateException("no EVM builder for " + spec);
         };
+        if (spec.ordinal() >= EvmSpecVersion.CANCUN.ordinal() && ctx.blobBaseFee() == null) {
+            // This EVM's own table: MainnetEVMs builds a new one each time.
+            EVM evm = built.evm();
+            evm.getOperationsUnsafe()[BLOBBASEFEE] = new AbstractOperation(
+                    BLOBBASEFEE, "BLOBBASEFEE", 0, 1, evm.getGasCalculator()) {
+                @Override
+                public OperationResult execute(MessageFrame frame, EVM within) {
+                    throw new EvmExecutionException(
+                            new EvmExecutionError.BlobBaseFeeUnknown(ctx.blockNumber()));
+                }
+            };
+        }
+        return built;
     }
 
     /**
@@ -193,10 +218,12 @@ public final class EvmFactory {
                         + "never silently applying mainnet fork rules)");
     }
 
-    /** Mainnet: pre-merge forks by block number, post-merge by timestamp. */
+    /** Mainnet: pre-merge forks by block number, post-merge by timestamp.
+     *  Amsterdam onward is refused (see {@link #AMSTERDAM_TIME}). */
     private static EvmSpecVersion mainnetSpec(BlockContext ctx) {
         long ts = ctx.timestamp();
         long blockNumber = ctx.blockNumber();
+        if (ts >= AMSTERDAM_TIME) throw amsterdamUnsupported(ctx);
         if (ts >= OSAKA_TIME) return EvmSpecVersion.OSAKA;
         if (ts >= PRAGUE_TIME) return EvmSpecVersion.PRAGUE;
         if (ts >= CANCUN_TIME) return EvmSpecVersion.CANCUN;
