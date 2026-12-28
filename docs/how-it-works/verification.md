@@ -243,7 +243,13 @@ tied to the beacon chain. The decision logic lives in `rust/myotis-net/src/el/ve
   the peers are asked for it as before. The dataset's publisher and its catalog only say
   where to look. Code is content-addressed whoever serves it: after an account answered
   from Swarm its code is asked of Swarm too, with two seconds of its own, and the bytes
-  are the answer only if they hash to that account's code hash. See [swarm-client-part3.md](../ideas/swarm-client-part3.md).
+  are the answer only if they hash to that account's code hash. Every EVM run at that
+  block (`eth_call`, `eth_estimateGas`, access lists, `debug_traceCall`,
+  `eth_simulateV1`, ENS resolution) reads its accounts, slots and code the same way,
+  Swarm first and each value proved as above. Swarm is dropped for the rest of a run by
+  the first single read it cannot answer, by a batch of reads of which it answers none,
+  or after four seconds of waiting for it in all; the peers then serve the rest, under
+  the same root. See [swarm-client-part3.md](../ideas/swarm-client-part3.md).
 
 When none of these works, the result carries a `failReason` instead (`beaconNotSynced`,
 `peerProofInvalid`, `peerBlockBehindFinalized`, `peerBlockAheadOfAnchor`,

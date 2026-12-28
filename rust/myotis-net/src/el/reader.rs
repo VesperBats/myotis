@@ -8450,7 +8450,7 @@ impl ElReader {
         finalized: bool,
         affinity: Option<[u8; 20]>,
     ) -> Result<(myotis_evm::BlockContext, EvmExecutor), String> {
-        let oracle = self.snap_oracle(what, finalized, affinity).await?;
+        let oracle = self.snap_oracle(what, finalized, affinity, self.evm_state(&ctx.state_root, ctx.block_number, finalized)).await?;
         // Bind the concrete Arc types first, then let the unsizing coercion to the
         // trait objects happen at the constructor call (a coercion directly on
         // `Arc::clone` would instead infer `Arc<dyn Trait>` and fail to type-check).
@@ -8469,21 +8469,39 @@ impl ElReader {
         what: &str,
         finalized: bool,
         affinity: Option<[u8; 20]>,
+        state: Option<(Arc<dyn crate::el::statesource::StateSource>, u64, [u8; 32])>,
     ) -> Result<Arc<PoolOracle>, String> {
         let peers = match affinity {
             Some(address) => self.pool.snap_peers_for(&address).await,
             None => self.pool.snap_peers().await,
         };
-        if peers.is_empty() {
+        // Without a peer the run still starts where a state source may answer its
+        // reads; what the source cannot answer then fails for want of a peer.
+        if peers.is_empty() && state.is_none() {
             return Err(format!("no snap peer available for {what}"));
         }
-        Ok(Arc::new(PoolOracle::new(
+        let oracle = PoolOracle::new(
             peers,
             tokio::runtime::Handle::current(),
             Some(self.pool.quality_sink()),
             Arc::clone(&self.read_stats),
             finalized,
-        )))
+        );
+        Ok(Arc::new(match state {
+            Some((source, block, state_root)) => oracle.with_state(source, block, state_root),
+            None => oracle,
+        }))
+    }
+
+    /// The installed state source for an EVM run at block `block_number` under `state_root`, if the run is at the very
+    /// block a plain read would ask the source for ([`Self::source_point`]: not under
+    /// Tor, an anchor that follows the network, a head at most 60 s old), under the
+    /// state root the anchor attests for it. Any other context (an older block, a root
+    /// that moved on meanwhile) runs on the peers alone.
+    fn evm_state(&self, state_root: &[u8; 32], block_number: u64, finalized: bool) -> Option<(Arc<dyn crate::el::statesource::StateSource>, u64, [u8; 32])> {
+        let anchor = if finalized { ReadAnchor::Finalized } else { ReadAnchor::Head };
+        let (source, at) = self.source_point(anchor)?;
+        (at.root == *state_root && at.number == block_number).then(|| (Arc::clone(source), at.number, at.root))
     }
 
     /// The EVM fixture recorder's seam (`examples/record_shield_fixture.rs`,
@@ -8504,7 +8522,7 @@ impl ElReader {
             return Err("no verified head to record against".to_string());
         };
         let ctx = block_context(&header, chain_id)?;
-        let oracle = self.snap_oracle("the fixture recorder", false, None).await?;
+        let oracle = self.snap_oracle("the fixture recorder", false, None, None).await?;
         Ok((hash, ctx, oracle))
     }
 
@@ -20443,10 +20461,15 @@ mod pre_broadcast_tests {
         let reader = with(silent.clone()).await;
         assert!(reader.get_storage_at(ReadAnchor::Head, a, position).await.is_err());
         assert_eq!(silent.asked.lock().unwrap().len(), 1);
+        // An EVM run gets the source only for the anchor's own block and root.
+        assert!(reader.evm_state(&[2; 32], 100, false).is_some());
+        assert!(reader.evm_state(&[6; 32], 99, false).is_none(), "a run at an older block");
+        assert!(reader.evm_state(&[9; 32], 100, false).is_none(), "a root the anchor does not name for its head");
         // And an anchor that does not follow the network asks no source for a slot.
         reader.anchor.set_finality_current(false);
         assert!(reader.get_storage_at(ReadAnchor::Head, a, position).await.is_err());
         assert_eq!(silent.asked.lock().unwrap().len(), 1);
+        assert!(reader.evm_state(&[2; 32], 100, false).is_none(), "an EVM run under an anchor that does not follow the network");
     }
 
     #[tokio::test]
