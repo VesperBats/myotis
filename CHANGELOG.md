@@ -99,6 +99,12 @@ its trust anchors and release checks.
   `eth_blobBaseFee` computes it; where it is not known, the call is refused
   (`-32602`). `eth_simulateV1` still needs the `blobBaseFee` override.
 
+### Security
+
+- ruint, the big-integer library of the Rust engine's EVM, moves to 1.20.0, which
+  fixes RUSTSEC-2026-0220 (wrong results of some shifts). No use in the engine
+  was found that the fault reaches (#988).
+
 ## [0.1.25] - 2026-11-26
 
 ### Added
