@@ -38,6 +38,7 @@ pub mod send_check;
 pub mod sent_tx;
 pub mod served;
 pub mod snap;
+pub mod blocksource;
 pub mod statesource;
 pub mod tx;
 pub mod verify;

@@ -2399,6 +2399,9 @@ pub struct ElReader {
     /// A source of state asked before the peers ([`Self::set_state_source`]); none
     /// unless a host installed one.
     state_source: std::sync::OnceLock<Arc<dyn crate::el::statesource::StateSource>>,
+    /// A source of bodies and receipts asked before the peers
+    /// ([`Self::set_block_source`]); none unless a host installs one.
+    block_source: std::sync::OnceLock<Arc<dyn crate::el::blocksource::BlockSource>>,
     /// Permits for the fee computes a read left running ([`FEE_COMPUTES_MAX`]).
     fee_compute_permits: Arc<tokio::sync::Semaphore>,
     /// The pre-broadcast check's detached account reads in flight (#531;
@@ -2662,6 +2665,7 @@ impl ElReader {
             activity_bal_liars: std::sync::Mutex::new(std::collections::HashSet::new()),
             activity_bal_stats: std::sync::Mutex::new(ActivityBalStats::default()),
             state_source: std::sync::OnceLock::new(),
+            block_source: std::sync::OnceLock::new(),
             fee_compute_permits: Arc::new(tokio::sync::Semaphore::new(FEE_COMPUTES_MAX)),
             send_check_permits: Arc::new(tokio::sync::Semaphore::new(send_check::DETACHED_READS_MAX)),
             fee_stored: tokio::sync::Notify::new(),
@@ -6284,6 +6288,47 @@ impl ElReader {
         let _ = self.state_source.set(source);
     }
 
+    /// Install a source of block bodies and receipts that is asked before the peers
+    /// ([`BlockSource`](crate::el::blocksource::BlockSource)): once per reader, a
+    /// second call changes nothing.
+    pub fn set_block_source(&self, source: Arc<dyn crate::el::blocksource::BlockSource>) {
+        let _ = self.block_source.set(source);
+    }
+
+    /// The installed block source, unless it is not to be asked: none installed, or
+    /// Tor routing, which it does not route through.
+    fn block_source(&self) -> Option<&Arc<dyn crate::el::blocksource::BlockSource>> {
+        #[cfg(feature = "tor")]
+        if crate::el::tor::is_enabled() {
+            return None;
+        }
+        self.block_source.get()
+    }
+
+    /// The body of the block with verified header `header` and hash `hash` from the
+    /// installed source, if it hands one over that verifies against that header
+    /// exactly as a peer's does (`verify_body_transactions`). Anything else is `None`,
+    /// and a peer is asked: a source's bytes are judged, never a peer for them.
+    async fn sourced_body(&self, header: &BlockHeader, hash: [u8; 32]) -> Option<crate::el::eth::messages::BlockBody> {
+        let item = self.block_source()?.body(header.number, hash).await?;
+        // As the one body of a response to a request for one.
+        let (_, bodies) = crate::el::eth::messages::decode_block_bodies(&one_item_response(&item), 1).ok()?;
+        let body = bodies.into_iter().next()?;
+        verify_body_transactions(header, &body).ok()?;
+        Some(body)
+    }
+
+    /// The receipts of that block from the installed source, if it hands over a list
+    /// of `tx_count` receipts (the count of the block's verified body) that hashes to
+    /// the header's `receiptsRoot`, exactly as a peer's must.
+    async fn sourced_receipts(&self, header: &BlockHeader, hash: [u8; 32], tx_count: usize) -> Option<crate::el::eth::messages::BlockReceipts> {
+        let item = self.block_source()?.receipts(header.number, hash).await?;
+        let (_, blocks) = crate::el::eth::messages::decode_receipts69(&one_item_response(&item), 1).ok()?;
+        let receipts = blocks.into_iter().next()?;
+        verify_block_receipts(header, &*receipts.canonical(tx_count).ok()?).ok()?;
+        Some(receipts)
+    }
+
     /// Replace the HOST-supplied EL seed pins (`myotis_set_boot_enodes`, #465):
     /// dialed like the network's own pins — a changed list at once, then by
     /// the maintainer while the pool is below target or nobody serves, and
@@ -8997,12 +9042,17 @@ impl ElReader {
             BlockDepth::Body { full_transactions } => full_transactions,
         };
         // Body: verify its transactions against the (now trusted) transactions_root.
-        let bodies = peer.get_block_bodies(&[vh.hash]).await.map_err(BlockFromError::Peer)?;
-        let body = bodies
-            .into_iter()
-            .next()
-            .ok_or_else(|| BlockFromError::Peer("peer returned no block body".to_string()))?;
-        verify_body_transactions(&vh.header, &body).map_err(BlockFromError::Peer)?;
+        // The source and the peer at once: whichever hands over a body that verifies.
+        let body = first_verified(self.sourced_body(&vh.header, vh.hash), async {
+            let bodies = peer.get_block_bodies(&[vh.hash]).await.map_err(BlockFromError::Peer)?;
+            let body = bodies
+                .into_iter()
+                .next()
+                .ok_or_else(|| BlockFromError::Peer("peer returned no block body".to_string()))?;
+            verify_body_transactions(&vh.header, &body).map_err(BlockFromError::Peer)?;
+            Ok(body)
+        })
+        .await?;
         let tx_hashes: Vec<[u8; 32]> = body.transactions.iter().map(|t| keccak256(t)).collect();
         // Full mode: decode every tx of the (root-verified) body. Strict, like
         // the Java buildBlockJson: found-but-unrenderable fails the serve.
@@ -10794,14 +10844,25 @@ impl ElReader {
     ) -> Result<([u8; 32], Vec<VerifiedReceipt>), String> {
         let window = fetch_anchored_window(peer, target_num, top).await?;
         let vh = &window[0];
-        let (bodies, receipt_blocks) = futures::future::join(
-            peer.get_block_bodies(&[vh.hash]),
-            peer.get_receipts(&[vh.hash]),
-        )
-        .await;
-        let body = bodies?.into_iter().next().ok_or("peer returned no block body")?;
-        verify_body_transactions(&vh.header, &body)?;
-        let receipts = receipt_blocks?.into_iter().next().ok_or("peer returned no receipts")?;
+        // The source and the peer at once, for both: from the source the body, then
+        // the receipts its count bounds, each verified; from the peer as before.
+        let sourced = async {
+            let body = self.sourced_body(&vh.header, vh.hash).await?;
+            let receipts = self.sourced_receipts(&vh.header, vh.hash, body.transactions.len()).await?;
+            Some((body, receipts))
+        };
+        let (body, receipts) = first_verified(sourced, async {
+            let (bodies, receipt_blocks) = futures::future::join(
+                peer.get_block_bodies(&[vh.hash]),
+                peer.get_receipts(&[vh.hash]),
+            )
+            .await;
+            let body = bodies?.into_iter().next().ok_or("peer returned no block body")?;
+            verify_body_transactions(&vh.header, &body)?;
+            let receipts = receipt_blocks?.into_iter().next().ok_or("peer returned no receipts")?;
+            Ok::<_, String>((body, receipts))
+        })
+        .await?;
         if receipts.len() != body.transactions.len() {
             return Err(format!(
                 "block {} receipt count mismatch ({} receipts for {} txs)",
@@ -11195,8 +11256,10 @@ impl ElReader {
         peer: &ManagedPeer,
         loc: &TxLocation,
     ) -> Result<VerifiedReceipt, String> {
-        let blocks = peer.get_receipts(&[loc.block_hash]).await?;
-        let receipts = blocks.into_iter().next().ok_or("peer returned no receipts")?;
+        let receipts = first_verified(self.sourced_receipts(&loc.header, loc.block_hash, loc.tx_count), async {
+            peer.get_receipts(&[loc.block_hash]).await?.into_iter().next().ok_or_else(|| "peer returned no receipts".to_string())
+        })
+        .await?;
         if receipts.is_empty() {
             return Err("peer returned no receipts".to_string());
         }
@@ -11622,6 +11685,30 @@ const MIN_GAS_PER_TX: u64 = 1_000;
 /// fee history), so a hardening never has to be applied in four places.
 /// A body with more transactions than the header's gas can pay for fails
 /// before the trie is built, since building it costs memory per transaction.
+/// What a source hands over verified, or what a peer serves, whichever comes first:
+/// both are asked at once, so a source that is slower than the peer costs the read no
+/// time, and one that is faster saves the round trip. A source with nothing leaves the
+/// peer's answer; a peer that fails leaves the source's, if it still brings one.
+async fn first_verified<T, E>(
+    sourced: impl std::future::Future<Output = Option<T>>,
+    peer: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    use futures::future::Either;
+    match futures::future::select(Box::pin(sourced), Box::pin(peer)).await {
+        Either::Left((Some(found), _)) => Ok(found),
+        Either::Left((None, peer)) => peer.await,
+        Either::Right((Ok(found), _)) => Ok(found),
+        Either::Right((Err(e), sourced)) => sourced.await.ok_or(e),
+    }
+}
+
+/// `item` as the payload of an eth response that carries one item: `[0, [item]]`.
+fn one_item_response(item: &[u8]) -> Vec<u8> {
+    let mut payload = myotis_core::rlp::encode_u64(0);
+    payload.extend_from_slice(&myotis_core::rlp::encode_list_payload(item));
+    myotis_core::rlp::encode_list_payload(&payload)
+}
+
 fn verify_body_transactions(
     header: &BlockHeader,
     body: &crate::el::eth::messages::BlockBody,
@@ -20480,6 +20567,90 @@ mod pre_broadcast_tests {
         assert!(reader.get_storage_at(ReadAnchor::Head, a, position).await.is_err());
         assert_eq!(silent.asked.lock().unwrap().len(), 1);
         assert!(reader.evm_state(&[2; 32], 100, false).is_none(), "an EVM run under an anchor that does not follow the network");
+    }
+
+    /// A block source that hands over these bytes for every block, and counts its asks.
+    struct FixedBlocks {
+        body: Option<Vec<u8>>,
+        receipts: Option<Vec<u8>>,
+        asked: std::sync::Mutex<Vec<(&'static str, u64, [u8; 32])>>,
+    }
+
+    impl crate::el::blocksource::BlockSource for FixedBlocks {
+        fn body(&self, number: u64, hash: [u8; 32]) -> crate::el::blocksource::Answer {
+            self.asked.lock().unwrap().push(("body", number, hash));
+            let answer = self.body.clone();
+            Box::pin(async move { answer })
+        }
+
+        fn receipts(&self, number: u64, hash: [u8; 32]) -> crate::el::blocksource::Answer {
+            self.asked.lock().unwrap().push(("receipts", number, hash));
+            let answer = self.receipts.clone();
+            Box::pin(async move { answer })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_block_sources_body_and_receipts_are_taken_only_if_they_verify_against_the_header() {
+        use crate::el::eth::messages::{decode_block_bodies, decode_receipts69};
+        // A body of three one-byte "transactions" and no ommers, and three eth/69
+        // receipts, as a peer's response carries one block's.
+        let body_item = vec![0xc5, 0xc3, 0x01, 0x01, 0x01, 0xc0];
+        let receipts_item = vec![0xcf, 0xc4, 0x80, 0x01, 0x01, 0xc0, 0xc4, 0x80, 0x01, 0x02, 0xc0, 0xc4, 0x80, 0x01, 0x03, 0xc0];
+        // The header the reader verified: its roots are those of exactly these.
+        let body = decode_block_bodies(&one_item_response(&body_item), 1).unwrap().1.remove(0);
+        let receipts = decode_receipts69(&one_item_response(&receipts_item), 1).unwrap().1.remove(0);
+        let header = BlockHeader {
+            number: 7,
+            gas_used: 3 * MIN_GAS_PER_TX,
+            transactions_root: triehash::ordered_trie_root(body.transactions.iter()),
+            ommers_hash: body.ommers_hash,
+            receipts_root: triehash::ordered_trie_root(receipts.canonical(3).unwrap().iter()),
+            ..Default::default()
+        };
+        verify_body_transactions(&header, &body).expect("the fixture's own body");
+        let hash = [9; 32];
+        let with = |body: Option<Vec<u8>>, receipts: Option<Vec<u8>>| async move {
+            let reader = offline_reader(Some(now_unix())).await;
+            let source = Arc::new(FixedBlocks { body, receipts, asked: Default::default() });
+            reader.set_block_source(source.clone());
+            (reader, source)
+        };
+        // No source: nothing.
+        let bare = offline_reader(Some(now_unix())).await;
+        assert!(bare.sourced_body(&header, hash).await.is_none());
+        // What verifies is taken, asked for by the block's number and hash.
+        let (reader, source) = with(Some(body_item.clone()), Some(receipts_item.clone())).await;
+        let got = reader.sourced_body(&header, hash).await.expect("the body verifies");
+        assert_eq!(got.transactions.len(), 3);
+        let got = reader.sourced_receipts(&header, hash, 3).await.expect("the receipts verify");
+        assert_eq!(got.len(), 3);
+        assert_eq!(source.asked.lock().unwrap().as_slice(), &[("body", 7, hash), ("receipts", 7, hash)]);
+        // The same bytes for a block with other roots are not that block's.
+        let other = BlockHeader { transactions_root: [1; 32], receipts_root: [2; 32], ..header.clone() };
+        assert!(reader.sourced_body(&other, hash).await.is_none());
+        assert!(reader.sourced_receipts(&other, hash, 3).await.is_none());
+        // Another count than the verified body's, before anything is expanded.
+        assert!(reader.sourced_receipts(&header, hash, 2).await.is_none());
+        // Asked at once with a peer: the first that brings something, and the other's
+        // answer where one has nothing or fails.
+        let never = || std::future::pending::<Option<u8>>();
+        assert_eq!(first_verified(async { Some(1u8) }, std::future::pending::<Result<u8, String>>()).await, Ok(1));
+        assert_eq!(first_verified(never(), async { Ok::<u8, String>(2) }).await, Ok(2));
+        assert_eq!(first_verified(async { None }, async { Ok::<u8, String>(3) }).await, Ok(3));
+        assert_eq!(first_verified(async { None::<u8> }, async { Err("no peer".to_string()) }).await, Err("no peer".to_string()));
+        let late = async {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            Some(4u8)
+        };
+        assert_eq!(first_verified(late, async { Err::<u8, String>("no peer".to_string()) }).await, Ok(4));
+        // Bytes that are no body and no receipt list; and a source with nothing.
+        let (reader, _) = with(Some(vec![0x01, 0x02]), Some(vec![0xff])).await;
+        assert!(reader.sourced_body(&header, hash).await.is_none());
+        assert!(reader.sourced_receipts(&header, hash, 3).await.is_none());
+        let (reader, _) = with(None, None).await;
+        assert!(reader.sourced_body(&header, hash).await.is_none());
+        assert!(reader.sourced_receipts(&header, hash, 3).await.is_none());
     }
 
     #[tokio::test]

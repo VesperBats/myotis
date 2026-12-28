@@ -81,7 +81,7 @@ than addr1 stay off unless the host turns them on.
    Updates and finality from lc1 records, fed to the loop's processor; p2p for what
    lc1 does not bring. Not the bootstrap: lc1 holds one block's per period, the loop
    needs its trust anchor's.
-5. **The head, blocks1 and tx1.** The newest block from the head's optimistic records
+5. **The head, blocks1 and tx1 (bodies and receipts built, [swarm-client-part5.md](swarm-client-part5.md)).** The newest block from the head's optimistic records
    and tip records; headers, bodies, receipts and transaction lookups from blocks1 and
    tx1, each checked against a verified header.
 6. **addr1 through the reader crate, with its tip index.** Retires the second copy of

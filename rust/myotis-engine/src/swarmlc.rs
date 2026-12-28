@@ -10,7 +10,7 @@
 //! A read ends at its deadline; a record that is not there, a node that is not ready and
 //! a catalog without the dataset are `None` at once, and the loop asks the peers.
 
-use crate::swarmfetch::{FetchError, RawChunks};
+use crate::swarmfetch::RawChunks;
 use crate::swarmstate::SwarmState;
 use myotis_net::lcsource::{Answer, LcSource};
 use myotis_swarm_reader::lc1::record::{identifier, object_max, Kind, Object, Record};
@@ -22,9 +22,6 @@ use tokio::time::Instant;
 const UPDATE: Duration = Duration::from_secs(8);
 /// The same for a finality update, which is in its record.
 const FINALITY: Duration = Duration::from_secs(3);
-
-/// How long after a lookup that failed the record is asked for again.
-const RETRY: Duration = Duration::from_millis(500);
 
 /// Epochs in a sync-committee period, by which the catalog's entry is found.
 const EPOCHS_PER_PERIOD: u64 = 256;
@@ -47,19 +44,7 @@ impl<S: RawChunks> SwarmLc<S> {
         }
         let deadline = Instant::now() + budget;
         let id = identifier(self.0.chain(), kind, key);
-        // A lookup that failed (every peer asked failed or closed its stream) says nothing
-        // about the record, and the next peers may have it: asked again until the
-        // deadline. Measured on mainnet, most misses of a young node are of this kind.
-        let payload = loop {
-            match tokio::time::timeout_at(deadline, fetch.soc(&owner, &id, may_miss)).await.ok()? {
-                Ok(payload) => break payload,
-                Err(FetchError::Failed(_)) => tokio::time::sleep_until((Instant::now() + RETRY).min(deadline)).await,
-                Err(_) => return None,
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-        };
+        let payload = fetch.soc_until(&owner, &id, may_miss, deadline).await?;
         let record = Record::decode_expected(&payload, kind, key).ok()?;
         match record.object {
             Object::Inline(object) => Some(object),
@@ -131,7 +116,7 @@ mod tests {
         let long: Vec<u8> = (0..27_000u32).map(|i| (i % 251) as u8).collect();
         let short = vec![5u8; 2_100];
         store.add_soc(&key, &identifier(1, Kind::Update, 1975), &record(Kind::Update, 1975, &long, &store));
-        store.add_soc(&key, &identifier(1, Kind::Finality, 505_700), &record(Kind::Finality, 505_700, &short, &store));
+        store.add_soc(&key, &identifier(1, Kind::Finality, 505_500), &record(Kind::Finality, 505_500, &short, &store));
         // A record under another identifier than it names, and one that names a file
         // of another length than the file has.
         store.add_soc(&key, &identifier(1, Kind::Update, 1976), &record(Kind::Update, 1975, &long, &store));
@@ -142,18 +127,18 @@ mod tests {
         store.add_soc(&key, &identifier(1, Kind::Update, 1977), &lying.encode().unwrap());
         rt().block_on(async {
             assert_eq!(lc.update(1975).await, Some(long.clone()));
-            assert_eq!(lc.finality(505_700).await, Some(short.clone()));
+            assert_eq!(lc.finality(505_500).await, Some(short.clone()));
             assert_eq!(lc.update(1974).await, None, "a period the dataset has no record of");
             assert_eq!(lc.update(1976).await, None, "a record of another period");
             assert_eq!(lc.update(1977).await, None, "a file of another length than its record says");
             assert_eq!(lc.update(1052).await, None, "a period before the dataset's first");
-            assert_eq!(lc.finality(505_701).await, None);
+            assert_eq!(lc.finality(505_501).await, None);
         });
         // A catalog whose entry has no finality records: not asked for one.
         let bare = reader(&store, &key, "16");
         rt().block_on(async {
             let asked = store.asked.lock().unwrap().len();
-            assert_eq!(bare.finality(505_700).await, None);
+            assert_eq!(bare.finality(505_500).await, None);
             assert_eq!(store.asked.lock().unwrap().len(), asked);
             assert_eq!(bare.update(1975).await, Some(long.clone()));
         });

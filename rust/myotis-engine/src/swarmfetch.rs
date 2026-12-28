@@ -171,6 +171,25 @@ impl<S: RawChunks> Fetcher<S> {
         soc::verify(&raw, &address, owner).map_err(|e| FetchError::Invalid(format!("{e:#}")))
     }
 
+    /// [`Self::soc`] by `deadline`, or `None`. A lookup that failed (every peer asked
+    /// failed or closed its stream) says nothing about the chunk and is repeated every
+    /// half second: measured on mainnet, most misses of a young node are of that kind.
+    /// One the network does not deliver, or that is not the owner's, ends the read.
+    pub async fn soc_until(&self, owner: &Address, identifier: &B256, expect_missing: bool, deadline: tokio::time::Instant) -> Option<Vec<u8>> {
+        loop {
+            match tokio::time::timeout_at(deadline, self.soc(owner, identifier, expect_missing)).await.ok()? {
+                Ok(payload) => return Some(payload),
+                Err(FetchError::Failed(_)) => {
+                    tokio::time::sleep_until((tokio::time::Instant::now() + std::time::Duration::from_millis(500)).min(deadline)).await;
+                }
+                Err(_) => return None,
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+        }
+    }
+
     /// The content-addressed chunk at `address`, as `(span, payload)`: it hashes to the
     /// address, and its span is `expected` where the caller knows it (from its parent).
     pub async fn chunk(&self, address: &B256, expected: Option<u64>) -> Result<(u64, Vec<u8>), FetchError> {
