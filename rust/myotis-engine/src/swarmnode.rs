@@ -1,6 +1,7 @@
 //! The embedded Swarm node, one for the whole engine (`docs/ideas/swarm-client-plan.md`,
 //! part 1). The address history started it for itself until the other datasets' readers
-//! needed it too; nothing about when it starts or stops changed with the move.
+//! needed it too. One thing changed with the move: a node replaced for another network is
+//! stopped at once, also for reads still holding it ([`node`]).
 //!
 //! It starts on the first read that needs it and stops when the chains go idle or Tor
 //! routing is turned on: the node does not route through Tor, so no Swarm connection may

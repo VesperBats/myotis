@@ -1075,27 +1075,60 @@ mod reader {
     /// The hint for a read through the node that started at `started`: none from a node
     /// before it.
     fn hint(started: Instant, chain_id: u64, importer: [u8; 20]) -> u64 {
-        let hints = HINTS.lock().ok();
-        match hints.as_deref() {
-            Some(Some((Some(of), map))) if *of == started => map.get(&(chain_id, importer)).copied().unwrap_or(0),
-            _ => 0,
-        }
+        HINTS.lock().ok().and_then(|hints| hints.as_ref().map(|h| hint_in(h, started, chain_id, importer))).unwrap_or(0)
     }
 
     fn remember(started: Instant, chain_id: u64, importer: [u8; 20], n: u64) {
         if let Ok(mut hints) = HINTS.lock() {
-            let (of, map) = hints.get_or_insert_with(Default::default);
-            match *of {
-                Some(current) if current == started => {}
-                // A read that ended through a node before the current one: its hint is
-                // dropped, and the current node's hints stay.
-                Some(current) if current > started => return,
-                _ => {
-                    *of = Some(started);
-                    map.clear();
-                }
+            remember_in(hints.get_or_insert_with(Default::default), started, chain_id, importer, n);
+        }
+    }
+
+    fn hint_in(hints: &Hints, started: Instant, chain_id: u64, importer: [u8; 20]) -> u64 {
+        match hints {
+            (Some(of), map) if *of == started => map.get(&(chain_id, importer)).copied().unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    fn remember_in((of, map): &mut Hints, started: Instant, chain_id: u64, importer: [u8; 20], n: u64) {
+        match *of {
+            Some(current) if current == started => {}
+            // A read that ended through a node before the current one: its hint is
+            // dropped, and the current node's hints stay.
+            Some(current) if current > started => return,
+            _ => {
+                *of = Some(started);
+                map.clear();
             }
-            map.insert((chain_id, importer), n);
+        }
+        map.insert((chain_id, importer), n);
+    }
+
+    #[cfg(test)]
+    mod hint_tests {
+        use super::*;
+
+        #[test]
+        fn hints_end_with_the_node_they_were_found_through() {
+            let (a, b) = ([1u8; 20], [2u8; 20]);
+            let old = Instant::now();
+            let new = old + Duration::from_secs(1);
+            let mut hints = Hints::default();
+            assert_eq!(hint_in(&hints, old, 1, a), 0);
+            remember_in(&mut hints, old, 1, a, 7);
+            remember_in(&mut hints, old, 100, b, 9);
+            assert_eq!((hint_in(&hints, old, 1, a), hint_in(&hints, old, 100, b)), (7, 9));
+            assert_eq!(hint_in(&hints, old, 1, b), 0, "another importer's");
+            assert_eq!(hint_in(&hints, new, 1, a), 0, "another node's");
+            // The first hint of a newer node clears the older node's.
+            remember_in(&mut hints, new, 1, a, 3);
+            assert_eq!((hint_in(&hints, new, 1, a), hint_in(&hints, new, 100, b)), (3, 0));
+            assert_eq!(hint_in(&hints, old, 1, a), 0);
+            // A read that ends late, through the older node, changes nothing.
+            remember_in(&mut hints, old, 1, a, 50);
+            remember_in(&mut hints, old, 100, b, 50);
+            assert_eq!((hint_in(&hints, new, 1, a), hint_in(&hints, new, 100, b)), (3, 0));
         }
     }
 
@@ -1605,6 +1638,17 @@ mod tests {
         assert!(!first.is_running(), "the node still runs after the chains went idle");
         let second = reader::start_for_test(&dev);
         assert!(second.is_running() && !std::sync::Arc::ptr_eq(&first, &second));
+        // A node for another network replaces it, and stops it at once, also while a read
+        // (here: `second`) still holds it.
+        let other = Network::Dev { network_id: 4321, bootnodes: vec![] };
+        assert_ne!(dev, other);
+        let third = reader::start_for_test(&other);
+        assert!(third.is_running() && reader::running());
+        let replaced = std::time::Instant::now();
+        while second.is_running() && replaced.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!second.is_running(), "the replaced node still runs");
         chains_idle();
     }
 
