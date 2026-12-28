@@ -6,12 +6,10 @@
 //! exchange against real peers and the compatibility gate works (it decodes
 //! real peer Status messages and correctly rejects same-genesis forks like
 //! PulseChain, networkId 369, and BSC, networkId 56). The full header fetch
-//! additionally needs a peer that accepts OUR fork-id — and the pinned mainnet
-//! fork-id (07c9462e) is currently STALE (real peers reject it with p2p
-//! Disconnect reason 16), a config issue shared with the Java reference and
-//! deferred to EL-A7's network wiring (the real EIP-2124 CRC32 fork-id). So the
-//! test asserts the handshake-reaches-Status milestone and verifies headers
-//! opportunistically when a peer accepts us.
+//! additionally needs a peer that accepts OUR fork-id: the pin (07c9462e) with
+//! Amsterdam announced as forkNext, and its successor from mainnet's fork on
+//! (`EthConfig::fork_id_at`). So the test asserts the handshake-reaches-Status
+//! milestone and verifies headers opportunistically when a peer accepts us.
 //!
 //! Ignored by default. Run with:
 //!
@@ -62,7 +60,7 @@ async fn fetches_and_verifies_headers_on_live_mainnet() {
         network_id: MAINNET_NETWORK_ID,
         genesis_hash: genesis,
         fork_id_hash: MAINNET_FORK_ID,
-        fork_next: 0,
+        fork_next: myotis_core::forkid::MAINNET_FORK_NEXT,
         head_hash: genesis,
         head_number: 0,
         listen_port: 30303,

@@ -180,8 +180,8 @@ and `timestamp` of the finalized and the attested block in its **execution ancho
 (`ExecAnchor`, `rust/myotis-net/src/el/anchor.rs`; Java: `BeaconSyncState`). Every later
 check on the execution side compares against these values.
 
-**Gloas** (the consensus half of Glamsterdam, live on Sepolia since 2026-10-06; no date yet
-on mainnet or Gnosis) changes this step. A Gloas block body carries a payload *bid* instead
+**Gloas** (the consensus half of Glamsterdam, live on Sepolia since 2026-10-06; on
+mainnet from epoch 505600, 2027-01-26 14:40:23 UTC; no date yet on Gnosis) changes this step. A Gloas block body carries a payload *bid* instead
 of the payload, so a light-client header proves only an execution **block hash** (gindex
 2856, the bid's `parent_block_hash` — the payload the block builds on). The engine then
 fetches that header from execution peers by hash and adopts its number, state root and

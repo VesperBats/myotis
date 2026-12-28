@@ -462,7 +462,10 @@ mod tests {
     #[test]
     fn topics_follow_the_digest_and_stop_at_gloas() {
         let c = ChainConfig::mainnet();
-        let epoch = c.wall_clock_epoch();
+        // A fixed epoch, not the wall clock's: mainnet has a Gloas epoch too.
+        let gloas = c.fork_schedule.gloas_epoch().unwrap();
+        assert!(topics_at(&c, gloas).is_empty());
+        let epoch = gloas - 1;
         let t = topics_at(&c, epoch);
         assert_eq!(t.len(), 5);
         let digest: String = c.fork_digest_at_epoch(epoch).iter().map(|b| format!("{b:02x}")).collect();

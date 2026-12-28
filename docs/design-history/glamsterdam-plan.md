@@ -1,7 +1,8 @@
 # Glamsterdam readiness plan (Gloas + Amsterdam)
 
-Status: IMPLEMENTED FOR SEPOLIA; Sepolia forked 2026-10-06 — written 2026-08-19;
-updated 2026-10-06 (A.2 CL signals). Sepolia's date and parameters were decided; A.2's EL
+Status: IMPLEMENTED FOR SEPOLIA AND MAINNET; Sepolia forked 2026-10-06, mainnet forks
+2027-01-26 14:40:23 UTC (its schedule ships in v0.1.26, see "Mainnet" under Schedule) —
+written 2026-08-19; updated 2026-10-06 (A.2 CL signals) and 2026-12-28 (mainnet). Sepolia's date and parameters were decided; A.2's EL
 detector shipped in #491, and #501 (merged 2026-09-26) landed the rest on
 `main`: A.1 (Sepolia schedule + time-gated fork id, both engines), B.0 (the
 pinned delta below), B.1–B.3 (the Gloas light client in both engines —
@@ -76,8 +77,25 @@ PeerDAS-style data is not in this fork.
 | Platåberget (public test network) | 2026-08-20 | forked — first public Gloas network |
 | **Sepolia** | **2026-10-06 13:53:36 UTC** | **decided** (ethereum/pm#2205, ACD 2026-09-17): epoch 353024, slot 11296768, EL timestamp 1791294816, `GLOAS_FORK_VERSION 0x90000076`, EIP-2124 fork id → `0x6c1d9423` |
 | Hoodi | ~2026-10-27 | tentative |
-| **Mainnet** | TBD | was targeted 2026-11-04; Sepolia slipped two weeks from its 2026-09-21 projection, expect mainnet to move too |
+| Hoodi (as it happened) | 2026-12-15 | forked |
+| **Mainnet** | **2027-01-26 14:40:23 UTC** | **decided** (ACDE 251, 2026-12-17; ethereum/consensus-specs#6010, eth-clients/mainnet#20): epoch 505600, slot 16179200, EL timestamp 1800974423, `GLOAS_FORK_VERSION 0x07000000`, EIP-2124 fork id `0x07c9462e` → `0xb58019c7` (the value go-ethereum v1.17.12's fork-id test pins), block gas limit 200M from that epoch (EIP-8261), `BLOB_SCHEDULE` unchanged |
 | Gnosis | TBD | own beacon chain, own schedule — track separately |
+
+**Mainnet** (added 2026-12-28, v0.1.26). The same three pins as Sepolia's, in every
+engine: the EL `forkNext` 1800974423 (Rust `forkid::MAINNET_FORK_NEXT`, Java
+`NetworkConfig.MAINNET`, Go `chain.Mainnet`, whose Status now rolls to the successor
+too), the Gloas entry `(505600, 0x07000000)` with its Gloas epoch (Rust and Java; the
+Gloas digest is `0xce2153ed`, derived), and the Amsterdam rung of the EVM table (Rust
+serves it, Java refuses it as on Sepolia). The light-client format is the one pinned
+in B.0: `specs/gloas/light-client/` differs between `v1.7.0-beta.2` and the final
+`v1.7.3` only in quoting and in how an empty header is recognised. The epoch is
+exactly the period-1975 boundary. Not done for mainnet: the Go engine has no Gloas
+light client, so it stops verifying mainnet at the fork, and the Java engine refuses
+`eth_call` and gas estimates on Amsterdam blocks (both accepted by the owner for
+v0.1.26, 2026-12-28). The EL fork watch stays staged on Sepolia; a build that carries
+the fork raises no advisory for it anyway. Lighthouse's Gloas light-client support
+(sigp/lighthouse#9587) is closed and its prerequisite #9790 merged; the risk row below
+predates that, and whether its v9.0.0 serves the data on mainnet is not checked here.
 
 **Sepolia is our real deadline**: Myotis supports `-Pnetwork=sepolia`, so
 that is the first day Myotis meets Gloas blocks in a network we run.
@@ -608,5 +626,5 @@ Suggested order: **A.1–A.3 + B.0 now** (A is shippable independently and its
 config schema feeds B); B.1→B.2 against spec vectors while Platåberget is the
 live bench; B.4's Android 26.4 rebase in parallel; Sepolia fork day runs A in
 anger and starts B's real-network soak; mainnet config refresh + B shipped
-before mainnet's activation (date TBD — see Schedule; the earlier ~Nov 4
-target predates Sepolia's two-week slip).
+before mainnet's activation (2027-01-26 — see Schedule; the mainnet config
+shipped in v0.1.26).
