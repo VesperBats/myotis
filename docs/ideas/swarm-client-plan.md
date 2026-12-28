@@ -1,0 +1,95 @@
+# The Swarm client: plan
+
+Status: plan, 2026-12-28. Nothing here is built yet. The rule this implements is
+`.claude/agent/data-sources.md` (*Data from Swarm*); where the two differ, the rule
+holds. Branch: parts into `feature/swarm-datasets`.
+
+## Goal
+
+The Rust engine on desktop and Android reads lc1, state1, blocks1, tx1 and addr1 from
+Swarm first, through the embedded node, and falls back to p2p (devp2p, libp2p) when
+Swarm is stale, has no data, does not answer or fails a check. Mainnet only: the
+shipped catalog names no other chain, so every other chain stays on p2p.
+
+## Owner's decisions this builds on
+
+- 2026-12-26: Swarm data is allowed where the light client can verify it. Stale means,
+  for latest-data requests only, that the newest usable Swarm block is older than 60 s
+  by its timestamp. A host may set a shorter limit, down to 0, never a longer one.
+  `latest` never goes back to an older block. The vendored ant is audited for panics on
+  peer input, and reachable ones are patched, before a release reads Swarm by default.
+- 2026-12-28: `:myotis-api` gets (1) a runtime setting: Swarm reads on or off, the
+  staleness limit (0 to 60 s), and optionally another catalog feed or fixed dataset
+  owners, which replace the default; (2) a status field with the active catalog and
+  settings; (3) a field on read results naming the source, Swarm or p2p. A setting the
+  engine cannot apply is refused with a permanent error. New engine ABI number.
+
+## What exists
+
+- `rust/swarm` (`myotis-swarm`): the embedded node. One read, `SwarmNode::chunk`, raw
+  wire bytes; `None` is "not delivered", never "absent".
+- `rust/swarm-datasets/reader` (`myotis-swarm-reader`): the datasets' checks, without
+  I/O. Step machines (`next()` asks for a record, `feed()` takes it) for state1 and the
+  catalog; pure check functions for blocks1, tx1, addr and lc1. Linked into the engine
+  by #987 and called by nothing.
+- `rust/myotis-engine/src/addrhist.rs`: the only Swarm reader in the engine today
+  (addr1, through the older `rust/myotis-addr1`). It owns the node (`reader::NODE`).
+
+## What is missing
+
+1. A node the whole engine shares: its start, its stop on Tor and on idle chains, and
+   the "not ready yet" wait now live inside `addrhist`.
+2. A fetch layer over `SwarmNode::chunk`: a SOC by owner and id, checked
+   (`soc::verify`); a content-addressed chunk, checked (`file::checked_chunk`); a file
+   joined from its chunks; each with a deadline short enough that p2p still answers in
+   time.
+3. Drivers the reader does not have: the newest `ready:<slot>` of state1, the newest
+   `optimistic:<slot>` of the head with the tip records below it, blocks1's newest
+   finalized header, the head feed of tx1.
+4. A way for lc1 records to reach the sync loop's own processor (`sync.rs` has no hook
+   for an update that does not come from a libp2p peer), behind the same anchor-age
+   bound (`ws_anchor_stale`).
+5. One place that decides what `latest` is, so that it never goes back when the source
+   changes.
+6. Settings, status and the source of a result, through `:myotis-api`.
+
+## Parts
+
+Each part is a PR into `feature/swarm-datasets`. Until the last one, Swarm reads other
+than addr1 stay off unless the host turns them on.
+
+1. **The shared node and the fetch layer.** `swarmnode` (the node, moved out of
+   `addrhist` unchanged in behaviour) and `swarmfetch` (checked SOC, chunk and file
+   reads with deadlines). addr1 keeps working through the shared node.
+2. **The catalog.** The default catalog and the feed, kept across restarts; the
+   setting (`Source`); which entry answers which block.
+3. **state1 in front of the snap reads.** The `ready` probe; account, storage and code
+   reads at a block the engine already verified (`StateRead`/`VersionRead`,
+   `SlotRead`, `CodeRead`), tried before the peers in `get_account`, `get_storage`,
+   `get_code` and in the EVM's oracle; a deadline, then p2p. A new `verifyMethod`.
+4. **lc1 into the sync loop.** Bootstrap, updates and finality from lc1 records, fed
+   to the loop's processor; p2p when lc1 is behind.
+5. **The head, blocks1 and tx1.** The newest block from the head's optimistic records
+   and tip records; headers, bodies, receipts and transaction lookups from blocks1 and
+   tx1, each checked against a verified header.
+6. **addr1 through the reader crate, with its tip index.** Retires the second copy of
+   the format in `rust/myotis-addr1`.
+7. **The API.** Settings, the status field, the source on results, the 60 s rule and
+   the single `latest`, in `:myotis-api`, the C ABI, UniFFI, the JVM and iOS hosts;
+   Java and Go engines refuse the setting by name. ABI bump.
+8. **The panic audit** of the vendored ant, the reader, `ethswarm-format`, `ruzstd`
+   and the alloy decoders on peer input, with patches.
+9. **On by default,** with live tests on desktop and Android: stale, unreachable and
+   missing data, and `eth_call` speed over state1.
+
+## Risks seen while mapping
+
+- The EVM's oracle is synchronous and a cold state1 read is 55 to 105 chunks, so a
+  read needs a tight overall deadline and parallel fetches, or the fallback comes too
+  late.
+- The node does not route through Tor, and iOS has no node: both read p2p only, and
+  silently so (not the `-32602` the address history gives there).
+- The postage batches run out between 2027-01-18 and 2027-02-07: missing data must
+  read as "fall back", never as an error.
+- From mainnet's Glamsterdam fork (2027-01-26) blocks1 needs its Gloas rule
+  (eth2swarm), and an lc1 header names an execution block by hash only.
