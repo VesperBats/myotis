@@ -35,10 +35,15 @@ pushed before, that the tab no longer lists.
   head) before the app empties it.
 - **iOS** has no Watch tab, and pushes nothing.
 
-On a chain whose blocks commit to no BAL yet (mainnet and Gnosis until their Amsterdam
-forks), the push buys nothing: every read stays a proof. The follower still runs while
-the list is non-empty, at one header-window request per new head and a full window after
-each start, resume or re-push. Whether the apps should push there at all is open (#974).
+The apps push only where a watch helps: while the report says `"blockAccessLists": true`
+(ABI 65, #1000), i.e. the chain's fork schedule has the head's blocks commit to a BAL.
+On a chain whose blocks commit to none yet (mainnet until its Amsterdam fork on
+2027-01-26 14:40:23 UTC, Gnosis until its own), a watch would buy nothing, every read
+staying a proof, and would still cost a header-window request per new head, so the list
+is kept empty there and pushed by itself on the first tick after the head crosses the
+fork (owner's decision on #974, 2026-12-28). A report that is an error envelope (no
+anchored head yet, a paused stack) keeps the last flag the network reported; none yet
+counts as no.
 
 ## The calls
 

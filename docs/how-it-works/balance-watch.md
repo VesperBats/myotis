@@ -84,8 +84,9 @@ comparing against it would announce a change and then its reversal.
 The first verified read of a balance is its baseline. A later one that differs is a change.
 
 On the Rust engine a native read can also be verified with no new proof. The app puts the
-watched addresses on the engine's address-activity list (`ActivityWatchSync`, #685). Where
-blocks commit to a block access list (Sepolia since Amsterdam), the engine then carries an
+watched addresses on the engine's address-activity list (`ActivityWatchSync`, #685), only
+where blocks commit to a block access list (Sepolia since Amsterdam, mainnet from its own on
+2027-01-26), as the engine reports by the chain's fork schedule. The engine then carries an
 address's last proven state through each verified BAL, and answers with `verifyMethod`
 `blockAccessList`. That answer passes the same check above, and no peer learns the address
 from it. See *The Myotis apps' Watch tab* in `address-activity.md`.
