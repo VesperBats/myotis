@@ -947,7 +947,7 @@ mod verified {
 #[cfg(feature = "swarm")]
 mod reader {
     //! The embedded node and the lookup through it.
-    use super::{Config, Read};
+    use super::Read;
     #[cfg(test)]
     use super::Network;
     use crate::swarmnode::{self, StartError};
