@@ -3,364 +3,26 @@
 //! pairs of states, and version records with several covers. Every slot of every state is
 //! read at every version and must give the state's value, or zero.
 
-use super::super::account::{Account, EMPTY_CODE, EMPTY_ROOT};
+use super::super::account::EMPTY_ROOT;
 use super::super::records::Cut;
 use super::super::slice::{Reuse, Rules, Search};
 use super::super::sslice::{
-    self, ContractDelta, EndState, Form, SMALL_BYTES, SliceOf, SlotDelta, contract_change,
-    node_reference, section7,
+    self, ContractDelta, Form, SMALL_BYTES, SliceOf, SlotDelta, contract_change, section7,
 };
 use super::super::step::{Need, SlotRead, read_over};
 use super::super::storage::{
-    Companion, Contract, ContractChange, KIND_STORAGE_NODE, KIND_STORAGE_SLICE_NODE, Place, SBody,
-    Section7Body, Slot, StorageBucket, StorageBucketEntry, StorageChunk, StorageNode, StoragePath,
-    StorageSliceNodeBody, StorageVersion, id, key_prefix, slot_entries_len,
-    storage_bucket_group_bytes, storage_chunk_record, top_depth,
+    ContractChange, KIND_STORAGE_NODE, KIND_STORAGE_SLICE_NODE, Section7Body, Slot,
+    StorageBucketEntry, StorageChunk, StorageVersion, id, key_prefix, slot_entries_len,
+    storage_bucket_group_bytes, storage_chunk_record,
 };
 use super::super::testkit::{self, keys_under, small_storage};
-use super::super::trie::streamed_root;
-use super::super::versions::{self, CoverEntry, Version};
+use super::super::versions::{self};
 use super::super::vread::OpenVersion;
 use super::*;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
-const CHAIN: u64 = 1;
-/// The base block: a multiple of 32, so slices up to level 5 start right after it.
-const S: u64 = 96;
-
-type Slots = BTreeMap<B256, U256>;
-/// Contracts with their form and slots, by account key.
-type State = BTreeMap<B256, (Form, Slots)>;
-
-fn hash(n: u64) -> B256 {
-    keccak256(format!("block {n}"))
-}
-
-/// A storage root's stand-in for a state root: versions are found by it.
-fn root(n: u64) -> B256 {
-    keccak256(format!("root {n}"))
-}
-
-/// A slot of the raw position `i`, and its key.
-fn pos(i: u64) -> B256 {
-    B256::from(U256::from(i))
-}
-
-fn list(slots: &Slots) -> Vec<Slot> {
-    slots.iter().map(|(k, v)| (*k, *v)).collect()
-}
-
-fn storage_root(slots: &Slots) -> B256 {
-    streamed_root(
-        slots
-            .iter()
-            .map(|(k, v)| Ok((*k, super::super::sproof::slot_leaf(*v).unwrap()))),
-    )
-    .unwrap()
-}
-
-fn account(slots: &Slots) -> Account {
-    Account {
-        nonce: 1,
-        balance: U256::ZERO,
-        storage_root: if slots.is_empty() {
-            EMPTY_ROOT
-        } else {
-            storage_root(slots)
-        },
-        code_hash: EMPTY_CODE,
-    }
-}
-
-struct At<'a>(&'a State);
-
-impl EndState for At<'_> {
-    fn slots(&self, account: &B256, bits: u32, prefix: u32) -> Result<Vec<Slot>> {
-        Ok(self
-            .0
-            .get(account)
-            .into_iter()
-            .flat_map(|(_, s)| s)
-            .filter(|(k, _)| key_prefix(k, bits).unwrap() == prefix)
-            .map(|(k, v)| (*k, *v))
-            .collect())
-    }
-
-    fn child(&self, account: &B256, depth: u8, position: u32) -> Result<B256> {
-        node_reference(
-            &self.slots(account, 4 * depth as u32, position)?,
-            depth as usize,
-        )
-    }
-}
-
-struct History {
-    cut: Cut,
-    states: Vec<State>,
-    records: HashMap<B256, Vec<u8>>,
-    /// Each built slice's section 7: its `m` and entries.
-    slices: BTreeMap<(u8, u64), (u32, Vec<sslice::Entry>)>,
-    reuse: Reuse,
-}
-
-impl History {
-    fn new(cut: Cut, states: Vec<State>) -> Self {
-        let mut h = Self {
-            cut,
-            states,
-            records: HashMap::new(),
-            slices: BTreeMap::new(),
-            reuse: Reuse::SamePath,
-        };
-        h.base();
-        h
-    }
-
-    fn put(&mut self, id: B256, rec: Vec<u8>) {
-        assert!(rec.len() <= 4096);
-        if let Some(old) = self.records.insert(id, rec.clone()) {
-            assert_eq!(old, rec, "one identifier, two records");
-        }
-    }
-
-    /// The base's companions and the large contracts' records, from the complete sections
-    /// of a slice: the same buckets, nodes and references under the base's identifiers.
-    fn base(&mut self) {
-        let state = self.states[0].clone();
-        let bits = versions::section7_bits(self.cut);
-        let mut companions: BTreeMap<u32, Vec<(B256, Contract)>> = self
-            .states
-            .iter()
-            .flat_map(|s| s.keys())
-            .map(|a| (key_prefix(a, bits).unwrap(), vec![]))
-            .collect();
-        for (a, (form, slots)) in &state {
-            let c = match form {
-                Form::Small if slots.is_empty() => continue,
-                Form::Small => Contract::Small(list(slots)),
-                Form::Large(b) => {
-                    self.base_large(a, *b, &list(slots));
-                    Contract::Large(*b)
-                }
-            };
-            companions
-                .get_mut(&key_prefix(a, bits).unwrap())
-                .unwrap()
-                .push((*a, c));
-        }
-        for (prefix, list) in companions {
-            let cut = self.cut;
-            let rec = Companion::List(list)
-                .encode(Place::Bucket { cut, prefix })
-                .unwrap();
-            self.put(id::companion(CHAIN, S, prefix), rec);
-        }
-    }
-
-    fn base_large(&mut self, a: &B256, b: u8, slots: &[Slot]) {
-        let all = sslice::complete_for_tests(slots, b).unwrap();
-        let mut buckets: BTreeMap<u32, SBody> =
-            (0..1u32 << b).map(|q| (q, SBody::Slots(vec![]))).collect();
-        for (q, entry, below) in all.0 {
-            let body = match entry {
-                StorageBucketEntry::Complete(s) => SBody::Slots(s),
-                StorageBucketEntry::Nodes(n) => {
-                    SBody::Nodes(n.into_iter().map(|(n, _)| n).collect())
-                }
-                StorageBucketEntry::Diff(_) => panic!("a diff in a complete contract"),
-            };
-            buckets.insert(q, body);
-            for n in below {
-                let body = match n.body {
-                    StorageSliceNodeBody::Slots(s) => SBody::Slots(s),
-                    StorageSliceNodeBody::Node(n, _) => SBody::Nodes(vec![n]),
-                };
-                let rec = StorageNode {
-                    path: n.path.clone(),
-                    body,
-                };
-                self.put(
-                    id::node(CHAIN, S, a, &n.path).unwrap(),
-                    rec.encode().unwrap(),
-                );
-            }
-        }
-        for (prefix, body) in buckets {
-            let rec = StorageBucket { prefix, body }.encode(b).unwrap();
-            self.put(id::bucket(CHAIN, S, a, prefix), rec);
-        }
-        let d = top_depth(b);
-        if d == 0 {
-            return;
-        }
-        for q in 0..1u32 << (4 * (d - 1)) {
-            let mut groups = vec![[B256::ZERO; 16]; d];
-            for (l, g) in groups.iter_mut().enumerate() {
-                let at = q >> (4 * (d - 1 - l));
-                if let Some(x) = all.1[l].iter().find(|x| x.parent == at) {
-                    for (n, h) in &x.children {
-                        g[*n as usize] = *h;
-                    }
-                }
-            }
-            let rec = StoragePath { prefix: q, groups }.encode(b).unwrap();
-            self.put(id::path(CHAIN, S, a, q), rec);
-        }
-    }
-
-    /// The level-`level` slice ending at block `last`: its section-7 `m`.
-    fn slice(&mut self, level: u8, last: u64) -> u32 {
-        if let Some((m, _)) = self.slices.get(&(level, last)) {
-            return *m;
-        }
-        let start = self.states[(last - (1 << level) - S) as usize].clone();
-        let end = self.states[(last - S) as usize].clone();
-        let h = hash(last);
-        let of = SliceOf {
-            chain: CHAIN,
-            cut: self.cut,
-            level,
-            hash: &h,
-            rules: Rules {
-                search: Search::Cheapest,
-                reuse: self.reuse,
-            },
-        };
-        let out = RefCell::new(Vec::new());
-        let mut sink = |id, rec| {
-            out.borrow_mut().push((id, rec));
-            Ok(())
-        };
-        let accounts: BTreeSet<B256> = start.keys().chain(end.keys()).copied().collect();
-        let mut entries = Vec::new();
-        for a in accounts {
-            let none = (Form::Small, Slots::new());
-            let (x, y) = (start.get(&a).unwrap_or(&none), end.get(&a).unwrap_or(&none));
-            // Every slot of either state, unchanged ones too: they are no change.
-            let keys: BTreeSet<B256> = x.1.keys().chain(y.1.keys()).copied().collect();
-            let slots = keys
-                .into_iter()
-                .map(|key| SlotDelta {
-                    key,
-                    start: x.1.get(&key).copied().unwrap_or_default(),
-                    end: y.1.get(&key).copied().unwrap_or_default(),
-                })
-                .collect();
-            let delta = ContractDelta {
-                account: a,
-                start: x.0,
-                end: y.0,
-                gone: !end.contains_key(&a),
-                slots,
-            };
-            if let Some(c) = contract_change(of, &delta, &At(&end), &mut sink).unwrap() {
-                entries.push((a, c));
-            }
-        }
-        let m = section7(
-            of,
-            &mut || Ok(Box::new(entries.clone().into_iter().map(Ok))),
-            &mut sink,
-        )
-        .unwrap();
-        for (id, rec) in out.into_inner() {
-            self.put(id, rec);
-        }
-        self.slices.insert((level, last), (m, entries));
-        m
-    }
-
-    /// Writes the version of block `n` over this cover (levels, newest first), and opens it.
-    fn version(&mut self, n: u64, levels: &[u8]) -> OpenVersion {
-        let mut cover = Vec::new();
-        let mut m7 = Vec::new();
-        let mut last = n;
-        for level in levels {
-            m7.push(self.slice(*level, last));
-            cover.push(CoverEntry {
-                level: *level,
-                last,
-                hash: hash(last),
-                m: match self.cut {
-                    Cut::Mainnet => [1; 5],
-                    Cut::Flat => [1, 0, 0, 0, 0],
-                },
-            });
-            last -= 1 << level;
-        }
-        assert_eq!(last, S, "the cover reaches the base");
-        let version = Version {
-            generation_start: S,
-            generation_bits: 18,
-            cut: self.cut,
-            cover,
-        };
-        let rec = StorageVersion {
-            version,
-            m7,
-            codes_from: None,
-        }
-        .encode()
-        .unwrap();
-        self.records
-            .insert(versions::id::version(CHAIN, &root(n)), rec);
-        OpenVersion::open(CHAIN, root(n), &mut |id| self.fetch(id)).unwrap()
-    }
-
-    fn fetch(&self, id: B256) -> Result<Vec<u8>> {
-        self.records
-            .get(&id)
-            .cloned()
-            .ok_or_else(|| anyhow!("no record {id}"))
-    }
-
-    /// Reads every position of `positions` of every contract of any state at block `n`.
-    fn check(&mut self, n: u64, levels: &[u8], positions: &[u64]) {
-        let v = self.version(n, levels);
-        let state = self.states[(n - S) as usize].clone();
-        for (a, (_, slots)) in &state {
-            let acc = account(slots);
-            for p in positions {
-                let got = v
-                    .slot(a, &acc, &pos(*p), &mut |id| self.fetch(id))
-                    .unwrap_or_else(|e| panic!("block {n}, cover {levels:?}, slot {p}: {e:#}"));
-                let want = slots.get(&slot_key(&pos(*p))).copied().unwrap_or_default();
-                assert_eq!(got, want, "block {n}, cover {levels:?}, slot {p}");
-            }
-            if !slots.is_empty() {
-                // The wave names only records that exist.
-                for id in v.storage_wave(a) {
-                    self.fetch(id).unwrap();
-                }
-            }
-        }
-    }
-}
-
-/// Slots at positions `from..to`, with values of about `len` bytes.
-fn slots(from: u64, to: u64, len: usize) -> Slots {
-    (from..to)
-        .map(|i| {
-            let v = (U256::from(i + 1) << (8 * (len - 1))) | U256::from(i + 1);
-            (slot_key(&pos(i)), v)
-        })
-        .collect()
-}
-
-fn with(mut s: Slots, change: impl FnOnce(&mut Slots)) -> Slots {
-    change(&mut s);
-    s
-}
-
-fn set(s: &mut Slots, p: u64, v: u64) {
-    let k = slot_key(&pos(p));
-    if v == 0 {
-        s.remove(&k);
-    } else {
-        s.insert(k, U256::from(v));
-    }
-}
+use super::super::shistory::*;
 
 const A: B256 = B256::repeat_byte(0xa1);
 const B: B256 = B256::repeat_byte(0xb2);
@@ -1400,6 +1062,60 @@ fn a_slot_is_read_step_by_step_at_a_version() {
     assert!(r.next().unwrap_err().is::<NoStorage>());
     let r = SlotRead::at_version(bare, B, account(&Slots::new()), pos(0));
     assert_eq!(r.next().unwrap(), Need::Done(U256::ZERO));
+}
+
+/// Records of the wave handed over ahead are read without a run for each, and are checked
+/// like fed ones when a run reaches them.
+#[test]
+fn a_wave_offered_ahead_reads_in_one_run_and_is_checked_all_the_same() {
+    let small = slots(0, 4, 3);
+    let small1 = with(small.clone(), |s| set(s, 2, 77));
+    let state = |b: &Slots| State::from([(B, (Form::Small, b.clone()))]);
+    let mut h = History::new(Cut::Mainnet, vec![state(&small), state(&small1)]);
+    let v = h.version(S + 1, &[0]);
+    let want = small1.get(&slot_key(&pos(2))).copied().unwrap();
+    let mut r = SlotRead::at_version(v.clone(), B, account(&small1), pos(2));
+    let wave = r.wave();
+    assert!(!wave.is_empty());
+    for id in &wave {
+        r.offer(*id, h.fetch(*id).unwrap());
+    }
+    assert_eq!(
+        r.next().unwrap(),
+        Need::Done(want),
+        "the waves name every record here"
+    );
+    // An offered record that is wrong: the run that reaches it refuses, as for a fed one.
+    let mut r = SlotRead::at_version(v.clone(), B, account(&small1), pos(2));
+    for (i, id) in wave.iter().enumerate() {
+        let mut rec = h.fetch(*id).unwrap();
+        if i == 0 {
+            *rec.last_mut().unwrap() ^= 1;
+        }
+        r.offer(*id, rec);
+    }
+    assert!(r.next().is_err());
+    // The same met by a `feed`: the step ends, whichever record the run refused.
+    let mut r = SlotRead::at_version(v.clone(), B, account(&small1), pos(2));
+    let Need::Record(first) = r.next().unwrap() else {
+        panic!("a slot of a contract with storage needs a record")
+    };
+    for id in wave.iter().filter(|id| **id != first) {
+        let mut rec = h.fetch(*id).unwrap();
+        *rec.last_mut().unwrap() ^= 1;
+        r.offer(*id, rec);
+    }
+    if let Need::Record(id) = r.next().unwrap() {
+        let e = r.feed(id, h.fetch(id).unwrap()).unwrap_err();
+        assert!(read_over(&e), "{e:#}");
+    }
+    // Offered after the read asked for it: the next run finds it.
+    let mut r = SlotRead::at_version(v, B, account(&small1), pos(2));
+    let Need::Record(first) = r.next().unwrap() else {
+        panic!("a slot of a contract with storage needs a record")
+    };
+    r.offer(first, h.fetch(first).unwrap());
+    assert_ne!(r.next().unwrap(), Need::Record(first));
 }
 
 #[test]

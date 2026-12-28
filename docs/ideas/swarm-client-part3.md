@@ -1,8 +1,8 @@
 # The Swarm client, part 3: state1 in front of the snap reads (design)
 
-Status: design, 2026-12-28. Built: the node's ownership, the seam, the account read and
-its install behind `MYOTIS_SWARM_STATE=on` (PR 1 below, accounts only). Not built: slots
-and code, and the EVM's oracle (PR 2). Part of
+Status: design, 2026-12-28. Built: the node's ownership, the seam, its install behind
+`MYOTIS_SWARM_STATE=on`, and the three reads: accounts (PR 1 below), slots and code
+(PR 2). Not built: the EVM's oracle (PR 3). Part of
 [swarm-client-plan.md](swarm-client-plan.md). `R` is `rust/swarm-datasets/reader/src`,
 `N` is `rust/myotis-net/src/el`, `E` is `rust/myotis-engine/src`; `F` is
 `ethswarm-format` at the pinned commit.
@@ -66,10 +66,12 @@ pub const VERIFY_SWARM_STATE: &str = "swarmState";
 /// `None`: not available, ask the peers.
 pub type Answer<T> = Pin<Box<dyn Future<Output = Option<T>> + Send>>;
 pub trait StateSource: Send + Sync + 'static {
-    fn account(&self, root: [u8; 32], block: u64, address: [u8; 20]) -> Answer<Option<AccountLeaf>>;
+    fn account(&self, root: [u8; 32], block: u64, address: [u8; 20]) -> Answer<AccountValues>;
+    /// The slot's value without leading zeros, and the account it was proved against.
     fn storage(&self, root: [u8; 32], block: u64, address: [u8; 20], position: [u8; 32])
-        -> Answer<(Option<AccountLeaf>, Vec<u8>)>;
-    fn code(&self, code_hash: [u8; 32]) -> Answer<Vec<u8>>;
+        -> Answer<(AccountValues, Vec<u8>)>;
+    /// The account's code; the caller checks it against the code hash it holds.
+    fn code(&self, root: [u8; 32], block: u64, address: [u8; 20]) -> Answer<Vec<u8>>;
 }
 ```
 
@@ -78,9 +80,18 @@ Installed like the fork watch (`set_fork_watch`, `reader.rs`; a `OnceLock` field
 chain starts, for chain 1 with the `swarm` feature and the switch on.
 
 Call sites in `N/reader.rs`: in `get_account_following` after `followed_account`
-(the precedent: it answers before any peer) and before `get_account_proven`, never
-under Tor; at the top of `get_storage_keyed`; in `get_code_pinned` before
-`fetch_bytecode`. `get_proof` stays p2p (state1 gives values, not node lists).
+(the precedent: it answers before any peer) and before `get_account_proven`; at the top
+of `get_storage_keyed` (`sourced_storage`); in `get_code_pinned` before
+`fetch_bytecode` (`sourced_code`). Account and slot share `source_point`: never under
+Tor, only while the anchor follows the network, a head at most 60 s old. Code is asked
+for at the block and root its account was verified at, only when that account is the
+source's own answer (after an account the peers answered, the source would spend a
+second budget proving it again), and taken only if it hashes to that account's code
+hash: a code record is found by the hash, so
+the source proves the account again (kept, see below) only to find the version whose
+slices may hold a small code. `get_proof` stays p2p (state1 gives values, not node
+lists).
+
 Results are built as `followed_account` builds them, with
 `verify_method: Some(VERIFY_SWARM_STATE)`; the caller checks
 `keccak256(code) == code_hash` itself.
@@ -118,16 +129,29 @@ node when it names no importer. `host.rs` calls `swarmnode::stop()` directly for
 Tor and idle chains; `tor_on()` moves to `swarmnode`. A dev network switches the
 state reader off (the catalog names mainnet only).
 
-## Two PRs
+## Three PRs
 
-1. **The source, the seam and the three reads.** `E/swarmnode.rs`, `E/addrhist.rs`,
+1. **The source, the seam and the account read.** `E/swarmnode.rs`, `E/addrhist.rs`,
    `E/host.rs` (above); a reader-crate feature `testkit` exporting the synthetic
-   history of `R/state1/vtests.rs` with a `ready` writer; `N/statesource.rs` and
-   the three call sites; `E/swarmstate.rs` (`SwarmState<S: RawChunks>`: fetcher,
-   catalogs, record cache, permits, ready cache; `impl StateSource`; a generic
-   next/wave/feed loop; `install(reader, dir, chain_id)`); the docs and API
-   comments for the new verify method.
-2. **The EVM's oracle.** `PoolOracle::new(.., state: Option<(Arc<dyn StateSource>,
+   history of `R/state1/vtests.rs`; `N/statesource.rs` and its call site;
+   `E/swarmstate.rs` (`SwarmState<S: RawChunks>`: fetcher, catalogs, record cache,
+   permits, ready cache; `impl StateSource`; `install(reader, rt, chain_id, dir)`); the
+   docs and API comments for the new verify method.
+2. **Slots and code.** The seam's `storage` and `code` with their call sites; in
+   `E/swarmstate.rs` one driver for the reader crate's three steps (`drive` over a
+   private `Step` trait: fetch the step's wave at once, hand over what is held of it
+   ahead (`offer`, new on the reader crate's three steps), feed what it asks for, give
+   up a code slice whose record is not to be had; after a refusal every record given is
+   dropped from the cache, since nothing says which was wrong, and the reader crate
+   ends a step at its first refusal once a record was offered), `slot_at` and `code_at`, a second
+   shelf for the content-addressed chunks of a long code, and the accounts proved kept
+   by `(state root, key)` with their version (256), so that a slot or code read after
+   an account read does not prove the account again. One budget covers the account and
+   what is read under it. Where the catalog names another dataset for storage or code
+   than for the accounts at that block, the read is left to the peers. A slot or code step that is refused also drops the accounts
+   proved under that root and the version record: what such a step uses of it (chunk
+   counts, where the small codes start) no account read checks.
+3. **The EVM's oracle.** `PoolOracle::new(.., state: Option<(Arc<dyn StateSource>,
    u64)>)`, Swarm first in `leaf()`, `fetch_storage`, `fetch_bytecode`, and in
    `prefetch_batch` for all items at once under one budget; `snap_oracle` gets the
    block number; a batched entry in `swarmstate` that shares the version record and
@@ -139,9 +163,16 @@ The synthetic history served through `swarmfetch::tests::Store`, with a
 `Source::Fixed` catalog of the test key: an account present and absent; a slot;
 inline and chunked code; a tampered record (`None`, and not reused); a block above
 the ready record; a ready root that differs; a node that is not ready; no permit
-free; the budget, with paused time. In `myotis-net`, a fake source: its answer
-carries `swarmState`, `None` falls to the peers, Tor skips it, `get_proof` never
-asks it.
+free; the budget, with paused time. A slot of an account without storage and of no
+account; a contract's slot where the version publishes no storage (`None`, never a zero
+for want of records); inline and chunked code, a code record whose chunks are another
+code's (`None`, not kept, read again once right), a catalog entry without code
+records. A small and a large contract's slots, changed, unchanged and never written, over the
+reader crate's storage history joined with its account history (`R/state1/shistory.rs`,
+`History::join`, feature `testkit`); a companion the publisher signed wrong (`None`,
+nothing given to the read kept, nor the version record and the accounts proved with it,
+and answered once it is right). **Not covered offline:** a small code found in a slice
+(the histories write no code slices), so `skip` is reached only on mainnet.
 
 ## Measured (2026-12-28, Swarm mainnet, one run, a debug build)
 
@@ -168,10 +199,28 @@ About 92 records per account. What it shows:
   is not measured yet; if it is not far below the budget, the step needs a way to take
   many records at once.
 
+### Slots and code (the same day, one run, a debug build)
+
+`swarmstate::tests::slots_and_code_live`, the node again about 20 s old:
+
+| Read | First answer | Read again |
+|---|---|---|
+| WETH `decimals` (slot 2), 18 | 27th try, 18.5 s | 71 ms |
+| USDT total supply (slot 1) | 18th try, 15.8 s | 77 ms |
+| WETH code, 3,124 bytes (its account proved before) | first try, 0.2 s | 4 ms |
+| USDT code, 11,075 bytes in three chunks | first try, 0.4 s | 61 ms |
+
+A slot's wave at a version is about 115 records. The first cut of this read never came
+out, with every record held: the step ran once for each record fed, and two seconds
+were not enough for that in a debug build. The steps now take the held records of their
+wave ahead (`offer`), so a read runs the step once per round of fetching and a warm read
+takes milliseconds. That also answers the warm account read measured above (1.5 to
+1.8 s), which went through the same loop.
+
 ## Not known yet
 
-- A warm read's time in a release build, and a cold read's from a node that has run
-  for minutes (above: a node 20 s old).
+- A cold read's time from a node that has run for minutes (above: a node 20 s old),
+  and any read's in a release build.
 - How soon after a block its ready record appears, which decides the hit rate at
   `latest`.
 - The cost of the node's start on Android.
@@ -184,3 +233,11 @@ About 92 records per account. What it shows:
   from Swarm at most every second time. A probe per slot in the keeper would remove that.
 - The decoders of `ethswarm-format` now run in the engine on bytes a publisher wrote,
   under `panic = "abort"`: the audit of part 8 covers them as well as the node.
+  With slots and code, `R/state1/svread.rs`, `sread.rs` and `codes.rs` run there too. Sites
+  the review of that part could not trace to a decoder's bound, for the audit:
+  `svread.rs` `groups[t - 1]` (an inline child change's depth), `m[t]` and `m[0]` (a
+  section-7 entry's chunk counts), `tops.swap_remove(mine)` on every source where only
+  the newest's count is checked; `sread.rs` `k[depth - 1]` as a split group goes down.
+- A slot's wave is about 115 lookups against 32 permits that account reads share: a
+  burst of slot reads (a token list) can take the Swarm answer from account reads. To
+  measure before the EVM's oracle uses this.

@@ -21,8 +21,8 @@
 //!   [`SlotRead::at_version`] and [`CodeRead::at_version`] go on from it to the account's
 //!   slots and code at that block ([`super::svread`]).
 //!
-//! A step keeps only the records it asked for, and runs the reader of [`super::read`] over
-//! them: each run stops at the first record not fed yet, which is what `next` asks for.
+//! A step keeps only the records it asked for (and those offered ahead, below), and runs
+//! the reader of [`super::read`] over them: each run stops at the first record not fed yet, which is what `next` asks for.
 //! A caller may fetch ahead once `next` has shown what exists: when it first asks for crown
 //! part 0, the other two parts exist too (the flat cut has no crown, and the head that names
 //! the cut is not shown before the base is open); when a mainnet-cut read asks for its path
@@ -59,9 +59,18 @@
 //! Each `feed` runs the read from its first record, so a read of n records runs it about n
 //! times; `next` answers from the last run until the read is done. Most reads are short (an
 //! open is two to five records, a mainnet-cut read two and up, about ten at most), so this
-//! is kept simple. The exception is a slot of a large contract at a version: a section-7
-//! chunk and up to `D + 1` of the contract's own for each slice of the cover, so its work
-//! grows with their square.
+//! is kept simple. The exception is a read at a version, whose wave is a hundred records
+//! and more: its work grows with their square.
+//!
+//! For those, a caller that holds records of the wave already hands them over with `offer`
+//! ([`VersionRead::offer`], [`SlotRead::offer`], [`CodeRead::offer`]), which stores a
+//! record without a run; the step then also keeps records it has not asked for yet. An
+//! offered record is checked when a run reaches it, and such a run cannot tell an offered
+//! record from the fed one. So **a step that was offered any record is over at its first
+//! refusal**: `feed` ends it whatever the refusal ([`read_over`] holds), and after a
+//! refusal out of `next`, which cannot end a step, the caller drops it all the same. Either
+//! way every record given, offered or fed, is suspect, and the read starts again from other
+//! sources.
 
 use super::account::Account;
 use super::codes::CodeTreeMismatch;
@@ -128,6 +137,9 @@ struct Fed {
     /// The record the last run stopped at, so that asking for it again needs no run.
     want: Option<B256>,
     ended: Option<Ended>,
+    /// A record was stored by [`Self::offer`]: a refusal can no longer be laid at the door
+    /// of the record fed, and ends the step.
+    offered: bool,
 }
 
 impl Fed {
@@ -158,6 +170,24 @@ impl Fed {
         }
     }
 
+    /// Stores a record the caller holds already, before the read asks for it and without
+    /// running the read: [`Self::feed`] runs it once for every record, which a caller that
+    /// holds a whole wave pays for with the square of their number. Nothing is checked
+    /// here. A record offered is checked when a run reaches it, and that run cannot tell it
+    /// from the record fed: from the first offer on, any refusal of [`Self::feed`] ends the
+    /// step, and a refusal out of `next` leaves the caller nothing but to drop it (the
+    /// module's doc). An oversized payload and one for an ended step are dropped; a record
+    /// already held is kept.
+    fn offer(&mut self, id: B256, payload: Vec<u8>) {
+        if payload.len() > MAX_RECORD || self.ended.is_some() || self.records.contains_key(&id) {
+            return;
+        }
+        self.records.insert(id, payload);
+        self.offered = true;
+        // The record the last run stopped at may be this one.
+        self.want = None;
+    }
+
     /// Stores `payload` as `id` if `id` is what `next` asks for, then runs the read again so
     /// that what can be checked now is. A refusal for which `ends` holds ends the step.
     fn feed<T>(
@@ -182,7 +212,7 @@ impl Fed {
         match next(self) {
             Ok(Need::Record(want)) => self.want = Some(want),
             Ok(Need::Done(_)) => self.want = None,
-            Err(e) if ends(&e) => {
+            Err(e) if ends(&e) || self.offered => {
                 let ended = Ended(format!("{e:#}"));
                 self.records.clear();
                 self.want = None;
@@ -356,6 +386,14 @@ impl VersionRead {
         })
     }
 
+    /// Hands over a record the caller holds already, one of [`Self::wave`], before the
+    /// read asks for it and without running the read. It is checked when a run reaches
+    /// it, and from then on the step is over at its first refusal (the module's doc):
+    /// every record given, offered or fed, is suspect.
+    pub fn offer(&mut self, id: B256, payload: Vec<u8>) {
+        self.fed.offer(id, payload);
+    }
+
     /// The key hash this read is of.
     pub fn key(&self) -> B256 {
         self.key
@@ -462,6 +500,14 @@ impl SlotRead {
             ids.extend(more);
         }
         ids
+    }
+
+    /// Hands over a record the caller holds already, one of [`Self::wave`], before the
+    /// read asks for it and without running the read. It is checked when a run reaches
+    /// it, and from then on the step is over at its first refusal (the module's doc):
+    /// every record given, offered or fed, is suspect.
+    pub fn offer(&mut self, id: B256, payload: Vec<u8>) {
+        self.fed.offer(id, payload);
     }
 
     /// The next record to fetch, or the slot's value (zero when it holds none).
@@ -605,6 +651,14 @@ impl CodeRead {
             }
             _ => vec![],
         }
+    }
+
+    /// Hands over a record the caller holds already, one of [`Self::wave`], before the
+    /// read asks for it and without running the read. It is checked when a run reaches
+    /// it, and from then on the step is over at its first refusal (the module's doc):
+    /// every record given, offered or fed, is suspect.
+    pub fn offer(&mut self, id: B256, payload: Vec<u8>) {
+        self.fed.offer(id, payload);
     }
 
     /// The next record to fetch, or the code (for long code, the chunks to fetch and check

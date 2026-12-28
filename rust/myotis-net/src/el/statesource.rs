@@ -36,4 +36,15 @@ pub trait StateSource: Send + Sync + 'static {
     /// `block`: its values, with `exists` false for an account the state does not hold.
     /// `None` when this source cannot say.
     fn account(&self, state_root: [u8; 32], block: u64, address: [u8; 20]) -> Answer<AccountValues>;
+
+    /// The value at the raw 32-byte storage `position` of `address` in that state, big
+    /// endian without leading zeros (empty: the slot holds none), with the account it was
+    /// proved against. A slot of an account the state does not hold is empty. `None` when
+    /// this source cannot say.
+    fn storage(&self, state_root: [u8; 32], block: u64, address: [u8; 20], position: [u8; 32]) -> Answer<(AccountValues, Vec<u8>)>;
+
+    /// The code of `address` in that state (empty: none). The caller holds the account's
+    /// code hash already and checks the bytes against it. `None` when this source cannot
+    /// say.
+    fn code(&self, state_root: [u8; 32], block: u64, address: [u8; 20]) -> Answer<Vec<u8>>;
 }
