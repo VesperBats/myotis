@@ -35,7 +35,12 @@ import java.util.List;
  * @param verifyMethod          "stateRootMatch" / "headerChain" / "blockAccessList" (Rust
  *                              engine: a watched account carried from an earlier proof
  *                              by verified block access lists, no proof fetched — see
- *                              docs/how-it-works/address-activity.md) / null
+ *                              docs/how-it-works/address-activity.md) / "swarmState"
+ *                              (Rust engine, where reading state from Swarm is switched
+ *                              on: the account was rebuilt to the attested state root
+ *                              from the state dataset on Swarm, no proof fetched from a
+ *                              peer) / null. A host treats a value it does not know as
+ *                              verified by a method it cannot name, never as unverified.
  * @param failReason            null when verified; otherwise a stable reason token
  *                              (e.g. "beaconNotSynced", "headerChainGapTooLarge")
  * @param accountHashHex        keccak256(address) — the snap trie key

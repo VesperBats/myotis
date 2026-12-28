@@ -36,6 +36,7 @@ pub enum Reader {
 }
 
 struct Wanted {
+    #[cfg_attr(not(feature = "swarm"), allow(dead_code))]
     network: Network,
     history: bool,
     state: bool,

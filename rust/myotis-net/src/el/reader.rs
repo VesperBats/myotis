@@ -2434,6 +2434,10 @@ impl ElReader {
     /// Signal active readers before waiting for any other shutdown work.
     pub fn cancel_requests(&self) { self.request_shutdown.send_replace(true); }
 
+    /// Whether this reader is being torn down ([`Self::cancel_requests`], the first
+    /// step of a pause or stop): what ran for it ends with it, whoever still holds it.
+    pub fn is_stopping(&self) -> bool { *self.request_shutdown.borrow() }
+
     /// Start a mainnet reader with a freshly-generated ephemeral node key (the
     /// CL side generates its libp2p identity per run too; a persistent EL
     /// identity is an EL-A8 concern). `cache_path` is the EL peer cache for
@@ -6471,6 +6475,13 @@ impl ElReader {
         let source = self.state_source.get()?;
         #[cfg(feature = "tor")]
         if crate::el::tor::is_enabled() {
+            return None;
+        }
+        // Only while the anchor follows the network: a head restored from a snapshot, or
+        // left from before a pause, is a block the peers have long pruned, and they
+        // answer it unverified or not at all. A source that keeps every block would
+        // answer it, verified and hours old, as the head.
+        if !self.anchor.finality_is_current() {
             return None;
         }
         // (number, root, timestamp, slot, BLS flag, hash) of the block answered at.
@@ -20217,6 +20228,7 @@ mod pre_broadcast_tests {
         // Head 100 (hash [4; 32], root [2; 32]); no peers at all.
         let reader = offline_reader(Some(now_unix())).await;
         reader.activity.lock().unwrap().install(vec![record(99, [5; 32], [0; 32], [6; 32]), record(100, [4; 32], [5; 32], [2; 32])], 100);
+        reader.anchor.set_finality_current(true);
         let a = [0x77; 20];
         // No source installed: the read goes to the peers, of which there are none.
         assert!(reader.get_account(ReadAnchor::Head, a).await.is_err());
@@ -20234,9 +20246,31 @@ mod pre_broadcast_tests {
         let stale = Arc::new(OneRoot { root: [6; 32], values, asked: Default::default() });
         let other = offline_reader(Some(now_unix())).await;
         other.activity.lock().unwrap().install(vec![record(99, [5; 32], [0; 32], [6; 32]), record(100, [4; 32], [5; 32], [2; 32])], 100);
+        other.anchor.set_finality_current(true);
         other.set_state_source(stale.clone());
         assert!(other.get_account(ReadAnchor::Head, a).await.is_err());
         assert_eq!(stale.asked.lock().unwrap().len(), 1);
+        // An anchor that does not follow the network (restored, catching up): the
+        // source is not asked at all, whatever it holds.
+        reader.anchor.set_finality_current(false);
+        assert!(reader.get_account(ReadAnchor::Head, a).await.is_err());
+        assert_eq!(source.asked.lock().unwrap().len(), 1, "asked for a head the anchor does not vouch for as current");
+        // The finalized block: asked for under its own root, and labelled finalized.
+        reader.anchor.set_finality_current(true);
+        if let Some(fin) = reader.anchor.finalized_execution() {
+            let at_fin = Arc::new(OneRoot { root: fin.state_root, values: source.values.clone(), asked: Default::default() });
+            let third = offline_reader(Some(now_unix())).await;
+            third.anchor.set_finality_current(true);
+            third.set_state_source(at_fin.clone());
+            let fin3 = third.anchor.finalized_execution().expect("the offline reader has a finalized block");
+            assert_eq!(fin3.state_root, fin.state_root);
+            let got = third.get_account(ReadAnchor::Finalized, a).await.expect("answered at the finalized block");
+            assert_eq!(at_fin.asked.lock().unwrap().as_slice(), &[(fin.state_root, fin.block_number, a)]);
+            assert!(got.finalized && got.bls_verified);
+            assert_eq!((got.block_number, got.block_hash, got.verify_method), (fin.block_number, Some(fin.block_hash), Some(VERIFY_SWARM_STATE)));
+        } else {
+            panic!("the offline reader has no finalized block: the finalized case is not tested");
+        }
     }
 
     #[tokio::test]

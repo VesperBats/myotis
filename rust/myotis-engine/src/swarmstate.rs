@@ -19,7 +19,8 @@
 //! background), a node that is not ready, or no fetch permit free.
 //!
 //! The node cannot cancel a lookup, so a read that gives up at its deadline leaves its
-//! lookups running. They are bounded by [`PERMITS`], and what they bring still lands in the
+//! lookups running. They are bounded by [`PERMITS`] (the probe for the `ready` record runs
+//! beside them, nine lookups, one probe at a time), and what they bring still lands in the
 //! record cache: base records and slices never change, so the next read finds them.
 
 use crate::swarmfetch::{FetchError, Fetcher, RawChunks};
@@ -88,6 +89,8 @@ struct Records {
 struct Reach {
     /// The newest `ready` record found.
     ready: Option<Ready>,
+    /// A probe runs now.
+    probing: bool,
     /// The slot the last probe ran at.
     probed: Option<u64>,
 }
@@ -174,8 +177,12 @@ impl<S: RawChunks> SwarmState<S> {
                 Some(ready) if n == ready.block => return ready.state_root == *root,
                 _ => {}
             }
-            let due = reach.probed != Some(slot);
-            reach.probed = Some(slot);
+            // One probe a slot, and one at a time: a miss can take the node half a minute.
+            let due = reach.probed != Some(slot) && !reach.probing;
+            if due {
+                reach.probed = Some(slot);
+                reach.probing = true;
+            }
             due
         };
         if probe {
@@ -203,9 +210,12 @@ impl<S: RawChunks> SwarmState<S> {
                 newest = Some(ready);
             }
         }
-        let (Some(found), Ok(mut reach)) = (newest, self.0.reach.lock()) else { return };
-        if reach.ready.as_ref().is_none_or(|r| found.block > r.block) {
-            reach.ready = Some(found);
+        let Ok(mut reach) = self.0.reach.lock() else { return };
+        reach.probing = false;
+        if let Some(found) = newest {
+            if reach.ready.as_ref().is_none_or(|r| found.block > r.block) {
+                reach.ready = Some(found);
+            }
         }
     }
 
@@ -303,7 +313,15 @@ impl<S: RawChunks> SwarmState<S> {
         let deadline = Instant::now() + BUDGET;
         let mut read = VersionRead::new(self.0.slots.chain, root, key);
         let mut waved = false;
+        let mut fed = Vec::new();
         loop {
+            // Also with every record held: a read is run again for each record fed, which
+            // is work, and it gives way to other tasks and ends at its deadline like a
+            // read that waits.
+            tokio::task::yield_now().await;
+            if Instant::now() >= deadline {
+                return None;
+            }
             let id = match read.next() {
                 Ok(Need::Done(account)) => return Some(account),
                 Ok(Need::Record(id)) => id,
@@ -319,17 +337,18 @@ impl<S: RawChunks> SwarmState<S> {
             };
             if let Err(e) = read.feed(id, payload) {
                 // The record alone was refused, or the step ended (the root did not come
-                // out, so one of its records is wrong and it cannot say which): either way
-                // nothing of this read is kept for the next one to trip over.
+                // out, so one of the records fed is wrong and it cannot say which): either
+                // way nothing of it is kept for the next read to trip over.
                 self.forget(&id);
                 if read_over(&e) {
-                    for id in read.wave() {
-                        self.forget(&id);
+                    for id in &fed {
+                        self.forget(id);
                     }
                 }
                 tracing::debug!(error = %format!("{e:#}"), "state1: a read was refused");
                 return None;
             }
+            fed.push(id);
             if !waved && read.version().is_some() {
                 // The version record is in: everything the read asks for whatever the
                 // records hold, at once.
@@ -441,23 +460,38 @@ pub fn install(reader: &Arc<myotis_net::el::reader::ElReader>, rt: &tokio::runti
     tracing::info!("state1: accounts are read from Swarm first (MYOTIS_SWARM_STATE)");
     let (state, alive, dir) = (state.clone(), Arc::downgrade(reader), dir.map(std::path::Path::to_path_buf));
     rt.spawn(async move {
-        while alive.strong_count() > 0 {
+        // Until the reader is torn down or gone. A pause or stop stops the node right
+        // after it tells the reader (`host.rs`), and others may hold the reader a little
+        // longer: the keeper must not start a node for them.
+        let running = || alive.upgrade().is_some_and(|reader| !reader.is_stopping());
+        while running() {
             if !crate::swarmnode::tor_on() {
-                state.keep(dir.as_deref()).await;
+                state.keep(dir.as_deref(), &running).await;
             }
             tokio::time::sleep(KEEPER_TICK).await;
         }
+        // The state reader no longer wants the node: it stops if the history does not
+        // either. (A second mainnet handle's install says it is wanted again.)
+        crate::swarmnode::set_wanted(crate::swarmnode::Reader::State, false);
     });
 }
 
 impl SwarmState<EngineNode> {
     /// One round of the keeper: a node that runs, and a catalog that is up to date.
-    async fn keep(&self, dir: Option<&std::path::Path>) {
+    async fn keep(&self, dir: Option<&std::path::Path>, running: &(dyn Fn() -> bool + Sync)) {
+        // A local Swarm network holds none of the datasets: no node is started for it.
+        if crate::swarmnode::network() != crate::swarmnode::Network::Mainnet {
+            return;
+        }
         if crate::swarmnode::current().is_none() {
             // Starting a node builds its runtime: not on an async worker.
             let started = tokio::task::spawn_blocking(|| crate::swarmnode::node().map(|_| ())).await;
             if let Ok(Err(e)) = started {
                 tracing::debug!(error = ?e, "state1: the Swarm node did not start");
+            }
+            // The chain was paused while the node started: no node outlives it.
+            if !running() {
+                crate::swarmnode::stop();
             }
             return;
         }
@@ -475,8 +509,11 @@ impl SwarmState<EngineNode> {
                 tracing::warn!(error = %e, "state1: the catalogs read could not be saved");
             }
         }
+        // Merged, never swapped in: another keeper's read may have gone further meanwhile,
+        // and the engine never goes back behind the newest update it has seen.
         if let Ok(mut held) = self.0.catalogs.lock() {
-            *held = catalogs;
+            let both: Vec<_> = held.kept().chain(catalogs.kept()).map(|(owner, kept)| (*owner, kept.clone())).collect();
+            *held = Catalogs::new(held.source().clone(), both);
         }
     }
 }
