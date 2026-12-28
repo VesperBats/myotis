@@ -3,8 +3,8 @@
 Status: in the Rust engine, off by default. On with `myotis-rpcd --early-head`,
 or `MYOTIS_EARLY_HEAD=on` in the environment of any host on the Rust engine
 (desktop, daemon). Not on mobile: it costs bandwidth and CPU a phone
-should not spend. Pre-Gloas networks only (mainnet, Gnosis, Chiado today);
-Sepolia, past its Gloas fork, does not run it.
+should not spend. Pre-Gloas networks only (Gnosis and Chiado; mainnet
+until its Gloas fork on 2027-01-26); Sepolia, past its Gloas fork, does not run it.
 
 ## What it is
 

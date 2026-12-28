@@ -103,7 +103,10 @@ public record NetworkConfig(
             Bytes32.fromHexString("d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"),
             Bytes32.fromHexString("d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"), // genesis (honest)
             new byte[]{(byte) 0x07, (byte) 0xc9, (byte) 0x46, (byte) 0x2e}, // post-BPO2 (Fusaka)
-            0L,
+            // forkNext: Amsterdam (Glamsterdam's EL half), 2027-01-26 14:40:23 UTC
+            // (eth-clients/mainnet#20). Announced until then; afterwards the fork id is
+            // successor(0x07c9462e, it) = 0xb58019c7 — see forkIdAt.
+            1_800_974_423L,
             // discv4 bootnodes = go-ethereum params/bootnodes.go MainnetBootnodes
             // (labels and order are geth's), re-synced 2026-10-04 after
             // ethereum/go-ethereum#35682 put five EF NodeOps nodes ahead of the
@@ -127,12 +130,14 @@ public record NetworkConfig(
             // genesis_validators_root (mainnet)
             Bytes.fromHexString("4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95").toArrayUnsafe(),
             // @checkpoint:mainnet:begin — managed by `./gradlew refreshCheckpoint`
-            // trusted checkpoint: recent finalized mainnet block root (slot 15737664, 2026-11-26, period 1921)
-            Bytes.fromHexString("bb2b802050c9c4c84ad08ef33dce8b9d5f109ed6633f5043f12161d7eb27ae98").toArrayUnsafe(),
-            15737664L, // checkpoint slot (epoch = slot/32). Must stay in sync with the root above.
+            // trusted checkpoint: recent finalized mainnet block root (slot 15967616, 2026-12-28, period 1949)
+            Bytes.fromHexString("f191105019f939a3a6f7edb0ca0d30adb06c8cc1901dd2c06a8bc43c5f493220").toArrayUnsafe(),
+            15967616L, // checkpoint slot (epoch = slot/32). Must stay in sync with the root above.
             // @checkpoint:mainnet:end
             // Fork schedule — consensus-specs configs/mainnet.yaml *_FORK_EPOCH /
-            // *_FORK_VERSION. Fulu activated at epoch 411392 = slot 13164544 (2025-12-03).
+            // *_FORK_VERSION. Fulu activated at epoch 411392 = slot 13164544 (2025-12-03);
+            // Gloas (Glamsterdam's CL half) activates at epoch 505600 = slot 16179200,
+            // 2027-01-26 14:40:23 UTC, pinned ahead of activation.
             ForkSchedule.of(32,
                     ForkSchedule.fork(0, 0x00000000),      // phase0 (genesis)
                     ForkSchedule.fork(74240, 0x01000000),  // altair
@@ -140,8 +145,9 @@ public record NetworkConfig(
                     ForkSchedule.fork(194048, 0x03000000), // capella
                     ForkSchedule.fork(269568, 0x04000000), // deneb
                     ForkSchedule.fork(364032, 0x05000000), // electra
-                    ForkSchedule.fork(411392, 0x06000000)  // fulu
-            ),
+                    ForkSchedule.fork(411392, 0x06000000), // fulu
+                    ForkSchedule.fork(505600, 0x07000000)  // gloas
+            ).withGloasEpoch(505600),
             // EIP-7892 BLOB_SCHEDULE — latest active entry on mainnet.
             // BPO2 (Fusaka) at epoch 419072, MAX_BLOBS_PER_BLOCK=21, 2026-01-07.
             // Feeds into compute_fork_digest (XOR of base_digest with sha256 of
@@ -297,9 +303,9 @@ public record NetworkConfig(
             // genesis_validators_root (sepolia)
             Bytes.fromHexString("d8ea171f3c94aea21ebc42a1ed61052acf3f9209c00e4efbaaddac09ed9b8078").toArrayUnsafe(),
             // @checkpoint:sepolia:begin — managed by `./gradlew refreshCheckpoint`
-            // trusted checkpoint: recent finalized sepolia block root (slot 11661888, 2026-11-26, period 1423)
-            Bytes.fromHexString("1d3f31f9668c0ded142d10d90e33d9e1b17d3e4f1f735d9f021bc77e6ad54b46").toArrayUnsafe(),
-            11661888L, // checkpoint slot (epoch = slot/32). Must stay in sync with the root above.
+            // trusted checkpoint: recent finalized sepolia block root (slot 11891904, 2026-12-28, period 1451)
+            Bytes.fromHexString("8262101f0fb694167a3803064edf272f9313063b08111757e0b9561b945bed74").toArrayUnsafe(),
+            11891904L, // checkpoint slot (epoch = slot/32). Must stay in sync with the root above.
             // @checkpoint:sepolia:end
             // Fork schedule — eth-clients/sepolia metadata/config.yaml *_FORK_EPOCH /
             // *_FORK_VERSION. Fulu (0x90000075) activated at epoch 272640 (2025-10-14);
@@ -537,9 +543,9 @@ public record NetworkConfig(
             // genesis_validators_root (Gnosis Beacon Chain)
             Bytes.fromHexString("f5dcb5564e829aab27264b9becd5dfaa017085611224cb3036f573368dbb9d47").toArrayUnsafe(),
             // @checkpoint:gnosis:begin — managed by `./gradlew refreshCheckpoint`
-            // trusted checkpoint: recent finalized gnosis block root (slot 31336704, 2026-11-26, period 3825)
-            Bytes.fromHexString("fec8e1e8f4855485416b2592097801b71a04373dd87fa11ee5cb49ea031ccf15").toArrayUnsafe(),
-            31336704L, // checkpoint slot (epoch = slot/16). Must stay in sync with the root above.
+            // trusted checkpoint: recent finalized gnosis block root (slot 31888704, 2026-12-28, period 3892)
+            Bytes.fromHexString("7779cfcac8a13378f95c717f5b63e1eba335de52062ed7d9dc0823ae844f037c").toArrayUnsafe(),
+            31888704L, // checkpoint slot (epoch = slot/16). Must stay in sync with the root above.
             // @checkpoint:gnosis:end
             // Fork schedule — gnosischain/configs mainnet/config.yaml *_FORK_EPOCH /
             // *_FORK_VERSION, on 16-slot epochs. Fulu (0x06000064) active since epoch
@@ -673,9 +679,9 @@ public record NetworkConfig(
             // genesis_validators_root (Chiado beacon chain)
             Bytes.fromHexString("9d642dac73058fbf39c0ae41ab1e34e4d889043cb199851ded7095bc99eb4c1e").toArrayUnsafe(),
             // @checkpoint:chiado:begin — managed by `./gradlew refreshCheckpoint`
-            // trusted checkpoint: recent finalized chiado block root (slot 26056176, 2026-11-26, period 3180)
-            Bytes.fromHexString("1e547491c1b4e20474d0d98e71b8a469e4fbbef562f3aa148c183c3fe6c92285").toArrayUnsafe(),
-            26056176L, // checkpoint slot (epoch = slot/16). Must stay in sync with the root above.
+            // trusted checkpoint: pinned chiado block root (slot 26608368, 2026-12-28, period 3248)
+            Bytes.fromHexString("49e13a863b79d6e60f8a8099029b6482c9a65c8def3a090a19b20bcda5e42fec").toArrayUnsafe(),
+            26608368L, // checkpoint slot (epoch = slot/16). Must stay in sync with the root above.
             // @checkpoint:chiado:end
             // Fork schedule — gnosischain/configs chiado/config.yaml *_FORK_EPOCH /
             // *_FORK_VERSION, on 16-slot epochs (the live beacon API serves the same

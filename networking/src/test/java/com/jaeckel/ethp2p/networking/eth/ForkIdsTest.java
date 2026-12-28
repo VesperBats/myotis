@@ -93,10 +93,15 @@ class ForkIdsTest {
         assertEquals(new ForkIds.ForkId(0x268956b6, SEPOLIA_GLAMSTERDAM), sepolia.forkIdAt(SEPOLIA_GLAMSTERDAM - 1));
         assertEquals(new ForkIds.ForkId(SEPOLIA_GLAMSTERDAM_FORK_ID, 0), sepolia.forkIdAt(SEPOLIA_GLAMSTERDAM));
         assertArrayEquals(new byte[]{0x6c, 0x1d, (byte) 0x94, 0x23}, sepolia.forkIdAt(SEPOLIA_GLAMSTERDAM).hashBytes());
+        // Mainnet: geth v1.17.12's fork-id test has the same hash on both sides.
+        NetworkConfig mainnet = NetworkConfig.MAINNET;
+        long amsterdam = 1_800_974_423L; // 2027-01-26 14:40:23 UTC, eth-clients/mainnet#20
+        assertEquals(amsterdam, mainnet.forkNext());
+        assertEquals(new ForkIds.ForkId(0x07c9462e, amsterdam), mainnet.forkIdAt(amsterdam - 1));
+        assertEquals(new ForkIds.ForkId(0xb58019c7, 0), mainnet.forkIdAt(amsterdam));
         // No known fork: the pin, forever. A block-number next never switches.
-        for (NetworkConfig c : List.of(NetworkConfig.MAINNET, NetworkConfig.GNOSIS)) {
-            assertEquals(new ForkIds.ForkId(ForkIds.toInt(c.forkIdHash()), 0), c.forkIdAt(Long.MAX_VALUE), c.name());
-        }
+        NetworkConfig gnosis = NetworkConfig.GNOSIS;
+        assertEquals(new ForkIds.ForkId(ForkIds.toInt(gnosis.forkIdHash()), 0), gnosis.forkIdAt(Long.MAX_VALUE));
         assertEquals(new ForkIds.ForkId(0x07c9462e, 1_150_000),
                 ForkIds.effective(0x07c9462e, 1_150_000, Long.MAX_VALUE));
     }

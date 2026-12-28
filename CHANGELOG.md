@@ -19,8 +19,36 @@ its trust anchors and release checks.
 
 ## [Unreleased]
 
+## [0.1.26] - 2026-12-28
+
+Update before 2027-01-26: from that day on, earlier releases no longer follow
+Ethereum mainnet (see the first entry).
+
 ### Added
 
+- Ethereum mainnet's Glamsterdam fork, scheduled for 2027-01-26 14:40:23 UTC
+  (epoch 505600; Gloas on the consensus layer, Amsterdam on the execution
+  layer), as Sepolia's has been since 0.1.13. The Rust and the Java engine
+  carry its schedule: the Gloas light client from that epoch on, and the
+  execution-layer fork id that announces Amsterdam beforehand and becomes
+  `0xb58019c7` at the fork. The Rust engine's EVM runs Amsterdam blocks. A
+  release before this one cannot read the light-client data mainnet serves
+  after the fork and loses its execution peers there, so it stops verifying
+  mainnet. Two limits remain on mainnet from the fork on:
+  - **Java engine:** it follows the chain, but `eth_call` and
+    `eth_estimateGas` on an Amsterdam block are refused (`-32602`), as on
+    Sepolia: its Besu cannot price the fork. The apps use the Rust engine by
+    default.
+  - **Go engine** (desktop, chosen explicitly): it has no Gloas light client
+    and stops verifying mainnet at the fork. Its fork id follows the fork.
+- The early head, off by default (#959): a desktop or daemon host on the Rust
+  engine can verify the newest block seconds into its slot, from the sync
+  committee's gossiped signatures, instead of waiting for the next block. On
+  with `myotis-rpcd --early-head` or `MYOTIS_EARLY_HEAD=on`. The status JSON
+  gains an `earlyHead` object (`null` when off), and `eth_getProof` may answer
+  at an early head once two thirds of the committee have signed it. Not on
+  mobile, and not on a network past its Gloas fork (Sepolia now, mainnet from
+  2027-01-26).
 - EIP-1459 DNS discovery on every platform (#809). The engine walks the ENR
   trees through the host's own DNS TXT lookup — `DnsResolver.rawQuery` on
   Android, `DNSServiceQueryRecord` on iOS — so Private DNS, VPN DNS and
@@ -52,6 +80,13 @@ its trust anchors and release checks.
 
 ### Changed
 
+- Trust anchors: the embedded checkpoints of mainnet, Gnosis, Sepolia and
+  Chiado moved to 2026-12-28 (mainnet slot 15,967,616, Gnosis slot 31,888,704,
+  Sepolia slot 11,891,904, Chiado slot 26,608,368) in the Java and Rust
+  engines, and mainnet's in the Go engine too. The mainnet checkpoint table extends to
+  block 26,726,488, cross-checked against a second node. The mainnet
+  bootnodes, devp2p's and Swarm's, were compared with their sources and are
+  unchanged.
 - Engine ABI 64 (0.1.25 shipped 62): the host's TXT lookup
   (`set_dns_txt_lookup`, and `myotis_set_dns_txt_lookup` with its release
   callback — a replaced lookup's `user_data` may be freed only once the engine
@@ -98,15 +133,16 @@ its trust anchors and release checks.
   engine. The fee follows from the verified header's `excessBlobGas`, as
   `eth_blobBaseFee` computes it; where it is not known, the call is refused
   (`-32602`). `eth_simulateV1` still needs the `blobBaseFee` override.
+- Address history: a read in the first seconds after start no longer shows
+  gaps only because the embedded Swarm node had no peers yet. Such a slice is
+  read again, up to three times within the page's time limit; a timeout or a
+  missing chunk is still a gap at once (#962).
 
 ### Security
 
 - ruint, the big-integer library of the Rust engine's EVM, moves to 1.20.0, which
   fixes RUSTSEC-2026-0220 (wrong results of some shifts). No use in the engine
   was found that the fault reaches (#988).
-
-### Security
-
 - hickory-resolver 0.26.4, for its security release: unbounded memory
   allocation when parsing a question section, a UDP client that stops
   listening for the answer after a malformed message, and DNSSEC validation
@@ -895,7 +931,8 @@ MetaMask; ENS with CCIP-Read; mainnet and Gnosis Chain; the Android app, the
 shared Compose Multiplatform UI and the macOS dmg; and `:myotis-api`, the
 engine contract (#1 to #123).
 
-[Unreleased]: https://github.com/biafra23/myotis/compare/v0.1.25...HEAD
+[Unreleased]: https://github.com/biafra23/myotis/compare/v0.1.26...HEAD
+[0.1.26]: https://github.com/biafra23/myotis/compare/v0.1.25...v0.1.26
 [0.1.25]: https://github.com/biafra23/myotis/compare/v0.1.24...v0.1.25
 [0.1.24]: https://github.com/biafra23/myotis/compare/v0.1.23...v0.1.24
 [0.1.23]: https://github.com/biafra23/myotis/compare/v0.1.22...v0.1.23

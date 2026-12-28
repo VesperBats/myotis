@@ -319,13 +319,17 @@ mod tests {
         assert_eq!(f.verdict(None, now), Verdict::Unknown);
         assert_eq!(f.verdict(Some(b"\x01"), now), Verdict::Unknown);
         // No pinned next: the pin alone.
-        let m = ForkFilter::for_chain(forkid::MAINNET_FORK_ID_HASH, 0);
-        assert_eq!(m.accepted(), &[forkid::MAINNET_FORK_ID_HASH]);
+        let g = ForkFilter::for_chain(forkid::GNOSIS_FORK_ID_HASH, 0);
+        assert_eq!(g.accepted(), &[forkid::GNOSIS_FORK_ID_HASH]);
+        // Mainnet pins Amsterdam: the pin and geth's post-fork id.
+        let m = ForkFilter::for_chain(forkid::MAINNET_FORK_ID_HASH, forkid::MAINNET_FORK_NEXT);
+        assert_eq!(m.accepted(), &[forkid::MAINNET_FORK_ID_HASH, [0xb5, 0x80, 0x19, 0xc7]]);
     }
 
     #[test]
     fn a_plausible_fork_ahead_of_the_pin_is_unknown_not_foreign() {
-        // Mainnet pins no next fork; a fork this build does not know activates
+        // A chain whose build pins no next fork (mainnet's hash and grid stand in
+        // for one); a fork this build does not know activates
         // at an epoch boundary two days from now and every upgraded node then
         // announces its successor hash. Those nodes must stay dialable (#491).
         let pin = forkid::MAINNET_FORK_ID_HASH;

@@ -157,7 +157,7 @@ func verifyMerkleBranch(leaf hash32, branch []hash32, index uint64, root hash32)
 //
 // PRE-WIRED, NOT DEAD: no production call site yet — this build refuses
 // Gloas-shaped updates at DecodeUpdate (types.go's geometry switch;
-// mainnet pins no Gloas epoch), so nothing here receives a padded
+// this engine pins no Gloas epoch), so nothing here receives a padded
 // branch today. It is fuzz-pinned (normalized_fuzz_test.go) so the
 // Gloas increment wires a verifier that is already proven, rather than
 // porting one under deadline.

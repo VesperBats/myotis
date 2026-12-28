@@ -10,7 +10,7 @@ package io.myotis.jsonrpc
  *
  * The schedules are the clients' own: go-ethereum's `params/chainspecs` for
  * mainnet and Sepolia (a fork without an entry keeps the previous fork's —
- * Osaka keeps Prague's, Sepolia's Amsterdam keeps BPO2's), Nethermind's
+ * Osaka keeps Prague's, Amsterdam keeps BPO2's), Nethermind's
  * `gnosis.json` for Gnosis, whose one entry since Cancun carries its own
  * fraction and a 1 gwei minimum, and `chiado.json` for Chiado, which uses the same. Cross-checked against full nodes'
  * `eth_feeHistory` `baseFeePerBlobGas` in every era (`BlobFeesTest`).
@@ -27,7 +27,7 @@ internal object BlobFees {
     private class Schedule(val minBaseFee: Long, val eras: List<Era>)
 
     private val SCHEDULES: Map<Long, Schedule> = mapOf(
-        // Mainnet: Cancun, Prague (Osaka keeps it), BPO1, BPO2.
+        // Mainnet: Cancun, Prague (Osaka keeps it), BPO1, BPO2 (Amsterdam keeps it).
         1L to Schedule(1, listOf(
             Era(1_710_338_135, 3_338_477),
             Era(1_746_612_311, 5_007_716),

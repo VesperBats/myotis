@@ -53,7 +53,7 @@ async fn pool_dials_from_discovery_and_serves_a_verified_account() {
         network_id: 1,
         genesis_hash: genesis,
         fork_id_hash: MAINNET_FORK_ID,
-        fork_next: 0,
+        fork_next: myotis_core::forkid::MAINNET_FORK_NEXT,
         head_hash: genesis,
         head_number: 0,
         listen_port: 30303,
