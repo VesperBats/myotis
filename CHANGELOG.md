@@ -91,6 +91,27 @@ its trust anchors and release checks.
   that neither ENSv2's registries nor v1 hold reads as nothing on chain
   instead of the refusal. Names registered in ENSv2 stay refused until the
   engine reads ENSv2's registries (#937, #671).
+- `eth_call` and `eth_estimateGas`, and on the Rust engine
+  `eth_createAccessList` and `debug_traceCall`, answer a contract that reads
+  the blob base fee (`BLOBBASEFEE`) with the block's own fee (#982). They
+  answered with a made-up one before: 1 wei on the Rust engine, 0 on the Java
+  engine. The fee follows from the verified header's `excessBlobGas`, as
+  `eth_blobBaseFee` computes it; where it is not known, the call is refused
+  (`-32602`). `eth_simulateV1` still needs the `blobBaseFee` override.
+
+### Security
+
+- ruint, the big-integer library of the Rust engine's EVM, moves to 1.20.0, which
+  fixes RUSTSEC-2026-0220 (wrong results of some shifts). No use in the engine
+  was found that the fault reaches (#988).
+
+### Security
+
+- hickory-resolver 0.26.4, for its security release: unbounded memory
+  allocation when parsing a question section, a UDP client that stops
+  listening for the answer after a malformed message, and DNSSEC validation
+  and cache fixes. It is used by the EIP-1459 DNS walk on desktop, the daemon,
+  `myotis-rpcd` and the Node addon, not on Android or iOS (#965).
 
 ## [0.1.25] - 2026-11-26
 

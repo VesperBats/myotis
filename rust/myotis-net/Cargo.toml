@@ -51,6 +51,9 @@ discv5 = "=0.11.0"
 # in the lock via enr — no new download.
 alloy-rlp = "=0.3.17"
 snap = "=1.1.2"
+# The eth2 gossip message id (`reqresp::eth2_message_id`). The version
+# myotis-consensus already links — no new crate.
+sha2 = "0.10"
 # HTTPS for the one non-p2p source the engine reads (src/https.rs): the
 # checkpointz finalized roots a user may ask for at a STALE_ANCHOR park
 # (src/checkpointz.rs). rustls
@@ -134,8 +137,10 @@ getrandom = "=0.4.3"
 # `ndk-context`, stay out of the Android and iOS graph entirely.
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 # The EIP-1459 DNS tree walk (#539, part 3): TXT lookups over the system
-# resolver. 0.26.3 for the 0.26.2 security release (DNS response parsing,
-# UDP spoofing and resource-exhaustion fixes). The only hickory this crate
+# resolver. 0.26.4 for its security fixes (unbounded allocation parsing a
+# question section, a UDP client that stops listening after a malformed
+# response, DNSSEC and cache fixes), on top of 0.26.2's (DNS response parsing,
+# UDP spoofing and resource exhaustion). The only hickory this crate
 # builds: libp2p goes without its `dns` feature here (see above), and so does
 # the Swarm reader (vendored ant-p2p without its `dnsaddr` feature, a patch:
 # rust/vendor/ant/VENDORED.md). 0.25.2 and libp2p-dns still appear in the
@@ -143,7 +148,7 @@ getrandom = "=0.4.3"
 # on; `cargo tree -p myotis-engine --features swarm --target all -i
 # hickory-proto@0.25.2` prints nothing, so a lockfile-based alert for it is
 # code that is not used.
-hickory-resolver = { version = "=0.26.3", default-features = false, features = ["system-config", "tokio"] }
+hickory-resolver = { version = "=0.26.4", default-features = false, features = ["system-config", "tokio"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 arti-client = { version = "0.48", default-features = false, features = ["tokio", "native-tls"], optional = true }
@@ -174,6 +179,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # read HEDGING on the paused clock, so the timing invariants are asserted
 # exactly and instantly instead of by sleeping in real time.
 tokio = { version = "=1.54.1", features = ["test-util", "macros", "rt-multi-thread", "time"] }
+# Signs synthetic sync-committee messages for the early head's end-to-end test
+# (src/early_head.rs). Already in the lock via myotis-bls; `portable` like its.
+blst = { version = "0.3", features = ["portable"] }
 
 [[example]]
 name = "live_sync"

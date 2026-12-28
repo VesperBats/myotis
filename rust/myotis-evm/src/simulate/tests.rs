@@ -110,6 +110,7 @@ fn ctx(chain_id: u64, number: u64, time: u64) -> BlockContext {
         chain_id,
         gas_limit: 60_000_000,
         slot_number: None,
+        excess_blob_gas: None,
     }
 }
 
