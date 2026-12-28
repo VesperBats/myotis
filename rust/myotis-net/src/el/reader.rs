@@ -6604,8 +6604,16 @@ impl ElReader {
     /// peers to serve it. Code is content-addressed: whoever hands the bytes over, they
     /// are the answer only if they hash to the account's verified code hash, so the
     /// verdict stays the account's. The source is asked at the block and root the
-    /// account was verified at; not under Tor, which it does not route through.
+    /// account was verified at, and only if that account is its own answer; not under
+    /// Tor, which it does not route through.
     async fn sourced_code(&self, account: &VerifiedAccount) -> Option<Vec<u8>> {
+        // Only for an account the source itself answered: it then holds the account
+        // proved and reads the code alone. After an account the peers answered (the
+        // source could not, or took its whole budget), it would take a second budget
+        // to prove the account again before any peer is asked for the code.
+        if account.verify_method != Some(crate::el::statesource::VERIFY_SWARM_STATE) {
+            return None;
+        }
         let source = self.state_source.get()?;
         #[cfg(feature = "tor")]
         if crate::el::tor::is_enabled() {
@@ -7339,6 +7347,8 @@ impl ElReader {
         storage_key: [u8; 32],
     ) -> Result<VerifiedStorage, String> {
         let fin = self.finalized_anchor_for(anchor, "a finalized storage read")?;
+        // (A sourced answer is not counted in the shadow-cache statistics below: those
+        // measure what snap round trips a cache would save.)
         if let Some(sourced) = self.sourced_storage(anchor, address, slot, holder, storage_key).await {
             return Ok(sourced);
         }

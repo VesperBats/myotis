@@ -84,8 +84,10 @@ Call sites in `N/reader.rs`: in `get_account_following` after `followed_account`
 of `get_storage_keyed` (`sourced_storage`); in `get_code_pinned` before
 `fetch_bytecode` (`sourced_code`). Account and slot share `source_point`: never under
 Tor, only while the anchor follows the network, a head at most 60 s old. Code is asked
-for at the block and root its account was verified at, whoever verified it, and taken
-only if it hashes to that account's code hash: a code record is found by the hash, so
+for at the block and root its account was verified at, only when that account is the
+source's own answer (after an account the peers answered, the source would spend a
+second budget proving it again), and taken only if it hashes to that account's code
+hash: a code record is found by the hash, so
 the source proves the account again (kept, see below) only to find the version whose
 slices may hold a small code. `get_proof` stays p2p (state1 gives values, not node
 lists).
@@ -144,7 +146,9 @@ state reader off (the catalog names mainnet only).
    shelf for the content-addressed chunks of a long code, and the accounts proved kept
    by `(state root, key)` with their version (256), so that a slot or code read after
    an account read does not prove the account again. One budget covers the account and
-   what is read under it.
+   what is read under it. A slot or code step that is refused also drops the accounts
+   proved under that root and the version record: what such a step uses of it (chunk
+   counts, where the small codes start) no account read checks.
 3. **The EVM's oracle.** `PoolOracle::new(.., state: Option<(Arc<dyn StateSource>,
    u64)>)`, Swarm first in `leaf()`, `fetch_storage`, `fetch_bytecode`, and in
    `prefetch_batch` for all items at once under one budget; `snap_oracle` gets the

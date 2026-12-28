@@ -241,9 +241,9 @@ tied to the beacon chain. The decision logic lives in `rust/myotis-net/src/el/ve
   engine picks the block as for any other read, so `latest` is the same block whoever
   answers, and when Swarm does not have the block or does not answer within two seconds,
   the peers are asked for it as before. The dataset's publisher and its catalog only say
-  where to look. Code is content-addressed whoever serves it: bytes from Swarm are the
-  answer only if they hash to the verified account's code hash, and the result keeps the
-  account's `verifyMethod`. See [swarm-client-part3.md](../ideas/swarm-client-part3.md).
+  where to look. Code is content-addressed whoever serves it: after an account answered
+  from Swarm its code is asked of Swarm too, with two seconds of its own, and the bytes
+  are the answer only if they hash to that account's code hash. See [swarm-client-part3.md](../ideas/swarm-client-part3.md).
 
 When none of these works, the result carries a `failReason` instead (`beaconNotSynced`,
 `peerProofInvalid`, `peerBlockBehindFinalized`, `peerBlockAheadOfAnchor`,

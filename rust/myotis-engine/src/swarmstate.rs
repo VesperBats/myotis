@@ -33,7 +33,7 @@ use myotis_swarm_reader::catalog::{Catalogs, Coverage, Part, View};
 use myotis_swarm_reader::state1::account::Account;
 use myotis_swarm_reader::state1::sproof::{code_needed, has_storage};
 use myotis_swarm_reader::state1::sread::{check_code_chunks, Code};
-use myotis_swarm_reader::state1::step::{CodeRead, Need, SlotRead, VersionRead};
+use myotis_swarm_reader::state1::step::{read_over, CodeRead, Need, SlotRead, VersionRead};
 use myotis_swarm_reader::state1::storage;
 use myotis_swarm_reader::state1::versions::{self, Ready};
 use myotis_swarm_reader::state1::vread::OpenVersion;
@@ -94,7 +94,16 @@ struct Records {
     /// Being fetched now.
     flying: HashSet<B256>,
     /// Not delivered or failed, and until when it is not asked for again.
-    missed: HashMap<B256, Instant>,
+    missed: HashMap<B256, (Instant, Miss)>,
+}
+
+/// Why a record was not read.
+#[derive(Clone, Copy, PartialEq)]
+enum Miss {
+    /// The network does not hold it, as far as the node could tell.
+    NotDelivered,
+    /// The lookup failed, which says nothing about the record.
+    Failed,
 }
 
 #[derive(Default)]
@@ -251,7 +260,7 @@ impl<S: RawChunks> SwarmState<S> {
     fn start(&self, what: What, ids: &[B256]) {
         let Ok(mut records) = self.shelf(what).lock() else { return };
         let now = Instant::now();
-        records.missed.retain(|_, until| now < *until);
+        records.missed.retain(|_, (until, _)| now < *until);
         for id in ids {
             if records.held.contains_key(id) || records.flying.contains(id) || records.missed.contains_key(id) {
                 continue;
@@ -279,8 +288,8 @@ impl<S: RawChunks> SwarmState<S> {
                             if !matches!(e, FetchError::NotDelivered) {
                                 tracing::debug!(error = %e, "state1: a record could not be read");
                             }
-                            let kept = if matches!(e, FetchError::NotDelivered) { MISS_KEPT } else { FAILURE_KEPT };
-                            records.missed.insert(id, Instant::now() + kept);
+                            let (kept, miss) = if matches!(e, FetchError::NotDelivered) { (MISS_KEPT, Miss::NotDelivered) } else { (FAILURE_KEPT, Miss::Failed) };
+                            records.missed.insert(id, (Instant::now() + kept, miss));
                         }
                     }
                 }
@@ -313,7 +322,7 @@ impl<S: RawChunks> SwarmState<S> {
                 if let Some(payload) = records.held.get(&id) {
                     return Some(payload.clone());
                 }
-                if records.missed.get(&id).is_some_and(|until| Instant::now() < *until) {
+                if records.missed.get(&id).is_some_and(|(until, _)| Instant::now() < *until) {
                     return None;
                 }
             }
@@ -334,65 +343,98 @@ impl<S: RawChunks> SwarmState<S> {
         }
     }
 
+    /// Whether record `id` was asked for a moment ago and the network did not deliver it.
+    fn not_delivered(&self, id: &B256) -> bool {
+        self.0.records.lock().is_ok_and(|records| records.missed.get(id).is_some_and(|(until, miss)| *miss == Miss::NotDelivered && Instant::now() < *until))
+    }
+
     /// Runs one of the reader crate's steps to its end over the records of `owner`, by
-    /// `deadline`: what the step says it will ask for is fetched at once, and fed as it
-    /// asks. `None`: a record was not read in time, or the step refused one. Then nothing
-    /// refused is kept for the next read to trip over.
-    async fn drive<R: Step>(&self, owner: Address, read: &mut R, deadline: Instant) -> Option<R::Out> {
+    /// `deadline`: what the step says it will ask for is fetched at once, and handed over
+    /// as it arrives. [`Gone::Late`]: a record was not read in time. [`Gone::Refused`]: the
+    /// step refused what it was given, and none of that is kept for the next read to trip
+    /// over.
+    async fn drive<R: Step>(&self, owner: Address, read: &mut R, deadline: Instant) -> Result<R::Out, Gone> {
         let what = What::Record(owner);
-        // Every record handed to the step, offered or fed.
-        let mut given: HashSet<B256> = HashSet::new();
-        let refused = |this: &Self, given: &HashSet<B256>| {
-            // What the step rebuilt did not come out, or it refused a record: one of those
-            // given is wrong, and with records offered ahead nothing says which. None is
-            // kept for the next read to trip over.
-            for id in given {
-                this.forget(what, id);
-            }
-        };
+        // Every record handed to the step: offered ahead, or fed.
+        let mut offered: HashSet<B256> = HashSet::new();
+        let mut fed: Vec<B256> = Vec::new();
         loop {
             // A run of the step is work: it gives way to other tasks, and ends at its
             // deadline like a read that waits.
             tokio::task::yield_now().await;
             if Instant::now() >= deadline {
-                return None;
+                return Err(Gone::Late);
             }
             // Everything the step is known to ask for: fetched at once, and what is held
             // of it handed over before the step runs, so that it runs once for what is
-            // there and not once for each record.
-            let wave = read.wave();
-            self.start(what, &wave);
-            if let Ok(records) = self.0.records.lock() {
-                for id in &wave {
-                    if let Some(payload) = records.held.get(id).filter(|_| !given.contains(id)) {
-                        read.offer(*id, payload.clone());
-                        given.insert(*id);
+            // there and not once for each record. What was handed over may name more
+            // (the version record names the account's wave, a large contract's first
+            // records the next): again, until nothing new is held.
+            loop {
+                let wave = read.wave();
+                self.start(what, &wave);
+                let mut more = false;
+                if let Ok(records) = self.0.records.lock() {
+                    for id in &wave {
+                        if offered.contains(id) || fed.contains(id) {
+                            continue;
+                        }
+                        if let Some(payload) = records.held.get(id) {
+                            read.offer(*id, payload.clone());
+                            offered.insert(*id);
+                            more = true;
+                        }
                     }
                 }
-            }
-            let id = match read.next() {
-                Ok(Need::Done(out)) => return Some(out),
-                Ok(Need::Record(id)) => id,
-                Err(e) => {
-                    refused(self, &given);
-                    tracing::debug!(error = %format!("{e:#}"), "state1: a read cannot go on");
-                    return None;
+                if !more {
+                    break;
                 }
+            }
+            let refused = |e: &myotis_swarm_reader::anyhow::Error, alone: Option<&B256>, offered: &HashSet<B256>, fed: &[B256]| {
+                tracing::debug!(error = %format!("{e:#}"), "state1: a read was refused");
+                match alone {
+                    // The record fed was refused for itself, and nothing was handed over
+                    // unchecked: the others stay.
+                    Some(id) if offered.is_empty() && !read_over(e) => self.forget(what, id),
+                    // What the step rebuilt did not come out, or a run refused a record
+                    // offered ahead: one of those given is wrong, and nothing says which.
+                    _ => offered.iter().chain(fed).for_each(|id| self.forget(what, id)),
+                }
+                Gone::Refused
+            };
+            let id = match read.next() {
+                Ok(Need::Done(out)) => return Ok(out),
+                Ok(Need::Record(id)) => id,
+                // The dataset does not have what this read is of: no record is at fault.
+                Err(e) if R::lacking(&e) => return Err(Gone::Late),
+                Err(e) => return Err(refused(&e, None, &offered, &fed)),
             };
             let Some(payload) = self.record(what, id, deadline).await else {
-                if read.skip(id) {
+                // Only a record the network does not hold is given up for another way to
+                // the answer; one that found no permit or came too late may well exist.
+                if self.not_delivered(&id) && read.skip(id) {
                     continue;
                 }
                 tracing::debug!(%id, "state1: a record was not read in time");
-                return None;
+                return Err(Gone::Late);
             };
-            given.insert(id);
+            fed.push(id);
             if let Err(e) = read.feed(id, payload) {
-                refused(self, &given);
-                tracing::debug!(error = %format!("{e:#}"), "state1: a read was refused");
-                return None;
+                return Err(refused(&e, Some(&id), &offered, &fed));
             }
         }
+    }
+
+    /// Forgets the accounts proved under `root`, and the version record they were proved
+    /// with: a slot or code read from that version was refused, and what such
+    /// a read uses of the version record (its chunk counts, where its small codes start)
+    /// no account read checks. The next read starts from the version record anew.
+    fn disprove(&self, accounts: Address, root: &B256) {
+        if let Ok(mut proved) = self.0.proved.lock() {
+            // Every account proved with that version record, not this one alone.
+            proved.retain(|(r, _), _| r != root);
+        }
+        self.forget(What::Record(accounts), &versions::id::version(self.0.slots.chain, root));
     }
 
     /// The account with key hash `key` under `root`, the state root of block `n`, proved,
@@ -416,7 +458,7 @@ impl<S: RawChunks> SwarmState<S> {
             return Some(done.clone());
         }
         let mut read = VersionRead::new(self.0.slots.chain, root, key);
-        let account = self.drive(owner, &mut read, deadline).await?;
+        let account = self.drive(owner, &mut read, deadline).await.ok()?;
         let version = read.version()?;
         if let Ok(mut proved) = self.0.proved.lock() {
             if proved.len() >= PROVED {
@@ -450,8 +492,15 @@ impl<S: RawChunks> SwarmState<S> {
         }
         let owner = self.place(n, Part::Storage)?;
         let mut read = SlotRead::at_version(version, key, held, position);
-        let value = self.drive(owner, &mut read, deadline).await?;
-        Some((account, value))
+        match self.drive(owner, &mut read, deadline).await {
+            Ok(value) => Some((account, value)),
+            Err(gone) => {
+                if gone == Gone::Refused {
+                    self.disprove(self.place(n, Part::Accounts)?, &root);
+                }
+                None
+            }
+        }
     }
 
     /// The code of the account with key hash `key` in that state (empty: none, or no such
@@ -464,7 +513,16 @@ impl<S: RawChunks> SwarmState<S> {
         let Some(code_hash) = code_needed(&account) else { return Some(Vec::new()) };
         let owner = self.place(n, Part::Code)?;
         let mut read = CodeRead::at_version(version, account);
-        match self.drive(owner, &mut read, deadline).await? {
+        let code = match self.drive(owner, &mut read, deadline).await {
+            Ok(code) => code,
+            Err(gone) => {
+                if gone == Gone::Refused {
+                    self.disprove(self.place(n, Part::Accounts)?, &root);
+                }
+                return None;
+            }
+        };
+        match code {
             Code::Empty => Some(Vec::new()),
             Code::Inline(code) => Some(code),
             Code::Chunks { length, chunks } => {
@@ -491,6 +549,15 @@ impl<S: RawChunks> SwarmState<S> {
     }
 }
 
+/// How a read ended without its answer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Gone {
+    /// Not in time, or the dataset does not have it.
+    Late,
+    /// The step refused what it was given.
+    Refused,
+}
+
 /// What a fetch is of: a record of the dataset, a single-owner chunk of its owner found by
 /// its identifier, or a content-addressed chunk found by its address.
 #[derive(Clone, Copy)]
@@ -511,6 +578,10 @@ trait Step {
     /// Gives up record `id`, which the read asked for and did not get: whether it goes on
     /// without it.
     fn skip(&mut self, _id: B256) -> bool {
+        false
+    }
+    /// Whether `e` says the dataset lacks what the read is of, with no record at fault.
+    fn lacking(_e: &myotis_swarm_reader::anyhow::Error) -> bool {
         false
     }
 }
@@ -544,6 +615,10 @@ impl Step for SlotRead {
     }
     fn offer(&mut self, id: B256, payload: Vec<u8>) {
         SlotRead::offer(self, id, payload)
+    }
+    /// A version that publishes no storage.
+    fn lacking(e: &myotis_swarm_reader::anyhow::Error) -> bool {
+        e.is::<myotis_swarm_reader::state1::svread::NoStorage>()
     }
 }
 
