@@ -661,11 +661,11 @@ impl ChainConfig {
             // `./gradlew refreshCheckpoint` rewrites both from one fetch, and
             // `java_and_rust_checkpoints_agree` fails if they ever diverge.
             // @checkpoint:chiado:begin — managed by `./gradlew refreshCheckpoint`
-            // trusted checkpoint: recent finalized chiado block root (slot 26608127, 2026-12-28, period 3248)
+            // trusted checkpoint: pinned chiado block root (slot 26608368, 2026-12-28, period 3248)
             checkpoint_root: hex32(
-                "086c5226280e4aa9c63291566122822dab148eb85489835c0abf4b0596346c9d",
+                "49e13a863b79d6e60f8a8099029b6482c9a65c8def3a090a19b20bcda5e42fec",
             ),
-            checkpoint_slot: 26_608_127,
+            checkpoint_slot: 26_608_368,
             // @checkpoint:chiado:end
             static_peers: CHIADO_STATIC_PEERS.iter().map(|s| s.to_string()).collect(),
             bootstrap_enrs: CHIADO_BOOTSTRAP_ENRS.iter().map(|s| s.to_string()).collect(),
@@ -5518,10 +5518,10 @@ mod tests {
         assert_eq!(c.fork_schedule.version_for_signature_slot(21_651_456), [0x05, 0, 0, 0x6f]);
         assert_eq!(c.fork_schedule.version_for_signature_slot(21_651_457), [0x06, 0, 0, 0x6f]);
         // @checkpoint:chiado:test:begin — managed by `./gradlew refreshCheckpoint`
-        assert_eq!(c.checkpoint_slot, 26_608_127);
+        assert_eq!(c.checkpoint_slot, 26_608_368);
         assert_eq!(
             hex_str(&c.checkpoint_root),
-            "086c5226280e4aa9c63291566122822dab148eb85489835c0abf4b0596346c9d"
+            "49e13a863b79d6e60f8a8099029b6482c9a65c8def3a090a19b20bcda5e42fec"
         );
         // @checkpoint:chiado:test:end
         assert_eq!(

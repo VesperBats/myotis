@@ -42,7 +42,7 @@ The Ethereum beacon chain designates a randomly selected subset of 512 validator
 
 ### What We Extract
 
-From the verified beacon block header, we obtain the `ExecutionPayloadHeader` via a Merkle proof against the beacon block's `body_root` (generalized index 25, depth 4 — `EXECUTION_PAYLOAD_GINDEX` in `rust/myotis-consensus/src/spec.rs` and the Java `BeaconChainSpec`). From Gloas on (on Sepolia since epoch 353,024; mainnet and Gnosis have no date yet) the block body carries a payload bid instead, so the header proves only an execution block hash (gindex 2856), and the number and state root come from the EL header fetched by that hash and checked against it ([glamsterdam-plan.md](../design-history/glamsterdam-plan.md)). This gives us:
+From the verified beacon block header, we obtain the `ExecutionPayloadHeader` via a Merkle proof against the beacon block's `body_root` (generalized index 25, depth 4 — `EXECUTION_PAYLOAD_GINDEX` in `rust/myotis-consensus/src/spec.rs` and the Java `BeaconChainSpec`). From Gloas on (on Sepolia since epoch 353,024; on mainnet from epoch 505,600, 2027-01-26; Gnosis has no date yet) the block body carries a payload bid instead, so the header proves only an execution block hash (gindex 2856), and the number and state root come from the EL header fetched by that hash and checked against it ([glamsterdam-plan.md](../design-history/glamsterdam-plan.md)). This gives us:
 
 - `stateRoot` — commitment to the entire Ethereum state at this block
 - `blockHash` — the execution block hash

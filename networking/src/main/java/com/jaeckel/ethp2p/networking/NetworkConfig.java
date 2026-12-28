@@ -679,9 +679,9 @@ public record NetworkConfig(
             // genesis_validators_root (Chiado beacon chain)
             Bytes.fromHexString("9d642dac73058fbf39c0ae41ab1e34e4d889043cb199851ded7095bc99eb4c1e").toArrayUnsafe(),
             // @checkpoint:chiado:begin — managed by `./gradlew refreshCheckpoint`
-            // trusted checkpoint: recent finalized chiado block root (slot 26608127, 2026-12-28, period 3248)
-            Bytes.fromHexString("086c5226280e4aa9c63291566122822dab148eb85489835c0abf4b0596346c9d").toArrayUnsafe(),
-            26608127L, // checkpoint slot (epoch = slot/16). Must stay in sync with the root above.
+            // trusted checkpoint: pinned chiado block root (slot 26608368, 2026-12-28, period 3248)
+            Bytes.fromHexString("49e13a863b79d6e60f8a8099029b6482c9a65c8def3a090a19b20bcda5e42fec").toArrayUnsafe(),
+            26608368L, // checkpoint slot (epoch = slot/16). Must stay in sync with the root above.
             // @checkpoint:chiado:end
             // Fork schedule — gnosischain/configs chiado/config.yaml *_FORK_EPOCH /
             // *_FORK_VERSION, on 16-slot epochs (the live beacon API serves the same

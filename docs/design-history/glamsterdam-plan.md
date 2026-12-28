@@ -626,5 +626,5 @@ Suggested order: **A.1–A.3 + B.0 now** (A is shippable independently and its
 config schema feeds B); B.1→B.2 against spec vectors while Platåberget is the
 live bench; B.4's Android 26.4 rebase in parallel; Sepolia fork day runs A in
 anger and starts B's real-network soak; mainnet config refresh + B shipped
-before mainnet's activation (date TBD — see Schedule; the earlier ~Nov 4
-target predates Sepolia's two-week slip).
+before mainnet's activation (2027-01-26 — see Schedule; the mainnet config
+shipped in v0.1.26).
