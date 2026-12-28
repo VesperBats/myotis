@@ -23,7 +23,6 @@ mod swarmfetch;
 #[cfg(feature = "swarm")]
 #[allow(dead_code)] // its first reader is state1 (docs/ideas/swarm-client-plan.md, part 3)
 mod swarmcatalog;
-#[cfg(feature = "swarm")]
 mod swarmnode;
 pub mod capi;
 pub mod catalog;

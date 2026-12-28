@@ -241,7 +241,7 @@ pub fn set_tor_enabled(on: bool) -> bool {
         myotis_net::el::tor::set_enabled(on);
         if on {
             // The Swarm reader does not route through Tor: it stops at the switch.
-            crate::addrhist::tor_switched_on();
+            crate::swarmnode::stop();
         }
         true
     }
@@ -1090,13 +1090,15 @@ fn no_chain_running(engine: &EngineState) -> bool {
 }
 
 /// A running handle paused or stopped: if it was the last one, the Swarm reader's node stops
-/// too (`addrhist::chains_idle`). Its node has its own runtime, connections and timers, which
+/// too (`swarmnode::stop`). Its node has its own runtime, connections and timers, which
 /// the chain's teardown does not reach; left up, it would keep the radio awake on an
 /// idle-slept phone for a feature read once. The next history read (which needs a running
 /// handle) starts it again.
 fn reader_follows_chains(engine: &EngineState) {
     if no_chain_running(engine) {
-        crate::addrhist::chains_idle();
+        // No Swarm connection, ping or timer outlives the chains' networking; the next
+        // read starts a new node and pays its cold start (about 10 s to the first peer).
+        crate::swarmnode::stop();
     }
 }
 
