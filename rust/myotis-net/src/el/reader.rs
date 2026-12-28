@@ -8475,7 +8475,9 @@ impl ElReader {
             Some(address) => self.pool.snap_peers_for(&address).await,
             None => self.pool.snap_peers().await,
         };
-        if peers.is_empty() {
+        // Without a peer the run still starts where a state source may answer its
+        // reads; what the source cannot answer then fails for want of a peer.
+        if peers.is_empty() && state.is_none() {
             return Err(format!("no snap peer available for {what}"));
         }
         let oracle = PoolOracle::new(

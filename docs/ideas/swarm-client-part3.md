@@ -157,11 +157,15 @@ state reader off (the catalog names mainnet only).
    root), so a run at an older block or a root that moved on uses the peers alone. The
    source is asked first in `leaf()`, `fetch_storage` and `fetch_bytecode` (for an
    account this call read with that code hash; the bytes are hashed in the oracle), and
-   the first of these it cannot answer switches it off for the rest of the call: a call
-   waits for its budget at most once. `prefetch_batch` asks it for every item at once
-   under one two-second budget before the peers' wave, which skips what it answered;
-   a miss there does not switch it off. As built, each item is its own read of the
-   source: they share its records, its version and its accounts proved, not a batched
+   the first of these it cannot answer switches it off for the rest of the call.
+   `prefetch_batch` asks it for every item at once (accounts, their slots, then the
+   codes of the accounts it answered) under one two-second budget before the peers'
+   wave, which skips what it answered; a single miss there does not switch it off, a
+   wave without one answer does. All of a call's waiting for the source, answered or
+   not, is capped at four seconds (`SOURCE_PER_CALL`). An account with a balance over
+   32 bytes is no answer. A run may start without a snap peer when a source is set. As
+   built, each item is its own read of the source: they share its records, its version
+   and its accounts proved, not a batched
    entry. An answer from the source is not counted in the shadow-cache statistics.
 
 ## Tests without a network
