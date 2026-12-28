@@ -20339,8 +20339,11 @@ mod pre_broadcast_tests {
         assert!(offline_reader(None).await.activity_report(0).is_none(), "no head yet: no report");
         let before = offline_reader(Some(AMSTERDAM_TIME - 1)).await.activity_report(99).expect("a head");
         assert!(!before.bals);
-        let at = offline_reader(Some(AMSTERDAM_TIME)).await.activity_report(99).expect("a head");
+        let reader = offline_reader(Some(AMSTERDAM_TIME)).await;
+        let at = reader.activity_report(99).expect("a head");
         assert!(at.bals);
+        // The empty range a host polls for `watching` alone carries the cue too.
+        assert!(reader.activity_report(i64::MAX as u64).expect("a head").bals);
         // The signal answers with nothing watched too: a host reads it before its first push.
         assert!(at.watching.is_empty());
     }
