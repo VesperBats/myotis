@@ -12,6 +12,39 @@ last proof through each verified BAL (*Answering from block access lists*).
 Rust engine only. The Java engine keeps the contract's defaults (`false` and
 `null`).
 
+## The Myotis apps' Watch tab
+
+The desktop and Android apps push their Watch tab's addresses for each running
+network (`io.myotis.ui.ActivityWatchSync`, #685). They do not read the report: the
+Watch tab's checks keep reading every balance at their own interval, and the engine
+answers those reads from the followed state where it can (see *Answering from block
+access lists*). The push makes the engine's list equal to the tab's: it names the
+addresses to `watch`, and to `unwatch` whatever the engine reports watching, or the app
+pushed before, that the tab no longer lists.
+
+- **Desktop:** every 30-second tick of its alert loop, and right after the list is
+  edited. A desktop's network counts as unmetered, so it always follows.
+- **Android:** every 30-second idle tick of the node service and every connectivity
+  change, for each running stack, after a list edit, and before each check's reads.
+  Following costs one BAL per block for as long as the list is non-empty, so on a
+  metered network the app empties the list instead, and pushes it again once the
+  network is unmetered. With no active network the list is kept: following costs
+  nothing offline, and emptying it would drop the followed state. A paused stack
+  fetches nothing, but one woken on a metered network re-applies its stashed list and
+  follows until the next tick (at most 30 s, with a header window and a BAL per new
+  head) before the app empties it.
+- **iOS** has no Watch tab, and pushes nothing.
+
+The apps push only where a watch helps: while the report says `"blockAccessLists": true`
+(ABI 65, #1000), i.e. the chain's fork schedule has the head's blocks commit to a BAL.
+On a chain whose blocks commit to none yet (mainnet until its Amsterdam fork on
+2027-01-26 14:40:23 UTC, Gnosis until its own), a watch would buy nothing, every read
+staying a proof, and would still cost a header-window request per new head, so the list
+is kept empty there and pushed by itself on the first tick after the head crosses the
+fork (owner's decision on #974, 2026-12-28). A report that is an error envelope (no
+anchored head yet, a paused stack) keeps the last flag the network reported; none yet
+counts as no.
+
 ## The calls
 
 On `ChainHandle` (`io.myotis.api`), in the style of the log index config:
