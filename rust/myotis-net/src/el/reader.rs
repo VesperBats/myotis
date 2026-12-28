@@ -9352,6 +9352,9 @@ impl ElReader {
     /// Also keeps the follower running while the list is non-empty: a tick
     /// that saw the list empty can exit just as a push refills it, and the
     /// host's polls are what bring it back.
+    ///
+    /// `None` too while the head's proven timestamp is unknown: the report's
+    /// `bals` would be a guess, and a host acts on a false (#974).
     pub fn activity_report(self: &Arc<Self>, after: u64) -> Option<crate::el::activity::ActivityReport> {
         let (head, head_hash) = self.anchored_head().ok()?;
         let is_ancestor = |number: u64, hash: &[u8; 32]| {
@@ -9359,13 +9362,21 @@ impl ElReader {
                 || (number < head
                     && self.anchor.recent_head_at(number).is_some_and(|r| r.linked && r.hash == *hash))
         };
-        let (report, active) = {
+        let (mut report, active) = {
             let state = self.activity.lock().ok()?;
             (state.report(after, head, is_ancestor), state.is_active())
         };
+        // The fork schedule at the head's proven time: whether its blocks
+        // commit to a BAL, the hosts' cue to push their watch list (#974).
+        // A head whose time is not known yet answers no report, not a "no":
+        // a host keeps its last flag over an error, but empties its list on
+        // a false.
+        let head_state = self.anchor.optimistic_head_state();
         if active {
             self.ensure_activity_follower();
         }
+        let head_state = head_state?;
+        report.bals = myotis_evm::fork::commits_to_bal(self.chain_id, head_state.number, head_state.timestamp);
         Some(report)
     }
 
@@ -20317,6 +20328,24 @@ mod pre_broadcast_tests {
         assert_eq!(at_100.slots.len(), 1);
         assert!(reader.follow_for(100, [4; 32], [0xee; 32], None).is_none(), "another state root");
         assert_eq!(reader.activity_bal_stats.lock().unwrap().primed_calls, 1);
+    }
+
+    /// The activity report says whether the head's blocks commit to a BAL by
+    /// the chain's fork schedule at the head's proven time: on mainnet not one
+    /// second before Amsterdam, and from its first second on (#974).
+    #[tokio::test]
+    async fn the_activity_report_names_bals_from_the_forks_first_second_on() {
+        use myotis_evm::fork::AMSTERDAM_TIME;
+        assert!(offline_reader(None).await.activity_report(0).is_none(), "no head yet: no report");
+        let before = offline_reader(Some(AMSTERDAM_TIME - 1)).await.activity_report(99).expect("a head");
+        assert!(!before.bals);
+        let reader = offline_reader(Some(AMSTERDAM_TIME)).await;
+        let at = reader.activity_report(99).expect("a head");
+        assert!(at.bals);
+        // The empty range a host polls for `watching` alone carries the cue too.
+        assert!(reader.activity_report(i64::MAX as u64).expect("a head").bals);
+        // The signal answers with nothing watched too: a host reads it before its first push.
+        assert!(at.watching.is_empty());
     }
 
     #[test]

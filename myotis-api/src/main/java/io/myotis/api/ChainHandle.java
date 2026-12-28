@@ -304,7 +304,12 @@ public interface ChainHandle {
      * touched (#691), answered from what the follower kept, with no I/O:
      * {@code {"from","to","base":{"block","hash"|null},"gaps":{"account":[[a,b]…],
      * "log":[[a,b]…]},"touched":[{"address","block","blockHash","blockTimestamp","via":["account"?,"log"?]}…],
-     * "watching":["0x…"…]}}. Every block of {@code [from, to]} (to = the
+     * "watching":["0x…"…],"blockAccessLists":bool}}. {@code blockAccessLists}
+     * says whether the chain's fork schedule has the head's blocks commit to a
+     * block access list (Amsterdam on): only then can {@code "account"} be
+     * covered, so a host pushes its watch list only while it is true (before
+     * it a watch costs a header window per head and buys no account answer).
+     * Every block of {@code [from, to]} (to = the
      * verified head) is covered or listed in {@code gaps}, per kind; a block
      * the follower did not check is a gap, never a silence. {@code "log"} is
      * the header's logs bloom: a watched address absent from {@code touched}

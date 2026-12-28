@@ -79,6 +79,15 @@ pub fn spec_for(chain_id: u64, block_number: u64, timestamp: u64) -> Result<Spec
     }
 }
 
+/// Whether the block `(block_number, timestamp)` of `chain_id` commits to a
+/// block access list (EIP-7928, Amsterdam on), by the same per-chain table as
+/// [`spec_for`]: a chain gains it when its table gains Amsterdam, so mainnet
+/// from [`AMSTERDAM_TIME`] on, and Gnosis and Chiado not yet. False for a chain
+/// with no table, or a block below its floor.
+pub fn commits_to_bal(chain_id: u64, block_number: u64, timestamp: u64) -> bool {
+    spec_for(chain_id, block_number, timestamp).is_ok_and(|spec| spec.is_enabled_in(SpecId::AMSTERDAM))
+}
+
 /// The mainnet cascade: pre-merge forks by block number, post-merge by timestamp
 /// (timestamp checked first — a post-merge block is always past the merge block).
 fn mainnet_spec(block_number: u64, timestamp: u64) -> Result<SpecId, EvmError> {
@@ -423,5 +432,21 @@ mod tests {
     fn timestamp_takes_precedence_over_block_for_post_merge() {
         // A block at the merge height but with a Cancun timestamp is Cancun.
         assert_eq!(spec_for(1, PARIS_BLOCK, CANCUN_TIME).unwrap(), SpecId::CANCUN);
+    }
+
+    /// The BAL signal follows each chain's fork schedule: mainnet from its
+    /// Amsterdam second on (2027-01-26 14:40:23 UTC), Sepolia from its own,
+    /// Gnosis and Chiado not while their tables carry no Amsterdam, and no
+    /// chain this table does not know.
+    #[test]
+    fn commits_to_bal_follows_each_chains_fork_schedule() {
+        assert!(!commits_to_bal(1, 25_000_000, AMSTERDAM_TIME - 1));
+        assert!(commits_to_bal(1, 25_000_000, AMSTERDAM_TIME));
+        assert!(!commits_to_bal(11_155_111, 10_000_000, SEPOLIA_AMSTERDAM_TIME - 1));
+        assert!(commits_to_bal(11_155_111, 10_000_000, SEPOLIA_AMSTERDAM_TIME));
+        assert!(!commits_to_bal(100, 45_000_000, AMSTERDAM_TIME + 1_000_000));
+        assert!(!commits_to_bal(10_200, 20_000_000, AMSTERDAM_TIME + 1_000_000));
+        assert!(!commits_to_bal(42, 1, AMSTERDAM_TIME));
+        assert!(!commits_to_bal(1, 1, 0)); // below mainnet's floor
     }
 }

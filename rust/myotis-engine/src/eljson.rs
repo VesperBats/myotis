@@ -1413,7 +1413,12 @@ fn be_to_decimal(bytes: &[u8]) -> String {
 ///   "gaps":{"account":[[a,b],…],"log":[…]},
 ///   "touched":[{"address":"0x…","block":n,"blockHash":"0x…","blockTimestamp":n,
 ///               "via":["account"?,"log"?]},…],
-///   "watching":["0x…",…]}`.
+///   "watching":["0x…",…],"blockAccessLists":bool}`.
+///
+/// `blockAccessLists`: whether the chain's fork schedule has the head's blocks
+/// commit to a BAL ([`ActivityReport::bals`](myotis_net::el::activity::ActivityReport::bals)).
+/// The hosts push their watch list only while it is true (#974): before it, a
+/// watch costs a header window per head and covers no account.
 pub fn activity_json(r: &myotis_net::el::activity::ActivityReport) -> String {
     fn ranges(s: &mut String, gaps: &[(u64, u64)]) {
         s.push('[');
@@ -1462,7 +1467,9 @@ pub fn activity_json(r: &myotis_net::el::activity::ActivityReport) -> String {
         s.push_str(&hex0x_var(a));
         s.push('"');
     }
-    s.push_str("]}");
+    s.push_str("],\"blockAccessLists\":");
+    s.push_str(if r.bals { "true" } else { "false" });
+    s.push('}');
     s
 }
 
@@ -1498,6 +1505,7 @@ mod tests {
                 },
             ],
             watching: vec![[0xaa; 20], [0xbb; 20]],
+            bals: true,
         };
         assert_eq!(
             activity_json(&r),
@@ -1506,7 +1514,7 @@ mod tests {
                  \"gaps\":{{\"account\":[[101,103]],\"log\":[[103,103]]}},\
                  \"touched\":[{{\"address\":\"0x{aa}\",\"block\":102,\"blockHash\":\"0x{h22}\",\"blockTimestamp\":1700000100,\"via\":[\"log\"]}},\
                  {{\"address\":\"0x{bb}\",\"block\":103,\"blockHash\":\"0x{h33}\",\"blockTimestamp\":1700000112,\"via\":[\"account\",\"log\"]}}],\
-                 \"watching\":[\"0x{aa}\",\"0x{bb}\"]}}",
+                 \"watching\":[\"0x{aa}\",\"0x{bb}\"],\"blockAccessLists\":true}}",
                 h11 = "11".repeat(32),
                 h22 = "22".repeat(32),
                 h33 = "33".repeat(32),
@@ -1522,10 +1530,11 @@ mod tests {
             log_gaps: vec![],
             touched: vec![],
             watching: vec![],
+            bals: false,
         };
         assert_eq!(
             activity_json(&empty),
-            "{\"from\":5,\"to\":4,\"base\":{\"block\":4,\"hash\":null},\"gaps\":{\"account\":[],\"log\":[]},\"touched\":[],\"watching\":[]}"
+            "{\"from\":5,\"to\":4,\"base\":{\"block\":4,\"hash\":null},\"gaps\":{\"account\":[],\"log\":[]},\"touched\":[],\"watching\":[],\"blockAccessLists\":false}"
         );
     }
     use myotis_net::el::reader::{
