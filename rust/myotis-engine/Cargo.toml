@@ -80,3 +80,6 @@ myotis-evm = { path = "../myotis-evm", features = ["fixture"] }
 # `start_paused` for the tests that must not wait real time (the host lookup's
 # 10 s cap); a feature only, no crate of its own.
 tokio = { version = "=1.54.1", features = ["test-util", "macros", "time"] }
+# The synthetic state1 history the reads of `swarmstate` are tested over. Dev-only, so the
+# `swarm` feature's own (optional) dependency on the reader stays as it is.
+myotis-swarm-reader = { path = "../swarm-datasets/reader", features = ["testkit"] }

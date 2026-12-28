@@ -2384,6 +2384,9 @@ pub struct ElReader {
     /// The activity follower's block-access-list counters since its last
     /// INFO summary ([`ACTIVITY_BAL_LOG_EVERY`]).
     activity_bal_stats: std::sync::Mutex<ActivityBalStats>,
+    /// A source of state asked before the peers ([`Self::set_state_source`]); none
+    /// unless a host installed one.
+    state_source: std::sync::OnceLock<Arc<dyn crate::el::statesource::StateSource>>,
     /// Permits for the fee computes a read left running ([`FEE_COMPUTES_MAX`]).
     fee_compute_permits: Arc<tokio::sync::Semaphore>,
     /// The pre-broadcast check's detached account reads in flight (#531;
@@ -2430,6 +2433,10 @@ impl ElReader {
 
     /// Signal active readers before waiting for any other shutdown work.
     pub fn cancel_requests(&self) { self.request_shutdown.send_replace(true); }
+
+    /// Whether this reader is being torn down ([`Self::cancel_requests`], the first
+    /// step of a pause or stop): what ran for it ends with it, whoever still holds it.
+    pub fn is_stopping(&self) -> bool { *self.request_shutdown.borrow() }
 
     /// Start a mainnet reader with a freshly-generated ephemeral node key (the
     /// CL side generates its libp2p identity per run too; a persistent EL
@@ -2642,6 +2649,7 @@ impl ElReader {
             activity_bal_task: std::sync::Mutex::new(None),
             activity_bal_liars: std::sync::Mutex::new(std::collections::HashSet::new()),
             activity_bal_stats: std::sync::Mutex::new(ActivityBalStats::default()),
+            state_source: std::sync::OnceLock::new(),
             fee_compute_permits: Arc::new(tokio::sync::Semaphore::new(FEE_COMPUTES_MAX)),
             send_check_permits: Arc::new(tokio::sync::Semaphore::new(send_check::DETACHED_READS_MAX)),
             fee_stored: tokio::sync::Notify::new(),
@@ -6256,6 +6264,14 @@ impl ElReader {
         self.pool.set_fork_watch(watch);
     }
 
+    /// Install a source of state that is asked before the peers
+    /// ([`StateSource`](crate::el::statesource::StateSource)): once per reader, a
+    /// second call changes nothing. Whether it answers is the source's to decide,
+    /// read by read (a host's switch lives there).
+    pub fn set_state_source(&self, source: Arc<dyn crate::el::statesource::StateSource>) {
+        let _ = self.state_source.set(source);
+    }
+
     /// Replace the HOST-supplied EL seed pins (`myotis_set_boot_enodes`, #465):
     /// dialed like the network's own pins — a changed list at once, then by
     /// the maintainer while the pool is below target or nobody serves, and
@@ -6341,7 +6357,7 @@ impl ElReader {
         anchor: ReadAnchor,
         address: [u8; 20],
     ) -> Result<VerifiedAccount, String> {
-        self.get_account_following(anchor, address, crate::el::activity::FOLLOW_MAX_LAG, None).await
+        self.get_account_following(anchor, address, crate::el::activity::FOLLOW_MAX_LAG, None, true).await
     }
 
     /// [`Self::get_account`] for a read the caller pinned to block `pin`
@@ -6354,22 +6370,34 @@ impl ElReader {
         address: [u8; 20],
         pin: Option<u64>,
     ) -> Result<VerifiedAccount, String> {
-        self.get_account_following(anchor, address, crate::el::activity::FOLLOW_MAX_LAG, pin).await
+        self.get_account_following(anchor, address, crate::el::activity::FOLLOW_MAX_LAG, pin, true).await
     }
 
     /// [`Self::get_account`], answering a followed account only at a block at
-    /// most `max_lag` below the head and not below `not_below`.
+    /// most `max_lag` below the head and not below `not_below`. `ask_source`:
+    /// whether the installed state source is asked before a proof is fetched. It
+    /// may take its own budget before it says it cannot answer, which the peers
+    /// then wait behind: a read with a deadline as short as that budget does not
+    /// ask it.
     async fn get_account_following(
         &self,
         anchor: ReadAnchor,
         address: [u8; 20],
         max_lag: u64,
         not_below: Option<u64>,
+        ask_source: bool,
     ) -> Result<VerifiedAccount, String> {
         if anchor == ReadAnchor::Head {
             if let Some(followed) = self.followed_account(address, max_lag, not_below) {
                 return Ok(followed);
             }
+        }
+        let sourced = if ask_source { self.sourced_account(anchor, address).await } else { None };
+        if let Some(sourced) = sourced {
+            if anchor == ReadAnchor::Head {
+                self.seed_followed(&sourced);
+            }
+            return Ok(sourced);
         }
         let result = self.get_account_proven(anchor, address).await?;
         if anchor == ReadAnchor::Head {
@@ -6436,6 +6464,77 @@ impl ElReader {
             finalized_block_number: fin_num,
             optimistic_block_number: opt_num,
             finalized: false,
+        })
+    }
+
+    /// The account from the installed [`StateSource`](crate::el::statesource::StateSource),
+    /// if there is one and it answers: at the block this read is anchored at (the
+    /// anchor's head, or its finalized block), under that block's attested state
+    /// root. `None` sends the read to the peers, for the same block: the source
+    /// never chooses it.
+    ///
+    /// The bar is the one a `stateRootMatch` proof clears: the root is one the
+    /// anchor attests, and the source rebuilt it from what it read. So the answer
+    /// is labelled as such a proof is (slot, BLS flag, `blockHash`), with its own
+    /// `verifyMethod`. Not under Tor: the source does not route through it.
+    async fn sourced_account(&self, anchor: ReadAnchor, address: [u8; 20]) -> Option<VerifiedAccount> {
+        let source = self.state_source.get()?;
+        #[cfg(feature = "tor")]
+        if crate::el::tor::is_enabled() {
+            return None;
+        }
+        // Only while the anchor follows the network: a head restored from a snapshot, or
+        // left from before a pause, is a block the peers have long pruned, and they
+        // answer it unverified or not at all. A source that keeps every block would
+        // answer it, verified and hours old, as the head.
+        if !self.anchor.finality_is_current() {
+            return None;
+        }
+        // (number, root, timestamp, slot, BLS flag, hash) of the block answered at.
+        let (number, root, timestamp, slot, bls_verified, hash) = match anchor {
+            ReadAnchor::Head => {
+                let (number, root, timestamp) = self.anchor.optimistic_execution()?;
+                // For the latest data, a source's block older than this is stale, and
+                // the peers answer (`.claude/agent/data-sources.md`, *Stale*). The
+                // block is the anchor's here, the same whoever answers, so this only
+                // decides who is asked; a head without a timestamp counts as stale.
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                if timestamp == 0 || now.saturating_sub(timestamp) > crate::el::statesource::STALE_AFTER_SECS {
+                    return None;
+                }
+                let attested = self.anchor.find_state_root(&root)?;
+                (number, root, timestamp, attested.slot as i64, attested.bls_verified, self.proven_block_hash(number, &root))
+            }
+            ReadAnchor::Finalized => {
+                let fin = self.anchor.finalized_execution()?;
+                (fin.block_number, fin.state_root, fin.timestamp, fin.slot as i64, true, Some(fin.block_hash))
+            }
+        };
+        let values = source.account(root, number, address).await?;
+        let (fin_num, opt_num, synced) = self.anchor_diagnostics();
+        Some(VerifiedAccount {
+            address,
+            account_hash: keccak256(&address),
+            exists: values.exists,
+            nonce: values.nonce,
+            balance: values.balance,
+            storage_root: values.storage_root,
+            code_hash: values.code_hash,
+            block_number: number,
+            block_timestamp: (timestamp != 0).then_some(timestamp),
+            block_hash: hash,
+            peer_state_root: root,
+            // No peer's proof: the source rebuilt the attested root itself.
+            peer_proof_valid: true,
+            beacon_chain_verified: true,
+            bls_verified,
+            matched_beacon_slot: slot,
+            verify_method: Some(crate::el::statesource::VERIFY_SWARM_STATE),
+            fail_reason: None,
+            beacon_synced: synced,
+            finalized_block_number: fin_num,
+            optimistic_block_number: opt_num,
+            finalized: anchor == ReadAnchor::Finalized,
         })
     }
 
@@ -10070,7 +10169,9 @@ impl ElReader {
                 // own state root.
                 .request_with_budget(
                     send_check::DETACHED_READ_BUDGET,
-                    reader.get_account_following(ReadAnchor::Head, from, 0, None),
+                    // Not from the state source: this read has two seconds in all, and a
+                    // source that tries and does not answer would leave the peers none.
+                    reader.get_account_following(ReadAnchor::Head, from, 0, None, false),
                 )
                 .await
         });
@@ -20122,6 +20223,76 @@ mod pre_broadcast_tests {
         }
     }
 
+    /// A source that answers for one state root, and counts what it was asked.
+    struct OneRoot {
+        root: [u8; 32],
+        values: crate::el::statesource::AccountValues,
+        asked: std::sync::Mutex<Vec<([u8; 32], u64, [u8; 20])>>,
+    }
+
+    impl crate::el::statesource::StateSource for OneRoot {
+        fn account(&self, state_root: [u8; 32], block: u64, address: [u8; 20]) -> crate::el::statesource::Answer<crate::el::statesource::AccountValues> {
+            self.asked.lock().unwrap().push((state_root, block, address));
+            let answer = (state_root == self.root).then(|| self.values.clone());
+            Box::pin(async move { answer })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_installed_state_source_answers_before_the_peers_and_only_for_the_block_asked() {
+        use crate::el::statesource::{AccountValues, VERIFY_SWARM_STATE};
+        // Head 100 (hash [4; 32], root [2; 32]); no peers at all.
+        let reader = offline_reader(Some(now_unix())).await;
+        reader.activity.lock().unwrap().install(vec![record(99, [5; 32], [0; 32], [6; 32]), record(100, [4; 32], [5; 32], [2; 32])], 100);
+        reader.anchor.set_finality_current(true);
+        let a = [0x77; 20];
+        // No source installed: the read goes to the peers, of which there are none.
+        assert!(reader.get_account(ReadAnchor::Head, a).await.is_err());
+        let values = AccountValues { exists: true, nonce: 3, balance: vec![1, 0], storage_root: [8; 32], code_hash: [9; 32] };
+        let source = Arc::new(OneRoot { root: [2; 32], values: values.clone(), asked: Default::default() });
+        reader.set_state_source(source.clone());
+        let got = reader.get_account(ReadAnchor::Head, a).await.expect("answered with no peer");
+        assert_eq!(source.asked.lock().unwrap().as_slice(), &[([2; 32], 100, a)], "asked for the anchor's own head");
+        assert_eq!((got.block_number, got.peer_state_root, got.block_hash), (100, [2; 32], Some([4; 32])));
+        assert_eq!((got.exists, got.nonce, got.balance.clone(), got.storage_root, got.code_hash), (true, 3, vec![1, 0], [8; 32], [9; 32]));
+        assert_eq!(got.verify_method, Some(VERIFY_SWARM_STATE));
+        assert!(got.beacon_chain_verified && got.peer_proof_valid && !got.finalized && got.fail_reason.is_none());
+        // A source that cannot say (another root than it holds) sends the read to the
+        // peers: no answer from an older block.
+        let stale = Arc::new(OneRoot { root: [6; 32], values, asked: Default::default() });
+        let other = offline_reader(Some(now_unix())).await;
+        other.activity.lock().unwrap().install(vec![record(99, [5; 32], [0; 32], [6; 32]), record(100, [4; 32], [5; 32], [2; 32])], 100);
+        other.anchor.set_finality_current(true);
+        other.set_state_source(stale.clone());
+        assert!(other.get_account(ReadAnchor::Head, a).await.is_err());
+        assert_eq!(stale.asked.lock().unwrap().len(), 1);
+        // The pre-broadcast check's read (two seconds in all) does not ask it.
+        let before = source.asked.lock().unwrap().len();
+        let _ = reader.get_account_following(ReadAnchor::Head, a, 0, None, false).await;
+        assert_eq!(source.asked.lock().unwrap().len(), before, "the pre-broadcast read asked the source");
+        // An anchor that does not follow the network (restored, catching up): the
+        // source is not asked at all, whatever it holds.
+        reader.anchor.set_finality_current(false);
+        assert!(reader.get_account(ReadAnchor::Head, a).await.is_err());
+        assert_eq!(source.asked.lock().unwrap().len(), 1, "asked for a head the anchor does not vouch for as current");
+        // The finalized block: asked for under its own root, and labelled finalized.
+        reader.anchor.set_finality_current(true);
+        if let Some(fin) = reader.anchor.finalized_execution() {
+            let at_fin = Arc::new(OneRoot { root: fin.state_root, values: source.values.clone(), asked: Default::default() });
+            let third = offline_reader(Some(now_unix())).await;
+            third.anchor.set_finality_current(true);
+            third.set_state_source(at_fin.clone());
+            let fin3 = third.anchor.finalized_execution().expect("the offline reader has a finalized block");
+            assert_eq!(fin3.state_root, fin.state_root);
+            let got = third.get_account(ReadAnchor::Finalized, a).await.expect("answered at the finalized block");
+            assert_eq!(at_fin.asked.lock().unwrap().as_slice(), &[(fin.state_root, fin.block_number, a)]);
+            assert!(got.finalized && got.bls_verified);
+            assert_eq!((got.block_number, got.block_hash, got.verify_method), (fin.block_number, Some(fin.block_hash), Some(VERIFY_SWARM_STATE)));
+        } else {
+            panic!("the offline reader has no finalized block: the finalized case is not tested");
+        }
+    }
+
     #[tokio::test]
     async fn a_watched_account_proven_once_is_answered_from_bals_without_a_proof() {
         use crate::el::snap::messages::BalAccountChange;
@@ -20152,7 +20323,7 @@ mod pre_broadcast_tests {
         assert_eq!(lagging.verify_method, Some(VERIFY_BLOCK_ACCESS_LIST));
         assert!(reader.followed_account(a, 0, None).is_none());
         assert!(reader.followed_account(a, 2, Some(100)).is_none());
-        let pinned = reader.get_account_following(ReadAnchor::Head, a, 2, Some(100)).await;
+        let pinned = reader.get_account_following(ReadAnchor::Head, a, 2, Some(100), true).await;
         assert!(pinned.is_err() || pinned.unwrap().verify_method != Some(VERIFY_BLOCK_ACCESS_LIST));
         // Only the lagging answer was served (and counted); the pinned read was not.
         assert_eq!(reader.activity_bal_stats.lock().unwrap().answered, 1);

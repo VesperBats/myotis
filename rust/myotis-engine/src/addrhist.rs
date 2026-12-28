@@ -13,10 +13,11 @@
 //!   that importer; one key for every chain, or one per chain);
 //! - while Tor routing is on (the embedded node does not route through Tor).
 //!
-//! The settings are engine-wide ([`set_config_json`]); the node starts on the first read, is
-//! replaced when the Swarm network changes, and stops when no chain runs any more
-//! ([`chains_idle`]: the last running handle paused or stopped), so an idle-slept engine
-//! keeps no Swarm connection open. The next read starts it again, with its cold start.
+//! The settings are engine-wide ([`set_config_json`]). The node is the engine's
+//! (`crate::swarmnode`): it starts on the first read, is replaced when the Swarm network
+//! changes, and stops when no chain runs any more (the last running handle paused or
+//! stopped), so an idle-slept engine keeps no Swarm connection open. The next read starts it
+//! again, with its cold start.
 
 use crate::eljson;
 
@@ -31,17 +32,8 @@ fn build_refusal() -> Option<&'static str> {
     None
 }
 
-/// Whether Tor routing is on (the reader would bypass it).
-pub(crate) fn tor_on() -> bool {
-    #[cfg(feature = "tor")]
-    {
-        myotis_net::el::tor::is_enabled()
-    }
-    #[cfg(not(feature = "tor"))]
-    {
-        false
-    }
-}
+use crate::swarmnode::tor_on;
+pub use crate::swarmnode::Network;
 
 /// Whose index is read, per chain.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -84,14 +76,6 @@ pub struct Config {
     pub network: Network,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum Network {
-    /// Swarm mainnet, through its published bootnodes.
-    #[default]
-    Mainnet,
-    /// A local network: its network id and the multiaddrs of its nodes.
-    Dev { network_id: u64, bootnodes: Vec<String> },
-}
 
 /// Parse `{"importer": "0x…" | null, "importers": {"<chain id>": "0x…", …},
 /// "swarm": {"network": "mainnet"} | {"network": "dev", "networkId": N, "bootnodes": ["/ip4/…", …]}}`.
@@ -277,10 +261,11 @@ pub fn set_config_json(json: &str) -> String {
             let Ok(mut c) = CONFIG.lock() else {
                 return eljson::error_json("address history settings lock poisoned");
             };
-            // No importer for any chain: nothing may be read, so no node keeps running for it.
-            if cfg.importers.is_empty() {
-                reader::stop();
-            }
+            // The node is the engine's (`swarmnode`): these settings choose its network, and
+            // with no importer for any chain the history no longer wants it, which stops it
+            // unless another reader does.
+            crate::swarmnode::set_network(cfg.network.clone());
+            crate::swarmnode::set_wanted(crate::swarmnode::Reader::History, !cfg.importers.is_empty());
             *c = Some(cfg);
             "{}".to_string()
         }
@@ -295,20 +280,6 @@ fn config() -> Config {
 /// The refusal of a build without the reader, before the chain handle is even looked up.
 pub fn early_refusal() -> Option<String> {
     build_refusal().map(|why| eljson::invalid_params_json(why))
-}
-
-/// No chain handle runs any more (the last one paused for idle sleep, or stopped): the
-/// reader's node stops with them, so no Swarm connection, ping or timer outlives the chains'
-/// networking (a read needs a running handle anyway). The next read starts a new node and pays
-/// its cold start (about 10 s to the first peer).
-pub fn chains_idle() {
-    reader::stop();
-}
-
-/// Tor routing was turned on: the reader stops, so no Swarm connection outlives the switch
-/// (refusing the next read alone would leave the node connected, outside Tor).
-pub fn tor_switched_on() {
-    reader::stop();
 }
 
 /// The refusal a read on `chain_id` gets before any I/O, if any.
@@ -328,7 +299,7 @@ fn refusal(cfg: &Config, chain_id: u64) -> Option<String> {
         _ => {}
     }
     if tor_on() {
-        reader::stop();
+        crate::swarmnode::stop();
         return Some(
             "the address history is not available while Tor routing is on: the Swarm reader does not route through Tor"
                 .to_string(),
@@ -379,7 +350,7 @@ pub fn history_json(
     let Some(importer) = cfg.importers.for_chain(chain_id) else {
         return eljson::invalid_params_json("no importer key is set for the address history on this chain");
     };
-    match reader::page(rt, &cfg, chain_id, importer, &address, &opts) {
+    match reader::page(rt, chain_id, importer, &address, &opts) {
         Ok(read) => page_json(&read, importer, chain_head, (chain_id, address), trust, &opts),
         Err(reader::Failure::Refused(msg)) => eljson::invalid_params_json(&msg),
         Err(reader::Failure::Retry(msg)) => eljson::error_json(&msg),
@@ -976,7 +947,9 @@ mod verified {
 #[cfg(feature = "swarm")]
 mod reader {
     //! The embedded node and the lookup through it.
-    use super::{Config, Network, Read};
+    use super::Read;
+    #[cfg(test)]
+    use super::Network;
     use crate::swarmnode::{self, StartError};
     use myotis_addr1::client::{Index, ReadError};
     use myotis_swarm::SwarmNode;
@@ -1043,15 +1016,10 @@ mod reader {
         }
     }
 
-    /// Stop the engine's Swarm node, if one runs (`swarmnode::stop`).
-    pub fn stop() {
-        swarmnode::stop();
-    }
-
-    /// The engine's node for `network` (`swarmnode::node`), with this reader's words for
-    /// why there is none.
-    fn node(network: &Network) -> Result<(Arc<SwarmNode>, Instant), Failure> {
-        swarmnode::node(network).map_err(|e| match e {
+    /// The engine's node (`swarmnode::node`), with this reader's words for why there is
+    /// none.
+    fn node() -> Result<(Arc<SwarmNode>, Instant), Failure> {
+        swarmnode::node().map_err(|e| match e {
             StartError::Tor => {
                 Failure::Refused("the address history is not available while Tor routing is on".to_string())
             }
@@ -1069,7 +1037,8 @@ mod reader {
     /// Start the node for `network` without reading anything.
     #[cfg(test)]
     pub fn start_for_test(network: &Network) -> Arc<SwarmNode> {
-        node(network).map(|(n, _)| n).unwrap_or_else(|_| panic!("the node did not start"))
+        swarmnode::set_network(network.clone());
+        node().map(|(n, _)| n).unwrap_or_else(|_| panic!("the node did not start"))
     }
 
     /// The hint for a read through the node that started at `started`: none from a node
@@ -1150,13 +1119,12 @@ mod reader {
     /// One page, on the engine's runtime (as every other host read).
     pub fn page(
         rt: &tokio::runtime::Runtime,
-        cfg: &Config,
         chain_id: u64,
         importer: [u8; 20],
         address: &[u8; 20],
         opts: &super::Options,
     ) -> Result<Read, Failure> {
-        let (node, started) = node(&cfg.network)?;
+        let (node, started) = node()?;
         let floor = opts.cursor.map(|c| c.head_update).unwrap_or(0);
         let start = hint(started, chain_id, importer).max(floor);
         let before = opts.before();
@@ -1231,7 +1199,7 @@ mod reader {
 
 #[cfg(not(feature = "swarm"))]
 mod reader {
-    use super::{Config, Read};
+    use super::Read;
 
     pub enum Failure {
         Refused(String),
@@ -1239,11 +1207,8 @@ mod reader {
         Retry(String),
     }
 
-    pub fn stop() {}
-
     pub fn page(
         _rt: &tokio::runtime::Runtime,
-        _cfg: &Config,
         _chain_id: u64,
         _importer: [u8; 20],
         _address: &[u8; 20],
@@ -1629,7 +1594,7 @@ mod tests {
         let dev = Network::Dev { network_id: 4020, bootnodes: vec!["/ip4/192.0.2.1/tcp/1634".into()] };
         let first = reader::start_for_test(&dev);
         assert!(first.is_running() && reader::running());
-        chains_idle();
+        crate::swarmnode::stop();
         assert!(!reader::running(), "the node is still held after the chains went idle");
         let stopped = std::time::Instant::now();
         while first.is_running() && stopped.elapsed() < std::time::Duration::from_secs(5) {
@@ -1649,7 +1614,15 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(!second.is_running(), "the replaced node still runs");
-        chains_idle();
+        // The last reader that wanted the node lets go: it stops. One that still wants it
+        // keeps it.
+        use crate::swarmnode::{set_wanted, Reader};
+        set_wanted(Reader::State, true);
+        set_wanted(Reader::History, false);
+        assert!(reader::running() && third.is_running(), "stopped although the state reader wants it");
+        set_wanted(Reader::State, false);
+        assert!(!reader::running(), "the node is still held although no reader wants it");
+        crate::swarmnode::set_network(Network::Mainnet);
     }
 
     /// Live, against a local Swarm network holding an index: `MYOTIS_ADDR1_DEV="<network id>

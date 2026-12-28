@@ -10,12 +10,14 @@ pub mod step;
 pub mod svread;
 pub mod vread;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testkit"))]
 use ethswarm_format::state1::testkit;
 pub use ethswarm_format::state1::{
     account, build, records, rlp, slice, sproof, sslice, storage, trie, versions,
 };
 
+#[cfg(any(test, feature = "testkit"))]
+pub mod history;
 #[cfg(test)]
 mod synthetic;
 #[cfg(test)]

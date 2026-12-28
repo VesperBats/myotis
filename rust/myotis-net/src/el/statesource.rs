@@ -1,0 +1,39 @@
+//! A source of state besides the peers (`docs/ideas/swarm-client-part3.md`): asked before a
+//! proof is fetched, for the state at a block the engine already chose and whose state root
+//! the light client attested.
+//!
+//! The seam keeps this crate free of the source itself: the engine implements it over the
+//! state dataset on Swarm (`myotis-engine`, feature `swarm`) and installs it on the reader
+//! ([`ElReader::set_state_source`](super::reader::ElReader::set_state_source)).
+//!
+//! **What a source answers is verified by the source, against the root it is given**, to
+//! the same bar as a proof from a peer: the value is the one the trie under that root
+//! holds. The reader gives it only roots the anchor attests, and labels the answer with its
+//! own `verifyMethod`. A source never chooses the block: for a read it cannot answer (the
+//! block is not in its data, the read did not end in time, anything failed its checks) it
+//! says so, and the peers are asked for the same block.
+
+use std::future::Future;
+use std::pin::Pin;
+
+pub use super::activity::AccountValues;
+
+/// `verifyMethod` of an answer from a [`StateSource`]: the value was rebuilt to the
+/// attested state root from the state dataset on Swarm, not proven by a peer's proof.
+pub const VERIFY_SWARM_STATE: &str = "swarmState";
+
+/// For a read of the latest state, a source's newest block older than this, by the
+/// block's own timestamp, is stale: the peers are asked (the owner's decision of
+/// 2026-12-26, `.claude/agent/data-sources.md`). A host may set a shorter limit, never a
+/// longer one; until the engine's API carries that setting, this is the limit.
+pub const STALE_AFTER_SECS: u64 = 60;
+
+/// An answer, or `None`: not available from this source, ask the peers.
+pub type Answer<T> = Pin<Box<dyn Future<Output = Option<T>> + Send>>;
+
+pub trait StateSource: Send + Sync + 'static {
+    /// The account `address` in the state under `state_root`, the state root of block
+    /// `block`: its values, with `exists` false for an account the state does not hold.
+    /// `None` when this source cannot say.
+    fn account(&self, state_root: [u8; 32], block: u64, address: [u8; 20]) -> Answer<AccountValues>;
+}
