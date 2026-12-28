@@ -905,6 +905,15 @@ fn spin_up(handle: i64, from: SpinUpFrom) -> bool {
         if let Some(watch) = el_fork_id.and_then(|id| fork_watch_for(engine, handle, &config, id)) {
             reader.set_fork_watch(watch);
         }
+        // State from Swarm before the peers, where it is switched on
+        // (docs/ideas/swarm-client-part3.md): mainnet only, and off by default.
+        #[cfg(feature = "swarm")]
+        crate::swarmstate::install(
+            reader,
+            engine.rt.handle(),
+            config.chain_id,
+            config.snapshot_path.as_deref().and_then(|p| p.parent()),
+        );
         // Activate a portable log-index snapshot found on disk (the drop-in
         // path): its presence in the engine's own data dir is the opt-in —
         // the daemon has no settings surface at all, and hosts that do have

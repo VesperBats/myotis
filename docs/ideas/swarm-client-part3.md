@@ -1,6 +1,8 @@
 # The Swarm client, part 3: state1 in front of the snap reads (design)
 
-Status: design, 2026-12-28; nothing of it is built. Part of
+Status: design, 2026-12-28. Built: the node's ownership, the seam, the account read and
+its install behind `MYOTIS_SWARM_STATE=on` (PR 1 below, accounts only). Not built: slots
+and code, and the EVM's oracle (PR 2). Part of
 [swarm-client-plan.md](swarm-client-plan.md). `R` is `rust/swarm-datasets/reader/src`,
 `N` is `rust/myotis-net/src/el`, `E` is `rust/myotis-engine/src`; `F` is
 `ethswarm-format` at the pinned commit.
@@ -137,12 +139,37 @@ free; the budget, with paused time. In `myotis-net`, a fake source: its answer
 carries `swarmState`, `None` falls to the peers, Tor skips it, `get_proof` never
 asks it.
 
+## Measured (2026-12-28, Swarm mainnet, one run, a debug build)
+
+`swarmstate::tests::accounts_live`, from a cold node on a server: the dataset's `ready`
+record was found 21.5 s after the node's start (block 26,728,077). Then three accounts
+at that block, each read until it came out, with 2 s per try:
+
+| Account | First answer | Read again |
+|---|---|---|
+| vitalik.eth | first try, 2.6 s | 1.5 s |
+| WETH | tenth try, 9.6 s | 1.8 s |
+| an address nobody uses | ninth try, 7.8 s | 1.8 s |
+
+About 92 records per account. What it shows:
+
+- **A cold read rarely ends within 2 s.** Many lookups of a young node fail ("all
+  peers failed", streams closed, light peers that refuse), and are asked again a second
+  later. So at first the peers answer, and Swarm answers once the records have arrived.
+  With the first cut (96 lookups at once, a failed lookup not asked again for 20 s) no
+  read came out at all; 32 at once and a retry after 1 s gave the table above.
+- **A warm read is computation, not network:** all records were held, and the read still
+  took 1.5 to 1.8 s in a debug build. The reader runs the whole read again for every
+  record it is fed, so its work grows with the square of the records. A release build
+  is not measured yet; if it is not far below the budget, the step needs a way to take
+  many records at once.
+
 ## Not known yet
 
-- How long a cold read of 55 to 105 records takes over 24 peers, so whether 2 s
-  ever succeeds; and how soon after a block its ready record appears. Both decide
-  the hit rate at `latest` and want a measurement before part 9.
-- How the node behaves with 96 lookups at once (its command channel holds 64).
+- A warm read's time in a release build, and a cold read's from a node that has run
+  for minutes (above: a node 20 s old).
+- How soon after a block its ready record appears, which decides the hit rate at
+  `latest`.
 - The cost of the node's start on Android.
 - The postage batches end between 2027-01-18 and 2027-02-07: every miss stays a
   silent fall to p2p.

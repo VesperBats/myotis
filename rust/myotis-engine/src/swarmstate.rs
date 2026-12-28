@@ -39,8 +39,10 @@ use tokio::time::Instant;
 /// read Swarm does not answer costs less than one silent peer.
 pub const BUDGET: Duration = Duration::from_secs(2);
 
-/// Lookups in the node at once, the abandoned ones of reads that gave up included.
-const PERMITS: usize = 96;
+/// Lookups in the node at once, the abandoned ones of reads that gave up included. A
+/// reader's node keeps 24 peers; measured on mainnet (2026-12-28), a cold read's whole wave
+/// of about 60 lookups at once had many of them fail ("all peers failed", streams closed).
+const PERMITS: usize = 32;
 
 /// Records kept. A cold account read is 55 to 105 of them, most shared with every other
 /// read at the same block and many with reads at later blocks.
@@ -48,6 +50,10 @@ const CACHED: usize = 4096;
 
 /// How long a record that was not delivered is not asked for again.
 const MISS_KEPT: Duration = Duration::from_secs(20);
+
+/// The same for a lookup that failed (every peer asked failed or closed its stream): that
+/// says nothing about the record, and the next peers may have it.
+const FAILURE_KEPT: Duration = Duration::from_secs(1);
 
 /// The `ready` record is looked for at the current slot and this many before it.
 const READY_BACK: u64 = 8;
@@ -74,7 +80,7 @@ struct Records {
     held: HashMap<B256, Vec<u8>>,
     /// Being fetched now.
     flying: HashSet<B256>,
-    /// Not delivered, and when.
+    /// Not delivered or failed, and until when it is not asked for again.
     missed: HashMap<B256, Instant>,
 }
 
@@ -137,7 +143,8 @@ impl<S: RawChunks> SwarmState<S> {
         self.0.on.store(on, Ordering::Relaxed);
     }
 
-    /// The catalogs, for whoever keeps them up to date (`crate::swarmcatalog`).
+    /// The catalogs.
+    #[cfg(test)]
     pub fn catalogs(&self) -> &Mutex<Catalogs> {
         &self.0.catalogs
     }
@@ -208,7 +215,7 @@ impl<S: RawChunks> SwarmState<S> {
     fn start(&self, owner: Address, ids: &[B256]) {
         let Ok(mut records) = self.0.records.lock() else { return };
         let now = Instant::now();
-        records.missed.retain(|_, at| now.duration_since(*at) < MISS_KEPT);
+        records.missed.retain(|_, until| now < *until);
         for id in ids {
             if records.held.contains_key(id) || records.flying.contains(id) || records.missed.contains_key(id) {
                 continue;
@@ -233,7 +240,8 @@ impl<S: RawChunks> SwarmState<S> {
                             if !matches!(e, FetchError::NotDelivered) {
                                 tracing::debug!(error = %e, "state1: a record could not be read");
                             }
-                            records.missed.insert(id, Instant::now());
+                            let kept = if matches!(e, FetchError::NotDelivered) { MISS_KEPT } else { FAILURE_KEPT };
+                            records.missed.insert(id, Instant::now() + kept);
                         }
                     }
                 }
@@ -256,7 +264,7 @@ impl<S: RawChunks> SwarmState<S> {
                 if let Some(payload) = records.held.get(&id) {
                     return Some(payload.clone());
                 }
-                if records.missed.contains_key(&id) {
+                if records.missed.get(&id).is_some_and(|until| Instant::now() < *until) {
                     return None;
                 }
             }
@@ -301,6 +309,10 @@ impl<S: RawChunks> SwarmState<S> {
                 Ok(Need::Record(id)) => id,
                 Err(_) => return None,
             };
+            if waved {
+                // What of the wave found no permit before starts as others land.
+                self.start(owner, &read.wave());
+            }
             let Some(payload) = self.record(owner, id, deadline).await else {
                 tracing::debug!(%id, "state1: a record was not read in time");
                 return None;
@@ -350,6 +362,122 @@ impl<S: RawChunks> StateSource for SwarmState<S> {
                 },
             })
         })
+    }
+}
+
+/// The engine's Swarm node, whichever runs at the moment of a read: the node stops and
+/// starts with the chains and with Tor routing (`crate::swarmnode`), so no reader holds one.
+/// A read never starts it (that is the keeper's, off the read path): without a running
+/// node on Swarm mainnet the read is `NotReady`, which the reads here answer `None` to at
+/// once.
+pub struct EngineNode;
+
+fn mainnet_node() -> Option<Arc<myotis_swarm::SwarmNode>> {
+    match crate::swarmnode::current() {
+        Some((crate::swarmnode::Network::Mainnet, node)) => Some(node),
+        // A local network holds none of the datasets the catalog names.
+        _ => None,
+    }
+}
+
+impl RawChunks for EngineNode {
+    fn raw(&self, address: [u8; 32], expect_missing: bool) -> impl std::future::Future<Output = Result<Option<Vec<u8>>, myotis_swarm::SwarmError>> + Send {
+        let node = mainnet_node();
+        async move {
+            match node {
+                Some(node) => node.chunk(address, expect_missing).await,
+                None => Err(myotis_swarm::SwarmError::NotReady("no Swarm node runs".to_string())),
+            }
+        }
+    }
+
+    fn peers(&self) -> Option<u32> {
+        Some(mainnet_node().map_or(0, |node| node.connected_peers()))
+    }
+}
+
+/// The engine's one state reader: its catalogs and its records outlive a chain's pause.
+static STATE: std::sync::OnceLock<SwarmState<EngineNode>> = std::sync::OnceLock::new();
+
+/// Whether the environment switches the state reader on: `MYOTIS_SWARM_STATE=on`. Off
+/// unless set; the engine API's own setting replaces this (plan, part 7).
+fn switched_on() -> bool {
+    match std::env::var("MYOTIS_SWARM_STATE").as_deref() {
+        Ok("on" | "1" | "true") => true,
+        Ok("" | "off" | "0" | "false") | Err(_) => false,
+        Ok(other) => {
+            tracing::warn!(value = other, "MYOTIS_SWARM_STATE: not one of on|off — state from Swarm left off");
+            false
+        }
+    }
+}
+
+/// How often the keeper looks after the node and the catalog.
+const KEEPER_TICK: Duration = Duration::from_secs(30);
+/// What one read of the catalog feed may take: a miss can take the node 30 s, is asked for
+/// twice, and every read ends on one.
+const CATALOG_READ: Duration = Duration::from_secs(150);
+
+/// Installs the state reader on a chain's `reader`, if this is Ethereum mainnet and the
+/// reader is switched on; nothing otherwise. `dir`: the engine's data directory, where the
+/// catalogs read are kept.
+///
+/// With it runs a keeper, for as long as that `reader` lives (a chain that pauses or stops
+/// drops its reader, and the keeper ends with it; a resume installs anew): it starts the
+/// node when none runs, so that no read ever does, and brings the catalog up to date when
+/// it is due. Under Tor routing it does neither: the node does not route through Tor.
+pub fn install(reader: &Arc<myotis_net::el::reader::ElReader>, rt: &tokio::runtime::Handle, chain_id: u64, dir: Option<&std::path::Path>) {
+    if chain_id != Slots::MAINNET.chain || !switched_on() {
+        return;
+    }
+    let state = STATE.get_or_init(|| {
+        let saved = dir.map(crate::swarmcatalog::load).unwrap_or_default();
+        let catalogs = Catalogs::new(myotis_swarm_reader::catalog::Source::default(), saved);
+        SwarmState::new(Fetcher::new(Arc::new(EngineNode)), Slots::MAINNET, catalogs)
+    });
+    state.set_on(true);
+    crate::swarmnode::set_wanted(crate::swarmnode::Reader::State, true);
+    reader.set_state_source(Arc::new(state.clone()));
+    tracing::info!("state1: accounts are read from Swarm first (MYOTIS_SWARM_STATE)");
+    let (state, alive, dir) = (state.clone(), Arc::downgrade(reader), dir.map(std::path::Path::to_path_buf));
+    rt.spawn(async move {
+        while alive.strong_count() > 0 {
+            if !crate::swarmnode::tor_on() {
+                state.keep(dir.as_deref()).await;
+            }
+            tokio::time::sleep(KEEPER_TICK).await;
+        }
+    });
+}
+
+impl SwarmState<EngineNode> {
+    /// One round of the keeper: a node that runs, and a catalog that is up to date.
+    async fn keep(&self, dir: Option<&std::path::Path>) {
+        if crate::swarmnode::current().is_none() {
+            // Starting a node builds its runtime: not on an async worker.
+            let started = tokio::task::spawn_blocking(|| crate::swarmnode::node().map(|_| ())).await;
+            if let Ok(Err(e)) = started {
+                tracing::debug!(error = ?e, "state1: the Swarm node did not start");
+            }
+            return;
+        }
+        let now = (self.0.now)();
+        // The read runs on a copy: no lock is held across it, and reads go on meanwhile.
+        let Some(mut catalogs) = self.0.catalogs.lock().ok().filter(|c| c.due(now, false)).map(|c| c.clone()) else {
+            return;
+        };
+        let did = crate::swarmcatalog::refresh(&mut catalogs, &self.0.fetch, now, CATALOG_READ).await;
+        if did != crate::swarmcatalog::Refreshed::Asked {
+            return;
+        }
+        if let Some(dir) = dir {
+            if let Err(e) = crate::swarmcatalog::save(dir, &catalogs) {
+                tracing::warn!(error = %e, "state1: the catalogs read could not be saved");
+            }
+        }
+        if let Ok(mut held) = self.0.catalogs.lock() {
+            *held = catalogs;
+        }
     }
 }
 
@@ -618,6 +746,65 @@ mod tests {
             assert_eq!(w.store.asked.lock().unwrap().len(), asked);
             drop(held);
             assert!(good.account_at(w.roots[1], S + 1, key_of(0)).await.is_some());
+        });
+    }
+
+    /// Live, on Swarm mainnet: accounts read from state1 at the newest block its `ready`
+    /// record names, under the state root that record gives (the publisher's word, which is
+    /// enough here: the read still has to come out at that root). Prints how long reads
+    /// take, cold and warm; asserts only that one comes out.
+    #[test]
+    #[ignore]
+    fn accounts_live() {
+        let node = Arc::new(myotis_swarm::SwarmNode::start(myotis_swarm::SwarmConfig::mainnet()).expect("the node starts"));
+        let fetch = Fetcher::new(Arc::clone(&node));
+        let state = SwarmState::new(fetch.clone(), Slots::MAINNET, Catalogs::new(Source::default(), []));
+        state.set_on(true);
+        let addresses: [(&str, [u8; 20]); 3] = [
+            ("vitalik.eth", [0xd8, 0xda, 0x6b, 0xf2, 0x69, 0x64, 0xaf, 0x9d, 0x7e, 0xed, 0x9e, 0x03, 0xe5, 0x34, 0x15, 0xd3, 0x7a, 0xa9, 0x60, 0x45]),
+            ("WETH", [0xc0, 0x2a, 0xaa, 0x39, 0xb2, 0x23, 0xfe, 0x8d, 0x0a, 0x0e, 0x5c, 0x4f, 0x27, 0xea, 0xd9, 0x08, 0x3c, 0x75, 0x6c, 0xc2]),
+            ("an empty address", [0x42; 20]),
+        ];
+        rt().block_on(async {
+            let started = std::time::Instant::now();
+            assert!(crate::swarmcatalog::ready(&fetch, Instant::now() + Duration::from_secs(60)).await);
+            // The ready record: probed in the background by the first read of a block
+            // above what is known.
+            let owner = state.place(u64::MAX / 2).expect("the shipped catalog names a live state1");
+            let mut ready = None;
+            for _ in 0..120 {
+                state.reaches(owner, u64::MAX / 2, &B256::ZERO);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                ready = state.0.reach.lock().unwrap().ready.clone();
+                if ready.is_some() {
+                    break;
+                }
+            }
+            let ready = ready.expect("a ready record within two minutes");
+            println!("ready record: block {} after {:?}", ready.block, started.elapsed());
+            for (name, address) in addresses {
+                let mut tries = 0;
+                let cold = std::time::Instant::now();
+                let answer = loop {
+                    tries += 1;
+                    if let Some(a) = state.account(ready.state_root.0, ready.block, address).await {
+                        break Some(a);
+                    }
+                    if tries == 60 {
+                        break None;
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                };
+                println!("{name}: {} after {tries} tries of at most {BUDGET:?}, {:?} in all; {} records held", match &answer {
+                    Some(a) if a.exists => format!("nonce {}, balance 0x{}", a.nonce, a.balance.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+                    Some(_) => "absent".to_string(),
+                    None => "NO ANSWER".to_string(),
+                }, cold.elapsed(), state.0.records.lock().unwrap().held.len());
+                let warm = std::time::Instant::now();
+                let again = state.account(ready.state_root.0, ready.block, address).await;
+                println!("  again: {} in {:?}", if again.is_some() { "answered" } else { "no answer" }, warm.elapsed());
+                assert!(answer.is_some(), "{name} was not read");
+            }
         });
     }
 }

@@ -31,7 +31,7 @@ pub enum Reader {
     /// The address history (addr1).
     History,
     /// The state reader (state1).
-    #[allow(dead_code)] // docs/ideas/swarm-client-part3.md
+    #[cfg_attr(not(feature = "swarm"), allow(dead_code))]
     State,
 }
 
@@ -161,6 +161,12 @@ mod running {
         Ok((Arc::clone(&running.node), running.started))
     }
 
+    /// The node that runs now, if one does, of whichever network: never starts one.
+    pub fn current() -> Option<(Network, Arc<SwarmNode>)> {
+        let slot = NODE.lock().ok()?;
+        slot.as_ref().map(|r| (r.network.clone(), Arc::clone(&r.node)))
+    }
+
     /// Whether a node runs (is held here).
     #[cfg(test)]
     pub fn running() -> bool {
@@ -169,7 +175,7 @@ mod running {
 }
 
 #[cfg(feature = "swarm")]
-pub use running::{node, stop, StartError};
+pub use running::{current, node, stop, StartError};
 
 #[cfg(all(feature = "swarm", test))]
 pub use running::running;
