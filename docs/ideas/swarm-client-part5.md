@@ -1,8 +1,8 @@
 # The Swarm client, part 5: the head, blocks and transactions
 
-Status: 2026-12-28. Built: bodies and receipts from blocks1 (PR 1 below), behind
-`MYOTIS_SWARM_BLOCKS=on` (mainnet, off by default). Not built: transaction lookups from
-tx1 (PR 2), the newest block from the head dataset (PR 3). Part of
+Status: 2026-12-29. Built: bodies and receipts from blocks1 (PR 1 below), behind
+`MYOTIS_SWARM_BLOCKS=on` (mainnet, off by default). Built too: the newest block from the head dataset (PR 3 below), behind
+`MYOTIS_SWARM_LC=on`. Not built here: transaction lookups from tx1 (PR 2, its own PR). Part of
 [swarm-client-plan.md](swarm-client-plan.md). `N` is `rust/myotis-net/src/el`, `E` is
 `rust/myotis-engine/src`, `F` is `ethswarm-format` at the pinned commit.
 
@@ -113,16 +113,54 @@ reads. A warm, long-running node was not measured.
   serves a header window and fails the body or the receipts, which the offline reader
   has no stand-in for. What they call is tested piece by piece.
 
+## The newest block from the head dataset (PR 3)
+
+The loop's optimistic header (the newest block every read of `latest` rests on) moves
+today only with a finality update a libp2p peer serves, about once a slot. Where no
+peer serves one (a start, a pause, a thin pool) it stands still. The head dataset on
+Swarm holds a `LightClientOptimisticUpdate` per slot (`optimistic:<s>`, by signature
+slot).
+
+- **New verification** (`rust/myotis-consensus/src/store.rs`,
+  `process_optimistic_update`): what a finality update's check is without the finality
+  branch. The committee of the signature's period (the store's own, or the next one it
+  holds), the header in its fork's wire shape, the aggregate signature over it under
+  the signature slot's fork with two thirds at least (`verify_sync_aggregate`, the
+  function every update goes through), its execution data bound to its body, and a
+  signature slot after the attested one. It moves the optimistic header only, forward
+  only; the finalized header and the committees are not touched. This is the spec's
+  `process_light_client_optimistic_update`, with the two-thirds bar this engine sets
+  for every sync aggregate in place of the spec's lower one.
+- **The seam** (`rust/myotis-net/src/lcsource.rs`): `LcSource::optimistic(slot)`,
+  `None` by default.
+- **When the loop asks** (`source_optimistic` in `sync.rs`): only while the store's
+  optimistic header is more than 4 slots behind the clock, once a clock slot, for the
+  records of that slot and the two before it, 2 seconds each, all at once. An update
+  signed after the clock's slot, or more than 8 slots after the slot it attests, is
+  not taken. The peers are polled all the same.
+- **The engine** (`SwarmLc::optimistic`): the record of the head dataset's owner, where
+  the catalog's head entry lists kind 18. Behind `MYOTIS_SWARM_LC=on`, like the rest of
+  the light-client reads.
+
+Measured 2026-12-29 on Swarm mainnet (one run, a debug build): the records of the
+clock's last slots each read in about 0.15 s; the newest attested slot one behind the
+clock.
+
+Tests: `myotis-consensus/tests/gloas_boundary.rs` (an optimistic update before and
+after the fork moves the optimistic header only; refused: other keys, the other fork's
+domain, another header than the one signed, fewer than two thirds, a signature at the
+attested slot, a period the store has no committee for, a shape that is not the
+slot's; the Gloas format's 664 bytes), `sync.rs` (a real mainnet update, cut from the
+corpus' finality update: taken only when the store's head is old, not before its
+signature slot, not with a byte changed, once a slot), `swarmlc.rs` (read from the
+head dataset's owner only, and only its own slot's record; the live read).
+
 ## Not built, and why it is separate
 
 - **tx1 (PR 2):** a transaction older than the head's scan window reads as not seen
   today. tx1 names candidates `(block, position)` for a hash; each is proved by the
   block's verified body. It holds nothing newer than the last unit of 64 finalized
   blocks.
-- **The head (PR 3):** an `optimistic:<s>` record is a light-client optimistic update.
-  The loop has no consumer for one: it needs a check on the loop's own processor (the
-  committee's signature, two thirds, at most eight slots back) before it may move the
-  optimistic header. That is new verification code, and its own part.
 - **Headers from Swarm:** the window is still the peer's. A window from `hdr:<n>`
   records would be one lookup per header.
 

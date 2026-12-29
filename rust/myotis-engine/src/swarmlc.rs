@@ -23,6 +23,9 @@ const UPDATE: Duration = Duration::from_secs(8);
 /// The same for a finality update, which is in its record.
 const FINALITY: Duration = Duration::from_secs(3);
 
+/// The same for an optimistic update, of which the next slot brings the next.
+const OPTIMISTIC: Duration = Duration::from_secs(2);
+
 /// Epochs in a sync-committee period, by which the catalog's entry is found.
 const EPOCHS_PER_PERIOD: u64 = 256;
 
@@ -36,7 +39,11 @@ impl<S: RawChunks> SwarmLc<S> {
     /// `may_miss`: the node is told that the record may not exist, so that it gives up
     /// on one sooner.
     async fn object(&self, kind: Kind, key: u64, period: u64, budget: Duration, may_miss: bool) -> Option<Vec<u8>> {
-        let owner = self.0.lc_owner(period, kind as u8)?;
+        let owner = match kind {
+            // The newest head's records are the head dataset's.
+            Kind::Optimistic => self.0.optimistic_owner()?,
+            _ => self.0.lc_owner(period, kind as u8)?,
+        };
         let fetch = self.0.fetcher();
         // A node in its first seconds misses records that exist: not asked.
         if fetch.peers().is_some_and(|peers| peers < 4) {
@@ -71,6 +78,11 @@ impl<S: RawChunks> LcSource for SwarmLc<S> {
     fn finality(&self, epoch: u64) -> Answer {
         let this = SwarmLc(self.0.clone());
         Box::pin(async move { this.object(Kind::Finality, epoch, epoch / EPOCHS_PER_PERIOD, FINALITY, true).await })
+    }
+
+    fn optimistic(&self, slot: u64) -> Answer {
+        let this = SwarmLc(self.0.clone());
+        Box::pin(async move { this.object(Kind::Optimistic, slot, slot / (32 * EPOCHS_PER_PERIOD), OPTIMISTIC, true).await })
     }
 }
 
@@ -144,6 +156,38 @@ mod tests {
         });
     }
 
+    #[test]
+    fn an_optimistic_update_is_read_from_the_head_dataset() {
+        let (store, key, other) = (Arc::new(Store::default()), NodeKey::from_secret_bytes(&[14; 32]).unwrap(), NodeKey::from_secret_bytes(&[15; 32]).unwrap());
+        let (lc_owner, head_owner) = (store.add_soc(&key, &Default::default(), b"x"), store.add_soc(&other, &Default::default(), b"x"));
+        let catalog = |head_kinds: &str| {
+            let text = format!(
+                r#"{{"catalog": {{"schema": 1, "updated": "2026-12-28T00:00:00Z", "movedTo": null, "datasets": [
+                    {{"dataset": "lc1", "chain": 1, "owner": "{lc_owner:#x}", "status": "live", "firstPeriod": 1053,
+                      "kinds": [16, 17, 18], "paidUntil": "2027-02-07", "batches": []}},
+                    {{"dataset": "head", "chain": 1, "owner": "{head_owner:#x}", "status": "live", "kinds": [{head_kinds}], "rolling": true}}]}}}}"#
+            );
+            let source = Source::parse(&text).expect("the test's catalog");
+            SwarmLc(SwarmState::with_clock(Fetcher::new(Arc::clone(&store)), Slots::MAINNET, Catalogs::new(source, []), Box::new(|| NOW)))
+        };
+        let update = vec![9u8; 900];
+        let slot = 16_000_000;
+        store.add_soc(&other, &identifier(1, Kind::Optimistic, slot), &record(Kind::Optimistic, slot, &update, &store));
+        // The same identifier under the lc1 owner, and a record of another slot.
+        store.add_soc(&key, &identifier(1, Kind::Optimistic, slot + 1), &record(Kind::Optimistic, slot + 1, &update, &store));
+        store.add_soc(&other, &identifier(1, Kind::Optimistic, slot + 2), &record(Kind::Optimistic, slot, &update, &store));
+        let lc = catalog("18, 27, 29");
+        rt().block_on(async {
+            assert_eq!(lc.optimistic(slot).await, Some(update.clone()));
+            assert_eq!(lc.optimistic(slot + 1).await, None, "the head dataset's owner has none, whoever else has");
+            assert_eq!(lc.optimistic(slot + 2).await, None, "a record of another slot");
+            // A head dataset without optimistic records: not asked.
+            let asked = store.asked.lock().unwrap().len();
+            assert_eq!(catalog("27, 29").optimistic(slot).await, None);
+            assert_eq!(store.asked.lock().unwrap().len(), asked);
+        });
+    }
+
     /// Live, on Swarm mainnet: the update of the last whole sync-committee period and a
     /// finality update of the last epochs, read through the shipped catalog and decoded
     /// as the sync loop decodes them. Prints how long the reads take.
@@ -191,6 +235,22 @@ mod tests {
                 }
             }
             println!("a span of {} periods, three at a time: {got} read in {:?}", span.len(), started.elapsed());
+            // The optimistic records of the last slots, decoded as the sync loop decodes them.
+            let mut newest = None;
+            for s in (slot - 6..=slot).rev() {
+                let started = std::time::Instant::now();
+                let got = lc.optimistic(s).await;
+                println!("optimistic:{s}: {:?} bytes, {:?}", got.as_ref().map(Vec::len), started.elapsed());
+                if let Some(ssz) = got {
+                    use myotis_consensus::types::LightClientOptimisticUpdate;
+                    let fork = config.lc_fork_of_chunk(&[], ssz.len(), LightClientOptimisticUpdate::GLOAS_SIZE);
+                    let update = LightClientOptimisticUpdate::decode_for(fork, &ssz).expect("the optimistic update decodes");
+                    assert_eq!(update.signature_slot, s);
+                    newest = newest.or(Some(update.attested_header.beacon.slot));
+                }
+            }
+            println!("newest attested slot from the head dataset: {newest:?}, clock slot {slot}");
+            assert!(newest.is_some(), "no optimistic record of the last seven slots");
             let mut any = false;
             for e in (epoch - 14..epoch).rev() {
                 let started = std::time::Instant::now();

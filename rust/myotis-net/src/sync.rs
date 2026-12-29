@@ -23,7 +23,8 @@ use myotis_consensus::fork::{ForkSchedule, LcFork};
 use myotis_consensus::spec;
 use myotis_consensus::store::{FinalityOutcome, LightClientProcessor, LightClientStore};
 use myotis_consensus::types::{
-    HeaderExecution, LightClientBootstrap, LightClientFinalityUpdate, LightClientUpdate,
+    HeaderExecution, LightClientBootstrap, LightClientFinalityUpdate, LightClientOptimisticUpdate,
+    LightClientUpdate,
 };
 
 use crate::codec;
@@ -2908,6 +2909,8 @@ async fn run_sync(
         if source_finality(&config, &mut processor, &mut source_pace).await {
             resume.confirm();
         }
+        // And an optimistic update from it, where the store's head is slots old.
+        source_optimistic(&config, &mut processor, &mut source_pace).await;
         let poll =
             poll_finality(&config, &client, &mut pool, &mut processor, &mut clcache, &hunt.confirmed)
                 .await;
@@ -4192,6 +4195,8 @@ struct SourcePace {
     finality_given: Option<u64>,
     /// The clock epoch it was last asked for one without giving any, and how often.
     finality_missed: (u64, u32),
+    /// The clock slot it was last asked for an optimistic update in: once a slot.
+    optimistic_asked: Option<u64>,
 }
 
 impl SourcePace {
@@ -4255,6 +4260,51 @@ async fn source_finality(config: &ChainConfig, processor: &mut LightClientProces
         }
     }
     verified
+}
+
+/// Slots the store's optimistic header may be behind the clock before the source is
+/// asked for a newer one: while the peers serve, their finality poll keeps it within a
+/// slot or two, and the source is not needed.
+const SOURCE_OPTIMISTIC_LAG_SLOTS: u64 = 4;
+/// What reading one optimistic update from the source may take: it is one record, and
+/// the next slot brings the next.
+const SOURCE_OPTIMISTIC_BUDGET: Duration = Duration::from_secs(2);
+/// The most slots an optimistic update's signature may lie after the slot it attests:
+/// one, plus missed slots. An older header under a new signature slot is not taken (the
+/// store orders by the signature slot, which is not signed).
+const SOURCE_OPTIMISTIC_MAX_GAP: u64 = 8;
+
+/// An optimistic update from the config's source, applied by the loop's own processor
+/// ([`LightClientProcessor::apply_optimistic_update`]: the committee's signature, two
+/// thirds at least), when the store's optimistic header is slots behind the clock:
+/// after a start or a pause, or while no peer serves. Asked once a clock slot, for the
+/// records of that slot and the two before it. Whether one moved the header.
+async fn source_optimistic(config: &ChainConfig, processor: &mut LightClientProcessor, pace: &mut SourcePace) -> bool {
+    let Some(source) = lc_source(config).filter(|source| source.ready()) else { return false };
+    let now = config.current_slot_estimate();
+    if now < 3 || processor.store.optimistic_slot() + SOURCE_OPTIMISTIC_LAG_SLOTS >= now || pace.optimistic_asked == Some(now) {
+        return false;
+    }
+    pace.optimistic_asked = Some(now);
+    // All at once, each by the budget on its own, the newest applied first.
+    let read = futures::future::join_all(
+        [now, now - 1, now - 2].map(|s| async move { tokio::time::timeout(SOURCE_OPTIMISTIC_BUDGET, source.optimistic(s)).await.ok().flatten() }),
+    )
+    .await;
+    let mut advanced = false;
+    for ssz in read.into_iter().flatten() {
+        let fork = config.lc_fork_of_chunk(&[], ssz.len(), LightClientOptimisticUpdate::GLOAS_SIZE);
+        let Ok(update) = LightClientOptimisticUpdate::decode_for(fork, &ssz) else { continue };
+        let attested = update.attested_header.beacon.slot;
+        if update.signature_slot > now || update.signature_slot.saturating_sub(attested) > SOURCE_OPTIMISTIC_MAX_GAP {
+            continue;
+        }
+        if processor.apply_optimistic_update(&update) == FinalityOutcome::Advanced {
+            tracing::info!(optimistic_slot = processor.store.optimistic_slot(), attested, "optimistic update applied from the light-client source");
+            advanced = true;
+        }
+    }
+    advanced
 }
 
 /// The LC hunt's state, owned by the sync loop and lent to `catch_up`: probe
@@ -6828,6 +6878,93 @@ mod tests {
         let config = ChainConfig::mainnet();
         config.lc_source.set(Arc::new(CorpusSource { first: first + 3, updates: vec![updates[3].clone()], finality: None, asked: Default::default() }));
         assert_eq!(source_catch_up(&config, &mut processor, &mut resume, &mut persisted).await, 1);
+    }
+
+    /// A source of optimistic updates by signature slot.
+    struct OptimisticSource {
+        held: HashMap<u64, Vec<u8>>,
+        asked: std::sync::Mutex<Vec<u64>>,
+    }
+
+    impl crate::lcsource::LcSource for OptimisticSource {
+        fn ready(&self) -> bool {
+            true
+        }
+        fn update(&self, _period: u64) -> crate::lcsource::Answer {
+            Box::pin(async { None })
+        }
+        fn finality(&self, _epoch: u64) -> crate::lcsource::Answer {
+            Box::pin(async { None })
+        }
+        fn optimistic(&self, slot: u64) -> crate::lcsource::Answer {
+            self.asked.lock().unwrap().push(slot);
+            let held = self.held.get(&slot).cloned();
+            Box::pin(async move { held })
+        }
+    }
+
+    /// The optimistic update a pre-Gloas finality update holds: its attested header,
+    /// its sync aggregate and its signature slot, in the optimistic update's own layout.
+    fn optimistic_of(finality: &[u8]) -> Vec<u8> {
+        let offset = |at: usize| u32::from_le_bytes(finality[at..at + 4].try_into().unwrap()) as usize;
+        let (attested, finalized) = (offset(0), offset(4));
+        assert!(attested < finalized, "the attested header comes first");
+        // offsets (8) ‖ finality branch ‖ aggregate (160) ‖ signature slot (8) ‖ headers
+        let mut out = (LightClientOptimisticUpdate::FIXED_SIZE as u32).to_le_bytes().to_vec();
+        out.extend_from_slice(&finality[attested - 168..attested]);
+        out.extend_from_slice(&finality[attested..finalized]);
+        out
+    }
+
+    #[tokio::test]
+    async fn the_source_is_asked_for_an_optimistic_update_when_the_stores_head_is_slots_old() {
+        let Some((mut processor, updates, dir)) = corpus() else { return };
+        let first = processor.store.current_period();
+        let walk = config_at(CORPUS_SLOT);
+        walk.lc_source.set(Arc::new(CorpusSource { first, updates, finality: None, asked: Default::default() }));
+        let (mut resume, mut persisted) = (ResumeGuard::fresh(), 0u64);
+        while source_catch_up(&walk, &mut processor, &mut resume, &mut persisted).await == SOURCE_SPAN as usize {}
+        let finality = std::fs::read(dir.join("002-finality.ssz")).expect("the corpus has a finality update that applies");
+        let ssz = optimistic_of(&finality);
+        let update = LightClientOptimisticUpdate::decode(&ssz).expect("decodes");
+        let signed = update.signature_slot;
+        let source = |held: Vec<(u64, Vec<u8>)>| Arc::new(OptimisticSource { held: held.into_iter().collect(), asked: Default::default() });
+        let (before, finalized) = (processor.store.optimistic_slot(), processor.store.finalized_slot());
+        assert!(before < signed);
+        // A clock before the signature: asked, and what it gave not taken.
+        let early = config_at(signed - 1);
+        let early_source = source(vec![(signed - 1, ssz.clone())]);
+        early.lc_source.set(early_source.clone());
+        assert!(!source_optimistic(&early, &mut processor, &mut SourcePace::default()).await);
+        assert_eq!(early_source.asked.lock().unwrap().as_slice(), &[signed - 1, signed - 2, signed - 3]);
+        // One byte of the signed header changed: the committee did not sign it.
+        let mut forged = ssz.clone();
+        *forged.last_mut().unwrap() ^= 1;
+        let config = config_at(signed + 1);
+        config.lc_source.set(source(vec![(signed, forged), (signed - 1, vec![7; 300])]));
+        assert!(!source_optimistic(&config, &mut processor, &mut SourcePace::default()).await);
+        assert_eq!(processor.store.optimistic_slot(), before);
+        // The real one moves the optimistic header, and only that; once a slot.
+        let config = config_at(signed + 1);
+        let live = source(vec![(signed, ssz.clone())]);
+        config.lc_source.set(live.clone());
+        let mut pace = SourcePace::default();
+        assert!(source_optimistic(&config, &mut processor, &mut pace).await);
+        assert_eq!((processor.store.optimistic_slot(), processor.store.finalized_slot()), (signed, finalized));
+        assert_eq!(processor.store.optimistic_header().unwrap().beacon.slot, update.attested_header.beacon.slot);
+        assert!(!source_optimistic(&config, &mut processor, &mut pace).await);
+        // The store's head is current now: not asked at all.
+        assert!(!source_optimistic(&config, &mut processor, &mut SourcePace::default()).await);
+        assert_eq!(live.asked.lock().unwrap().len(), 3);
+        // Slots later it is old again, and the same update moves nothing.
+        let later = config_at(signed + 20);
+        later.lc_source.set(source(vec![(signed + 20, ssz.clone())]));
+        assert!(!source_optimistic(&later, &mut processor, &mut SourcePace::default()).await);
+        // No source, and one that is coming up: nothing.
+        assert!(!source_optimistic(&config_at(signed + 20), &mut processor, &mut SourcePace::default()).await);
+        let coming = config_at(signed + 20);
+        coming.lc_source.set(Arc::new(NotReady));
+        assert!(!source_optimistic(&coming, &mut processor, &mut SourcePace::default()).await);
     }
 
     #[tokio::test]
