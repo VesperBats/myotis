@@ -1,6 +1,6 @@
 # The Swarm client, part 7: the API
 
-Status: 2026-12-29. Built: the settings (PR 1 below) and the status field (PR 2).
+Status: 2026-12-29. Built: the settings (PR 1 below) and the status field (PR 2),
 the 60-second rule with the single `latest` (PR 3), the switch in the desktop and
 Android apps (PR 4). Not built: the source on results. Part of [swarm-client-plan.md](swarm-client-plan.md).
 
@@ -57,8 +57,8 @@ data" says; the status field of PR 2 will say so per chain.
 | Daemon | `-Dmyotis.swarm.settings=<json>` (Gradle `-PswarmSettings`), a refusal stops the start |
 | `myotis-rpcd` | `--swarm-settings <json>`, a refusal stops the start |
 
-Not yet: a control in the desktop, Android and iOS apps (with the status field, PR 2;
-iOS links no Swarm reader and will refuse a dataset turned on), and the Node addon.
+The control in the desktop and Android apps is PR 4 below. Not yet: the Node addon
+(iOS links no Swarm reader and will refuse a dataset turned on).
 
 ## The status (PR 2)
 
@@ -103,8 +103,8 @@ on results (PR 3).
 
 Same ABI 65 as the settings (neither is in a release). Not yet: the row on iOS (its
 engine links no reader and reports null), the catalog in the apps' row (the status
-and the RPC carry it), and a control to change the settings from the apps (its own
-PR, with the persisted choice).
+and the RPC carry it). The control to change the settings from the apps is PR 4
+below.
 
 ## The 60-second rule, and one `latest` (PR 3)
 
@@ -257,6 +257,13 @@ setting for the daemon, `myotis-rpcd` and library users.
   parser, and a host only sets what a user chose.
 - The environment switches are removed without a fallback, and a variable still set
   is not warned about (they were never in a release).
+- The apps have one switch for all four datasets, not four (reasons under PR 4).
+- The apps have no control for the staleness limit: the rule's 60 seconds apply. The
+  engine setting `latestMaxAgeSeconds` stays for the daemon, `myotis-rpcd` and library
+  users.
+- When the Rust engine refuses the datasets (a build without the reader), the stored
+  preference is switched off with a log line and the switch follows; the user is not
+  told in a dialog.
 - No changelog entry yet, although from the status part on a build shows something
   new: a "Swarm" row reading "off" on mainnet (desktop, Android, Rust engine) and a
   `swarm` key in `myotis_status` and the daemon's `status`. The entry is written with
