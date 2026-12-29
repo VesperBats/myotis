@@ -3,10 +3,14 @@
 //! `set_swarm_settings_json`. All off until a host turns one on.
 //!
 //! ```json
-//! {"state": true, "lightClient": true, "blocks": true, "transactions": true}
+//! {"state": true, "lightClient": true, "blocks": true, "transactions": true,
+//!  "latestMaxAgeSeconds": 60}
 //! ```
 //!
-//! Each key is optional and `false` when left out; the settings are applied whole, so a
+//! `latestMaxAgeSeconds`: how old the newest block on Swarm may be that `latest` is
+//! served at, 0 to 60 (60 when left out; 0: the peers alone answer the latest data; a
+//! longer limit is refused, as the rule says). Each other key is optional and `false`
+//! when left out; the settings are applied whole, so a
 //! key left out turns its dataset off. Anything else (an unknown key, a value that is
 //! not a boolean, a key given twice, a dataset turned on in a build without the Swarm
 //! reader) refuses the whole settings with the permanent `-32602`, and what was set
@@ -23,7 +27,7 @@ use crate::eljson;
 use std::sync::Mutex;
 
 /// The datasets read from Swarm first.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
     /// Accounts, storage and code (state1).
     pub state: bool,
@@ -33,6 +37,20 @@ pub struct Settings {
     pub blocks: bool,
     /// Where a transaction was mined (tx1).
     pub transactions: bool,
+    /// How old, by its timestamp, the newest block on Swarm may be that `latest` is
+    /// served at: [`MAX_LATEST_AGE_SECS`] at most, 0 for never (the peers alone answer
+    /// the latest data).
+    pub latest_max_age_secs: u64,
+}
+
+/// The rule's limit (`.claude/agent/data-sources.md`, *Stale*): a host may set a shorter
+/// one, never a longer.
+pub const MAX_LATEST_AGE_SECS: u64 = 60;
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { state: false, light_client: false, blocks: false, transactions: false, latest_max_age_secs: MAX_LATEST_AGE_SECS }
+    }
 }
 
 impl Settings {
@@ -42,7 +60,7 @@ impl Settings {
     }
 }
 
-static SETTINGS: Mutex<Settings> = Mutex::new(Settings { state: false, light_client: false, blocks: false, transactions: false });
+static SETTINGS: Mutex<Settings> = Mutex::new(Settings { state: false, light_client: false, blocks: false, transactions: false, latest_max_age_secs: MAX_LATEST_AGE_SECS });
 
 /// Runs `apply` on the settings in force while no change can come between: for the
 /// readers that keep a switch of their own.
@@ -125,26 +143,26 @@ pub(crate) const fn reader_linked() -> bool {
     cfg!(feature = "swarm") && !cfg!(target_os = "ios")
 }
 
-/// An object of booleans whose keys are all distinct, in the order given.
-struct Flags(Vec<(String, bool)>);
+/// An object whose keys are all distinct, in the order given.
+struct Members(Vec<(String, serde_json::Value)>);
 
-impl<'de> serde::Deserialize<'de> for Flags {
+impl<'de> serde::Deserialize<'de> for Members {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct Visitor;
         impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = Flags;
+            type Value = Members;
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("an object of booleans")
+                f.write_str("an object")
             }
-            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Flags, A::Error> {
-                let mut flags: Vec<(String, bool)> = Vec::new();
-                while let Some((key, value)) = map.next_entry::<String, bool>()? {
-                    if flags.iter().any(|(k, _)| *k == key) {
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Members, A::Error> {
+                let mut members: Vec<(String, serde_json::Value)> = Vec::new();
+                while let Some((key, value)) = map.next_entry::<String, serde_json::Value>()? {
+                    if members.iter().any(|(k, _)| *k == key) {
                         return Err(serde::de::Error::custom(format!("\"{key}\" is given twice")));
                     }
-                    flags.push((key, value));
+                    members.push((key, value));
                 }
-                Ok(Flags(flags))
+                Ok(Members(members))
             }
         }
         d.deserialize_map(Visitor)
@@ -153,15 +171,22 @@ impl<'de> serde::Deserialize<'de> for Flags {
 
 /// The settings `json` names, or why it is refused.
 pub fn parse(json: &str) -> Result<Settings, String> {
-    let Flags(flags) = serde_json::from_str(json).map_err(|e| format!("the Swarm settings are not an object of booleans: {e}"))?;
+    let Members(members) = serde_json::from_str(json).map_err(|e| format!("the Swarm settings are not an object: {e}"))?;
     let mut settings = Settings::default();
-    for (key, on) in flags {
+    for (key, value) in members {
+        let flag = || value.as_bool().ok_or_else(|| format!("the Swarm setting \"{key}\" is not true or false"));
         match key.as_str() {
-            "state" => settings.state = on,
-            "lightClient" => settings.light_client = on,
-            "blocks" => settings.blocks = on,
-            "transactions" => settings.transactions = on,
-            other => return Err(format!("unknown Swarm setting \"{other}\" (state, lightClient, blocks, transactions)")),
+            "state" => settings.state = flag()?,
+            "lightClient" => settings.light_client = flag()?,
+            "blocks" => settings.blocks = flag()?,
+            "transactions" => settings.transactions = flag()?,
+            // A longer limit than the rule's is refused, not shortened.
+            "latestMaxAgeSeconds" => {
+                settings.latest_max_age_secs = value.as_u64().filter(|secs| *secs <= MAX_LATEST_AGE_SECS).ok_or_else(|| {
+                    format!("the Swarm setting \"latestMaxAgeSeconds\" is not a whole number from 0 to {MAX_LATEST_AGE_SECS}")
+                })?;
+            }
+            other => return Err(format!("unknown Swarm setting \"{other}\" (state, lightClient, blocks, transactions, latestMaxAgeSeconds)")),
         }
     }
     if settings.any() && !reader_linked() {
@@ -203,7 +228,7 @@ mod tests {
 
     #[test]
     fn settings_are_applied_whole_or_refused() {
-        let all = Settings { state: true, light_client: true, blocks: true, transactions: true };
+        let all = Settings { state: true, light_client: true, blocks: true, transactions: true, ..Settings::default() };
         assert_eq!(parse("{}"), Ok(Settings::default()));
         assert_eq!(parse(r#"{"state": false, "blocks": false}"#), Ok(Settings::default()));
         if reader_linked() {
@@ -211,6 +236,13 @@ mod tests {
             assert_eq!(parse(r#"{"blocks": true}"#), Ok(Settings { blocks: true, ..Settings::default() }), "a key left out is off");
         } else {
             assert!(parse(r#"{"blocks": true}"#).unwrap_err().contains("not linked"));
+        }
+        // The limit: 60 unless set, 0 to 60, a longer one refused and not shortened.
+        assert_eq!(parse("{}").unwrap().latest_max_age_secs, 60);
+        assert_eq!(parse(r#"{"latestMaxAgeSeconds": 0}"#).unwrap().latest_max_age_secs, 0);
+        assert_eq!(parse(r#"{"latestMaxAgeSeconds": 24}"#).unwrap().latest_max_age_secs, 24);
+        for refused in [r#"{"latestMaxAgeSeconds": 61}"#, r#"{"latestMaxAgeSeconds": -1}"#, r#"{"latestMaxAgeSeconds": 1.5}"#, r#"{"latestMaxAgeSeconds": "60"}"#, r#"{"latestMaxAgeSeconds": true}"#] {
+            assert!(parse(refused).is_err(), "{refused}");
         }
         for refused in [r#"{"state": 1}"#, r#"{"State": true}"#, r#"{"addr": false}"#, r#"{"state": false, "state": false}"#, "[]", "true", "", r#"{"state": "on"}"#] {
             assert!(parse(refused).is_err(), "{refused}");

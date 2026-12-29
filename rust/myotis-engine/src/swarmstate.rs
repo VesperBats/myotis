@@ -304,6 +304,31 @@ impl<S: RawChunks> SwarmState<S> {
         false
     }
 
+    /// The newest block the dataset is known to hold, by its `ready` records: looked for
+    /// anew if no probe has run in this slot and none runs now. `None` while the catalog
+    /// names no dataset for block `head` or no record was found yet.
+    ///
+    /// This is what `latest` may be served at (`follow_latest`): the publisher's word for
+    /// where the dataset is, which the reader's anchor takes only for a block it attests
+    /// itself.
+    pub(crate) async fn newest(&self, head: u64) -> Option<Ready> {
+        let owner = self.place(head, Part::Accounts)?;
+        let slot = self.0.slots.at((self.0.now)());
+        let due = {
+            let mut reach = self.0.reach.lock().ok()?;
+            let due = reach.probed != Some(slot) && !reach.probing;
+            if due {
+                reach.probed = Some(slot);
+                reach.probing = true;
+            }
+            due
+        };
+        if due {
+            self.probe(owner, slot).await;
+        }
+        self.0.reach.lock().ok()?.ready.clone()
+    }
+
     /// Looks for the newest `ready` record at `slot` and the few before it, all at once.
     /// The record is its publisher's word for how far the dataset reaches, which only
     /// decides whether a read is tried: what a read answers is proved by the read.
@@ -755,6 +780,10 @@ impl<S: RawChunks> StateSource for SwarmState<S> {
         self.0.on.load(Ordering::Relaxed)
     }
 
+    fn latest_max_age_secs(&self) -> u64 {
+        crate::swarmsettings::get().latest_max_age_secs
+    }
+
     fn account(&self, state_root: [u8; 32], block: u64, address: [u8; 20]) -> Answer<AccountValues> {
         let this = self.clone();
         Box::pin(async move { Some(values(this.account_at(B256::from(state_root), block, keccak256(address)).await?)) })
@@ -818,6 +847,28 @@ const KEEPER_TICK: Duration = Duration::from_secs(30);
 /// twice, and every read ends on one.
 const CATALOG_READ: Duration = Duration::from_secs(150);
 
+/// How often the newest block of the state dataset is looked for, for `latest`: a few
+/// times a slot, since the publisher writes a slot's record some seconds into it.
+const LATEST_TICK: Duration = Duration::from_secs(3);
+
+/// Tells `reader` where `latest` may be served: at the newest block the state dataset
+/// holds, while the state dataset is on, the host's limit is not 0 and the node can be
+/// asked; else at the light client's head. The reader's anchor takes that block only if
+/// it attests it, it is an ancestor of its head and no older than the limit, and never
+/// takes `latest` back (`ExecAnchor::serve_latest_at`).
+async fn follow_latest<S: RawChunks>(state: &SwarmState<S>, reader: &myotis_net::el::reader::ElReader) {
+    let settings = crate::swarmsettings::get();
+    let asked = settings.state
+        && settings.latest_max_age_secs > 0
+        && !crate::swarmnode::tor_on()
+        && !state.0.fetch.peers().is_some_and(|peers| peers < crate::swarmsettings::READY_PEERS);
+    let newest = match (asked, reader.light_client_head_number()) {
+        (true, Some(head)) => state.newest(head).await,
+        _ => None,
+    };
+    reader.serve_latest_at(newest.map(|ready| (ready.block, ready.block_hash.0, ready.state_root.0)), settings.latest_max_age_secs);
+}
+
 /// The host changed the settings (called while they cannot change again): the state
 /// reader's own switch follows at once, and with every dataset off the node is no
 /// longer wanted. The other readers ask the settings when they are asked; a node that
@@ -869,6 +920,18 @@ pub fn install(
     if settings.any() {
         tracing::info!(?settings, "Swarm datasets are read before the peers");
     }
+    // What `latest` is served at follows the state dataset's newest block, for as long
+    // as the reader lives.
+    let (follower, followed) = (state.clone(), Arc::downgrade(reader));
+    rt.spawn(async move {
+        loop {
+            match followed.upgrade() {
+                Some(reader) if !reader.is_stopping() => follow_latest(&follower, &reader).await,
+                _ => break,
+            }
+            tokio::time::sleep(LATEST_TICK).await;
+        }
+    });
     let (state, alive, dir) = (state.clone(), Arc::downgrade(reader), dir.map(std::path::Path::to_path_buf));
     rt.spawn(async move {
         // Until the reader is torn down or gone. A pause or stop stops the node right

@@ -1246,7 +1246,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_myotis_engine_checksum_func_set_stale_anchor_policy() and 0xFFFF) != 43543) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_myotis_engine_checksum_func_set_swarm_settings_json() and 0xFFFF) != 22795) {
+    if ((lib.uniffi_myotis_engine_checksum_func_set_swarm_settings_json() and 0xFFFF) != 19399) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_myotis_engine_checksum_func_set_tor_enabled() and 0xFFFF) != 54390) {
@@ -2735,7 +2735,9 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
          * `false` when left out, applied whole. `{}`, or the permanent
          * `{"error","code":-32602}` (an unknown key, a value that is not a boolean, a key
          * given twice, a dataset turned on in a build without the Swarm reader or on iOS). Mainnet only: on another chain a
-         * dataset that is on reads nothing from Swarm. ABI >= 65.
+         * dataset that is on reads nothing from Swarm. `"latestMaxAgeSeconds": 0..=60` (60
+         * when left out): how old the newest block on Swarm may be that `latest` is served at;
+         * 0: the peers alone answer the latest data; more than 60 is refused. ABI >= 65.
          */ fun `setSwarmSettingsJson`(`settingsJson`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCall() { _status ->

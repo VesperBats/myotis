@@ -38,6 +38,13 @@ pub trait StateSource: Send + Sync + 'static {
         true
     }
 
+    /// How old, by its timestamp, the block may be that this source answers the latest
+    /// data from: [`STALE_AFTER_SECS`] at most, less where the host prefers the peers'
+    /// newer block, 0 for never (the peers alone answer the latest data).
+    fn latest_max_age_secs(&self) -> u64 {
+        STALE_AFTER_SECS
+    }
+
     /// The account `address` in the state under `state_root`, the state root of block
     /// `block`: its values, with `exists` false for an account the state does not hold.
     /// `None` when this source cannot say.

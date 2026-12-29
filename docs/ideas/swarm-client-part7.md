@@ -1,8 +1,8 @@
 # The Swarm client, part 7: the API
 
 Status: 2026-12-29. Built: the settings (PR 1 below) and the status field (PR 2).
-Not built: a control in the apps, the source on results (PR 3), the 60-second rule
-with the single `latest` (PR 4). Part of [swarm-client-plan.md](swarm-client-plan.md).
+the 60-second rule with the single `latest` (PR 3). Not built: a control in the apps,
+the source on results. Part of [swarm-client-plan.md](swarm-client-plan.md).
 
 ## The settings (PR 1)
 
@@ -11,9 +11,11 @@ the engine's process (`MYOTIS_SWARM_STATE`, `_LC`, `_BLOCKS`, `_TX`), which no h
 could set for a user and no app can set at all. They are gone. The host sets:
 
 ```json
-{"state": true, "lightClient": true, "blocks": true, "transactions": true}
+{"state": true, "lightClient": true, "blocks": true, "transactions": true,
+ "latestMaxAgeSeconds": 60}
 ```
 
+- `latestMaxAgeSeconds`: see *The 60-second rule* below; 0 to 60, 60 when left out.
 - `state`: accounts, storage and code from state1, before the peers.
 - `lightClient`: light-client updates and finality updates from lc1, and the newest
   head from the head dataset's optimistic updates.
@@ -91,6 +93,65 @@ on results (PR 3).
 Same ABI 65 as the settings (neither is in a release). Not yet: the row on iOS (its
 engine links no reader and reports null), and a control to change the settings from
 the apps (PR 3 of the apps, with the persisted choice).
+
+## The 60-second rule, and one `latest` (PR 3)
+
+The rule (`.claude/agent/data-sources.md`): Swarm is stale when the newest block it can
+answer from is more than 60 seconds old by that block's timestamp; `latest` is one
+block for every method, the newest block Swarm can answer from while it is not stale,
+else the head from p2p; it never goes back because the source changed.
+
+Before this part a read of the latest state was always at the light client's head. The
+state dataset is a slot or two behind that head, so Swarm almost never had the block
+asked for and the peers answered: "Swarm first" did nothing for the latest state.
+
+**Where it is decided: the anchor** (`rust/myotis-net/src/el/anchor.rs`,
+`served_below_head`). The anchor already remembers its last 128 optimistic heads, each
+attested by the sync committee when it was the head, with the proven parent links
+between them. A source of state may ask for `latest` to be served at one of them
+(`ExecAnchor::serve_latest_at(number, hash, state_root, max age)`). While that holds,
+every getter of the optimistic head answers with that block: its number, hash, state
+root, timestamp and slot. So `eth_blockNumber`, blocks and receipts by `latest`,
+account, storage and code reads, calls, the scan for a transaction and the header
+windows all name the same block, by construction, and a peer asked for the same read
+proves at that block's root. To the reader it is as if the light client were a slot or
+two behind, which it handles every day.
+
+**What is taken from the source: only which attested block is asked for.** The block
+must be in the ring with that hash and state root, linked to the current head by
+proven parent hashes, above the finalized block, and its timestamp no older than the
+limit. Anything else (another hash, a block above the head, a gap in the ring, an old
+block) is not served, and `latest` is the light client's head.
+
+**Never back.** If the block last served is above the one the source asks for and is
+still an ancestor of the head, `latest` stays at that block, answered by the peers,
+until the source has reached it; if it grows older than the limit meanwhile, the head
+is served. A block last served that a reorg replaced holds nothing back.
+
+**Who asks** (`swarmstate::follow_latest`): every 3 seconds, for as long as a mainnet
+reader lives, the engine looks for the newest `ready` record of the state dataset (one
+probe a slot, as before) and tells the reader. Not while `state` is off, the limit is
+0, Tor routing is on or the node has too few peers: then the light client's head is
+asked for.
+
+**The limit** is part of the settings: `"latestMaxAgeSeconds"`, 0 to 60, 60 when left
+out. 0: `latest` is the light client's head always, and Swarm is not asked for the
+latest state at all. More than 60 is refused, not shortened.
+
+**What a user sees:** with `state` on, `eth_blockNumber` is a block or two behind what
+it was (the status's `optimisticBlockNumber`, which every host reports, follows the
+anchor), and latest reads are answered from Swarm. With it off, or the limit 0,
+nothing changes.
+
+Tests: `anchor.rs` (`latest_is_served_at_a_sources_block_only_while_fresh_attested_and_never_back`:
+every getter agrees; hold at the block last served until the source reaches it;
+refused: another hash, another state root, a block above the head, the finalized
+block, a block older than the limit, a gap in the ring; a reorg; a limit of 0), the
+settings test (the limit's range). Not tested end to end: the follower against a
+running node (part 9's live tests).
+
+Not in it: the `eth_getLogs` exception of the rule (the log index's top for `latest`
+while at most 4 blocks behind) is unchanged and now measured against the block served.
 
 ## Decisions made here, for the owner
 

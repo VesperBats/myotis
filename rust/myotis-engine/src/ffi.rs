@@ -618,7 +618,9 @@ pub fn set_address_history_config_json(config_json: String) -> String {
 /// `false` when left out, applied whole. `{}`, or the permanent
 /// `{"error","code":-32602}` (an unknown key, a value that is not a boolean, a key
 /// given twice, a dataset turned on in a build without the Swarm reader or on iOS). Mainnet only: on another chain a
-/// dataset that is on reads nothing from Swarm. ABI >= 65.
+/// dataset that is on reads nothing from Swarm. `"latestMaxAgeSeconds": 0..=60` (60
+/// when left out): how old the newest block on Swarm may be that `latest` is served at;
+/// 0: the peers alone answer the latest data; more than 60 is refused. ABI >= 65.
 #[uniffi::export]
 pub fn set_swarm_settings_json(settings_json: String) -> String {
     crate::host::set_swarm_settings_json(&settings_json)

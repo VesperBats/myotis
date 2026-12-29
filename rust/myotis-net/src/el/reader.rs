@@ -6518,6 +6518,19 @@ impl ElReader {
         self.anchor.optimistic_block_number()
     }
 
+    /// Asks for `latest` to be served at a recent head a source of state holds
+    /// (`(number, hash, state_root)`), while that block is at most `max_age_secs` old;
+    /// `None`: at the light client's head. The anchor serves a block only if it
+    /// attests it and never takes `latest` back ([`ExecAnchor::serve_latest_at`]).
+    pub fn serve_latest_at(&self, pin: Option<(u64, [u8; 32], [u8; 32])>, max_age_secs: u64) {
+        self.anchor.serve_latest_at(pin, max_age_secs.min(crate::el::statesource::STALE_AFTER_SECS));
+    }
+
+    /// The light client's own head block number, whatever block `latest` is served at.
+    pub fn light_client_head_number(&self) -> Option<u64> {
+        self.anchor.light_client_head().map(|(number, _)| number)
+    }
+
     /// The finalized execution block number, or 0 before the anchor has one.
     pub fn finalized_block_number(&self) -> u64 {
         self.anchor.finalized_execution().map(|f| f.block_number).unwrap_or(0)
@@ -6701,10 +6714,13 @@ impl ElReader {
                 let (number, root, timestamp) = self.anchor.optimistic_execution()?;
                 // For the latest data, a source's block older than this is stale, and
                 // the peers answer (`.claude/agent/data-sources.md`, *Stale*). The
-                // block is the anchor's here, the same whoever answers, so this only
-                // decides who is asked; a head without a timestamp counts as stale.
+                // block is the anchor's here, the same whoever answers (the block
+                // `latest` is served at, `ExecAnchor::serve_latest_at`), so this only
+                // decides who is asked; a head without a timestamp counts as stale,
+                // and with a limit of 0 the source is never asked for the latest data.
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-                if timestamp == 0 || now.saturating_sub(timestamp) > crate::el::statesource::STALE_AFTER_SECS {
+                let limit = source.latest_max_age_secs().min(crate::el::statesource::STALE_AFTER_SECS);
+                if timestamp == 0 || limit == 0 || now.saturating_sub(timestamp) > limit {
                     return None;
                 }
                 let attested = self.anchor.find_state_root(&root)?;
