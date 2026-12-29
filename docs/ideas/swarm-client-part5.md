@@ -141,19 +141,28 @@ as not seen, for `eth_getTransactionByHash` and `eth_getTransactionReceipt` alik
   node's anchored window or, deeper, the checkpoint table; the body from a peer or,
   with part 5a, from blocks1, against that header's `transactionsRoot`), and the bytes
   at the candidate's position must hash to the hash asked for. Only candidates at or
-  below the finalized block are looked at, the newest four. Everything after that (the
-  receipt, the transaction's fields) is today's code on a location found this way.
+  below the finalized block are looked at, the newest four. What follows (the
+  transaction's fields) is today's code on a location found this way. The receipt
+  read differs in one point: for a location more than 512 blocks below the finalized
+  block it asks only the peers that may hold the block and does not charge one that
+  answers that it has no receipts, as the reads by number do.
 - **What the index cannot do:** make a wrong answer. A wrong record, a fingerprint
   shared by two hashes or a forged bucket ends in a block that does not have the hash
   at that position, and is dropped. It can leave a transaction out: that hash reads as
   not seen, as it does today.
-- **What a lookup reads** (`SwarmTx::lookup`): the origin, the newest head record
-  (guessed from the clock, then searched: down in doubling steps to one that is there,
-  up to the first that is missing, then between; kept for 5 minutes), the descriptor
-  of every slice of the head's cover (kept, they never change) and in each the one
-  bucket of the hash, all slices at once. A paged bucket's pages file is read whole and
-  checked whole (at most 16 MiB). 7 seconds for all of it; what was read of the head
-  and the descriptors is kept when the time runs out.
+- **What a lookup reads** (`SwarmTx::lookup`): the origin, the newest head record,
+  the descriptor of every slice of the head's cover (kept, they never change; at most
+  64 slices) and in each the one bucket of the hash, all slices at once. A paged
+  bucket's pages file is read whole and checked whole (at most 16 MiB). 7 seconds for
+  all of it.
+- **The head search** (`SwarmTx::search`): the clock's guess first, then below it in
+  doubling steps to a record that is there, then by halves to the newest. Every clean
+  answer is kept (the newest found, the lowest missing), so a search that is cut goes
+  on from there; a node that cannot answer (not ready, stopped, failing) decides
+  nothing. A cold index is searched inside the lookup, with half its time. A head
+  found is used for 5 minutes; after that it still serves the lookups at once, and a
+  newer one is looked for beside them, one search an owner at a time. Heads and
+  descriptors outlive a chain's pause.
 - **What the Swarm network sees:** the addresses of the buckets asked for, one per
   slice. A bucket is a range of hash prefixes and holds a few hundred transactions of
   its slice (a unit's slice has about 70 buckets for about 18,000 transactions), so

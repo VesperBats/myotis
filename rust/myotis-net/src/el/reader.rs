@@ -1182,6 +1182,14 @@ struct TxLocation {
     tx_count: usize,
 }
 
+/// Whether the transaction source is asked for a hash now. Not for a transaction this
+/// node broadcast at a head (`broadcast_at`) the `finalized` block has not passed: the
+/// index holds finalized blocks only, so it cannot be in it. And not before `next`, the
+/// time the last try set.
+fn tx_source_due(broadcast_at: Option<u64>, finalized: u64, next: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    !broadcast_at.is_some_and(|at| at >= finalized) && next.is_none_or(|next| now >= next)
+}
+
 /// The candidates of a transaction source that are looked at: those at or below the
 /// `finalized` block, newest first, each once, at most [`TX_SOURCE_CANDIDATES`].
 fn sourced_candidates(mut candidates: Vec<(u64, u32)>, finalized: u64) -> Vec<(u64, u32)> {
@@ -10682,6 +10690,12 @@ impl ElReader {
         // (only the LOCATION is cached), matching Java.
         let peers = self.pool.snap_peers().await;
         let loc = &loc;
+        // A location from the transaction source can lie deep below the finalized
+        // block, where a peer that pruned history has no receipts and says so: as the
+        // reads by number do there, only the peers that may hold the block are asked,
+        // and a miss of that kind is no fault of the peer.
+        let deep = self.finalized_block_number().saturating_sub(loc.header.number) > BLOCK_LOOKBACK_MAX;
+        let peers = if deep { deep_read_peers(peers, loc.header.number, false, |p| p.earliest_block()) } else { peers };
         // Where no peer serves them (none there, or all failed, each judged by its
         // own answer): the block source, before the read fails.
         let rescue = |e: String| async move {
@@ -10710,7 +10724,7 @@ impl ElReader {
                 |peer| async move { self.receipt_from(&peer, loc).await },
                 |_: &VerifiedReceipt| true,
                 |_: &VerifiedReceipt| true,
-                |_: &str| false,
+                |e: &str| deep && deep_unavailable(e),
                 "verifiable receipts",
             )
             .await;
@@ -11191,11 +11205,9 @@ impl ElReader {
         // most once in TX_SOURCE_AGAIN for a hash it answered, and in TX_SOURCE_RETRY for
         // one it could not be read for (a wallet polls every few seconds).
         // Under the hash's lock, so that polls of one hash ask once.
-        // Not for a transaction this node broadcast at a head the finalized block has
-        // not passed: the index holds finalized blocks only, so it cannot be in it.
         let finalized = self.finalized_block_number();
-        let too_new = self.sent_tx_watch.lock().unwrap().broadcast_head(&tx_hash).is_some_and(|at| at >= finalized);
-        if st.found.is_none() && !too_new && self.tx_source().is_some() && st.source_next.is_none_or(|at| std::time::Instant::now() >= at) {
+        let broadcast_at = self.sent_tx_watch.lock().unwrap().broadcast_head(&tx_hash);
+        if st.found.is_none() && self.tx_source().is_some() && tx_source_due(broadcast_at, finalized, st.source_next, std::time::Instant::now()) {
             // Stamped before the read: a request dropped in the middle of it (its
             // budget, a caller that left) must not make every later poll start it anew.
             st.source_next = Some(std::time::Instant::now() + TX_SOURCE_RETRY);
@@ -20772,6 +20784,15 @@ mod pre_broadcast_tests {
         let named = vec![(90, 1), (120, 0), (100, 2), (90, 1), (80, 0), (70, 0), (60, 0)];
         assert_eq!(sourced_candidates(named, 100), vec![(100, 2), (90, 1), (80, 0), (70, 0)]);
         assert!(sourced_candidates(vec![(5, 0)], 4).is_empty());
+
+        // When the source is asked: never for an own broadcast the finalized block
+        // has not passed, and not before the time the last try set.
+        let now = std::time::Instant::now();
+        assert!(tx_source_due(None, 100, None, now));
+        assert!(!tx_source_due(Some(100), 100, None, now) && !tx_source_due(Some(7), 0, None, now));
+        assert!(tx_source_due(Some(99), 100, None, now));
+        assert!(!tx_source_due(None, 100, Some(now + TX_SOURCE_RETRY), now));
+        assert!(tx_source_due(None, 100, Some(now), now + TX_SOURCE_RETRY));
 
         let txs: Vec<Vec<u8>> = vec![vec![0x01, 0xaa], vec![0x02, 0xbb], vec![0x02, 0xcc]];
         let mut raw = crate::el::eth::messages::RawList::new();

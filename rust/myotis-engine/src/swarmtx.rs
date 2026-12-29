@@ -14,10 +14,11 @@
 //! What a lookup shows the Swarm network: the addresses of the buckets read, one per
 //! slice. They say that the hash is one of the few hundred of each bucket, not which.
 //!
-//! A read ends at its deadline. What was read of the head and of the descriptors is
-//! kept, so a read that ran out of time gets further the next time.
+//! A read ends at its deadline. What was read of the head (every record found there or
+//! found missing) and of the descriptors is kept, so a read that ran out of time gets
+//! further the next time.
 
-use crate::swarmfetch::RawChunks;
+use crate::swarmfetch::{FetchError, RawChunks};
 use crate::swarmstate::SwarmState;
 use myotis_net::el::txsource::{Answer, TxSource};
 use myotis_swarm_reader::addr::cover::SliceId;
@@ -57,12 +58,23 @@ const REMEMBERED: usize = 1024;
 struct Index {
     origin: HeadRecord,
     head: (u64, HeadRecord),
-    /// Whether the search down from the clock's guess ran to its end: until it has,
-    /// `head` may be the origin only for want of time, and the guess is tried again.
+    /// Whether the clock's guess was asked for: once it was, the search goes on from
+    /// `head` and `missing` alone.
     started: bool,
-    /// When the search for a newer head last ran to its end; `None` if none has.
+    /// The lowest head record found not to be there, in the search that is running or
+    /// was cut: the newest is below it. Forgotten when a new search starts, since
+    /// records are added.
+    missing: Option<u64>,
+    /// When the search for the newest head last ran to its end; `None` if none has.
     searched: Option<Instant>,
 }
+
+/// What a search for a newer head may take when it runs beside the lookups, for a head
+/// that is no longer fresh: a record that is not there can take the node half a minute.
+const REFRESH: Duration = Duration::from_secs(60);
+
+/// The most slices of one head's cover that are read: each is a read of its own.
+const MAX_SLICES: usize = 64;
 
 /// Lookups that run at once; one more is not started, and reads as not available.
 const AT_ONCE: usize = 4;
@@ -74,95 +86,154 @@ pub struct SwarmTx<S: RawChunks> {
     indexes: Arc<Mutex<HashMap<Address, Index>>>,
     descriptors: Arc<Mutex<HashMap<(Address, SliceId), TxSliceRecord>>>,
     permits: Arc<tokio::sync::Semaphore>,
+    /// The owners whose index a search beside the lookups is running for.
+    refreshing: Arc<Mutex<std::collections::HashSet<Address>>>,
 }
 
 impl<S: RawChunks> SwarmTx<S> {
+    /// A handle on the same reader: its heads and descriptors are kept in one place.
+    pub(crate) fn share(&self) -> Self {
+        self.handle()
+    }
+
     pub(crate) fn new(state: SwarmState<S>) -> Self {
-        SwarmTx { state, indexes: Arc::default(), descriptors: Arc::default(), permits: Arc::new(tokio::sync::Semaphore::new(AT_ONCE)) }
+        SwarmTx { state, indexes: Arc::default(), descriptors: Arc::default(), permits: Arc::new(tokio::sync::Semaphore::new(AT_ONCE)), refreshing: Arc::default() }
     }
 
     fn handle(&self) -> Self {
-        SwarmTx { state: self.state.clone(), indexes: Arc::clone(&self.indexes), descriptors: Arc::clone(&self.descriptors), permits: Arc::clone(&self.permits) }
+        SwarmTx { state: self.state.clone(), indexes: Arc::clone(&self.indexes), descriptors: Arc::clone(&self.descriptors), permits: Arc::clone(&self.permits), refreshing: Arc::clone(&self.refreshing) }
     }
 
-    /// Head record `n` of `owner`'s index, checked against its origin; `None` if it was
-    /// not delivered, which is how a number above the newest reads.
-    async fn update(&self, owner: Address, origin: &HeadRecord, n: u64, deadline: Instant) -> Option<HeadRecord> {
+    /// Head record `n` of `owner`'s index, checked against its origin. `Ok(None)`: no
+    /// peer delivered it, which is how a number above the newest reads (and a record
+    /// that is not this index's counts the same). `Err`: the node could not say by
+    /// `deadline` (not ready, stopped, failing), which decides nothing.
+    async fn update(&self, owner: Address, origin: &HeadRecord, n: u64, deadline: Instant) -> Result<Option<HeadRecord>, ()> {
         let id = head_id(self.state.chain(), n);
-        let payload = self.state.fetcher().soc_until(&owner, &id, true, deadline).await?;
-        read::head(origin, n, &payload).ok()
+        loop {
+            match tokio::time::timeout_at(deadline, self.state.fetcher().soc(&owner, &id, true)).await.map_err(|_| ())? {
+                Ok(payload) => return Ok(read::head(origin, n, &payload).ok()),
+                Err(FetchError::NotDelivered | FetchError::Invalid(_)) => return Ok(None),
+                Err(FetchError::Failed(_)) => tokio::time::sleep_until((Instant::now() + Duration::from_millis(500)).min(deadline)).await,
+                Err(_) => return Err(()),
+            }
+            if Instant::now() >= deadline {
+                return Err(());
+            }
+        }
     }
 
-    /// The newest head record of `owner`'s index that can be found by `deadline`, from
-    /// what is kept of it. A record that is withheld, or a search cut short, makes the
-    /// head older than the newest, never wrong: every record is checked against the
-    /// origin, and an older head names an older cover of the same index.
+    /// Moves `index` towards the newest head record until `deadline`: first the clock's
+    /// guess, then up in doubling steps while nothing is known to be missing, then
+    /// between the newest found and the lowest missing (from the top down in doubling
+    /// steps until one is there, since the newest is near the guess; then by halves).
+    /// Every clean answer is kept in `index`, so a search that is cut goes on from
+    /// there. Whether it ran to its end: the record after the head is missing.
+    async fn search(&self, owner: Address, index: &mut Index, deadline: Instant) -> bool {
+        let (mut step, mut back, mut hit) = (1u64, 1u64, false);
+        loop {
+            let n = match index.missing {
+                Some(missing) if missing <= index.head.0 + 1 => return true,
+                Some(missing) if hit => index.head.0 + (missing - index.head.0) / 2,
+                Some(missing) => missing.saturating_sub(back).max(index.head.0 + 1),
+                None if !index.started => {
+                    let guess = (self.state.now().saturating_sub(index.origin.last_block_timestamp) / UNIT_SECS).saturating_sub(HEAD_LAG_UNITS);
+                    if guess <= index.head.0 {
+                        index.started = true;
+                        continue;
+                    }
+                    guess
+                }
+                None => index.head.0.saturating_add(step),
+            };
+            let Ok(answer) = self.update(owner, &index.origin, n, deadline).await else { return false };
+            let guessed = !index.started;
+            index.started = true;
+            match answer {
+                Some(head) => {
+                    index.head = (n, head);
+                    // Bisect once something below a known miss is there; a hit at the
+                    // guess itself says nothing of how far above the newest is.
+                    hit = index.missing.is_some();
+                    if !guessed {
+                        step = step.saturating_mul(2);
+                    }
+                }
+                None => {
+                    index.missing = Some(n);
+                    if !guessed {
+                        back = back.saturating_mul(2);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Keeps what a search found of `owner`'s index, unless another got further
+    /// meanwhile: the newer head stays.
+    fn keep(&self, owner: Address, index: Index) -> Option<HeadRecord> {
+        let mut indexes = self.indexes.lock().ok()?;
+        let entry = indexes.entry(owner).or_insert_with(|| index.clone());
+        if index.head.0 >= entry.head.0 {
+            *entry = index;
+        }
+        Some(entry.head.1.clone())
+    }
+
+    /// The newest head record of `owner`'s index that is known by `deadline`. A cold
+    /// index is searched here, with half the time that is left (the slices need the
+    /// rest). A head that was found and is no longer fresh is used as it is, and a
+    /// newer one looked for beside the lookups, one search an owner at a time. A record
+    /// that is withheld, or a search cut short, makes the head older than the newest,
+    /// never wrong: every record is checked against the origin, and an older head names
+    /// an older cover of the same index.
     async fn head(&self, owner: Address, deadline: Instant) -> Option<HeadRecord> {
         let kept = self.indexes.lock().ok()?.get(&owner).cloned();
         let mut index = match kept {
-            Some(index) if index.searched.is_some_and(|at| at.elapsed() < HEAD_FRESH) => return Some(index.head.1),
-            Some(index) => index,
+            Some(index) => match index.searched {
+                Some(at) if at.elapsed() < HEAD_FRESH => return Some(index.head.1),
+                Some(_) => {
+                    self.refresh(owner, index.clone());
+                    return Some(index.head.1);
+                }
+                None => index,
+            },
             None => {
                 let id = origin_id(self.state.chain());
                 let payload = self.state.fetcher().soc_until(&owner, &id, true, deadline).await?;
                 let origin = HeadRecord::decode(&payload).ok()?;
                 // The origin is head record 0.
-                Index { head: (0, origin.clone()), origin, started: false, searched: None }
+                Index { head: (0, origin.clone()), origin, started: false, missing: None, searched: None }
             }
         };
-        if !index.started {
-            // A start near where the clock says the newest is: below the guess in
-            // doubling steps, the first that is there.
-            let guess = (self.state.now().saturating_sub(index.origin.last_block_timestamp) / UNIT_SECS).saturating_sub(HEAD_LAG_UNITS);
-            let (mut n, mut back) = (guess, 1u64);
-            while n > index.head.0 && Instant::now() < deadline {
-                if let Some(head) = self.update(owner, &index.origin, n, deadline).await {
-                    index.head = (n, head);
-                    break;
-                }
-                n = n.saturating_sub(back);
-                back = back.saturating_mul(2);
-            }
-            index.started = Instant::now() < deadline;
-        }
-        // Up from there in doubling steps to the first that is missing, then between.
-        let mut step = 1u64;
-        let mut missing = None;
-        while missing.is_none() && Instant::now() < deadline {
-            let n = index.head.0.saturating_add(step);
-            match self.update(owner, &index.origin, n, deadline).await {
-                Some(head) => {
-                    index.head = (n, head);
-                    step = step.saturating_mul(2);
-                }
-                None => missing = Some(n),
-            }
-        }
-        let mut done = false;
-        if let Some(mut high) = missing {
-            while high - index.head.0 > 1 && Instant::now() < deadline {
-                let mid = index.head.0 + (high - index.head.0) / 2;
-                match self.update(owner, &index.origin, mid, deadline).await {
-                    Some(head) => index.head = (mid, head),
-                    None => high = mid,
-                }
-            }
-            // A miss at the deadline is the deadline's, not the index's.
-            done = high - index.head.0 == 1 && Instant::now() < deadline;
-        }
-        if done {
+        let now = Instant::now();
+        if self.search(owner, &mut index, now + deadline.saturating_duration_since(now) / 2).await {
             index.searched = Some(Instant::now());
         }
-        // Another lookup may have got further meanwhile: the newer head stays, and a
-        // search that ended is not forgotten for one that was cut.
-        let mut indexes = self.indexes.lock().ok()?;
-        let entry = indexes.entry(owner).or_insert_with(|| index.clone());
-        if index.head.0 >= entry.head.0 {
-            index.started |= entry.started;
-            index.searched = index.searched.max(entry.searched);
-            *entry = index;
+        self.keep(owner, index)
+    }
+
+    /// Starts a search for a head newer than `index`'s beside the lookups, unless one
+    /// runs for `owner`. When it is cut, the head stays stale and the next lookup
+    /// starts it again.
+    fn refresh(&self, owner: Address, mut index: Index) {
+        let Ok(mut refreshing) = self.refreshing.lock() else { return };
+        if !refreshing.insert(owner) {
+            return;
         }
-        Some(entry.head.1.clone())
+        drop(refreshing);
+        let this = self.handle();
+        tokio::spawn(async move {
+            // Records were added since: what was missing may be there.
+            index.missing = None;
+            if this.search(owner, &mut index, Instant::now() + REFRESH).await {
+                index.searched = Some(Instant::now());
+            }
+            this.keep(owner, index);
+            if let Ok(mut refreshing) = this.refreshing.lock() {
+                refreshing.remove(&owner);
+            }
+        });
     }
 
     /// The descriptor of slice `s` of `owner`'s index, which starts at unit `first_unit`.
@@ -204,8 +275,13 @@ impl<S: RawChunks> SwarmTx<S> {
     /// cover was read.
     async fn in_index(&self, owner: Address, hash: B256, deadline: Instant) -> (Vec<(u64, u32)>, bool) {
         let Some(head) = self.head(owner, deadline).await else { return (vec![], false) };
+        // The cover is the head's word: an index from genesis has a few dozen slices.
+        let cover = slices(&head);
+        if cover.len() > MAX_SLICES {
+            return (vec![], false);
+        }
         let mut reads = tokio::task::JoinSet::new();
-        for s in slices(&head) {
+        for s in cover {
             let (this, first_unit) = (self.handle(), head.first_unit);
             reads.spawn(async move { this.in_slice(owner, s, first_unit, hash, deadline).await });
         }
@@ -258,7 +334,7 @@ impl<S: RawChunks> TxSource for SwarmTx<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::swarmfetch::tests::{rt, Store};
+    use crate::swarmfetch::tests::{rt, soon, Store};
     use crate::swarmfetch::Fetcher;
     use crate::swarmstate::Slots;
     use myotis_core::nodekey::NodeKey;
@@ -372,6 +448,66 @@ mod tests {
         rt().block_on(async {
             assert_eq!(tx.candidates(hash(1).0).await, Some(vec![(2 * 64 + 5, 1)]));
             assert_eq!(tx.candidates(hash(2).0).await, None, "not everything was read");
+        });
+    }
+
+    /// The numbers of the head records asked for since `from` in `store.asked`.
+    fn probed(store: &Store, owner: Address, from: usize, upto: u64) -> Vec<u64> {
+        let by_address: HashMap<[u8; 32], u64> = (0..=upto).map(|n| (myotis_swarm_reader::soc::soc_address(&head_id(1, n), &owner).0, n)).collect();
+        store.asked.lock().unwrap()[from..].iter().filter_map(|a| by_address.get(a).copied()).collect()
+    }
+
+    #[test]
+    fn the_head_search_starts_at_the_clock_s_guess_and_keeps_what_it_found_missing() {
+        let (store, key) = (Arc::new(Store::default()), NodeKey::from_secret_bytes(&[20; 32]).unwrap());
+        let tx = reader(&store, &key);
+        let owner = store.add_soc(&key, &Default::default(), b"x");
+        // 40 head records, the newest 12 units behind the clock: the guess is 49.
+        publish(&store, &key, 40, 12, &[], false);
+        rt().block_on(async {
+            let origin = HeadRecord::decode(&head_record(1, 12 + 39).encode()).unwrap();
+            let mut index = Index { head: (0, origin.clone()), origin, started: false, missing: None, searched: None };
+            assert!(tx.search(owner, &mut index, soon()).await);
+            assert_eq!((index.head.0, index.missing), (39, Some(40)));
+            // Down from the guess in doubling steps to one that is there, then by halves.
+            assert_eq!(probed(&store, owner, 0, 60), vec![49, 48, 46, 42, 34, 38, 40, 39]);
+            // A search that is cut after its misses goes on below them.
+            let asked = store.asked.lock().unwrap().len();
+            let mut cut = Index { head: index.head.clone(), origin: index.origin.clone(), started: true, missing: Some(46), searched: None };
+            cut.head = (0, cut.origin.clone());
+            assert!(tx.search(owner, &mut cut, soon()).await);
+            assert_eq!(cut.head.0, 39);
+            assert_eq!(probed(&store, owner, asked, 60)[..2], [45, 43]);
+            // A node that cannot say decides nothing: no record counts as missing.
+            *store.fail.lock().unwrap() = Some(myotis_swarm::SwarmError::Stopped);
+            let mut failed = Index { head: (0, cut.origin.clone()), origin: cut.origin.clone(), started: false, missing: None, searched: None };
+            assert!(!tx.search(owner, &mut failed, soon()).await);
+            assert_eq!((failed.head.0, failed.missing, failed.started), (0, None, false));
+        });
+    }
+
+    #[test]
+    fn a_head_that_is_no_longer_fresh_serves_the_lookup_while_a_newer_one_is_looked_for() {
+        let (store, key) = (Arc::new(Store::default()), NodeKey::from_secret_bytes(&[21; 32]).unwrap());
+        let tx = reader(&store, &key);
+        let owner = store.add_soc(&key, &Default::default(), b"x");
+        let records = [TxRecord { fp: fingerprint(&hash(1)), block: 2 * 64 + 5, position: 1 }, TxRecord { fp: fingerprint(&hash(2)), block: 3 * 64 + 1, position: 0 }];
+        publish(&store, &key, 3, 2, &records[..1], false);
+        rt().block_on(async {
+            assert_eq!(tx.candidates(hash(1).0).await, Some(vec![(2 * 64 + 5, 1)]));
+            // The index grows by a unit, and the head found is old.
+            publish(&store, &key, 4, 2, &records, false);
+            tx.indexes.lock().unwrap().get_mut(&owner).unwrap().searched = Some(Instant::now() - HEAD_FRESH - Duration::from_secs(1));
+            // This lookup reads the cover it knows, and does not wait for the search.
+            assert_eq!(tx.candidates(hash(2).0).await, Some(vec![]));
+            for _ in 0..200 {
+                if tx.indexes.lock().unwrap()[&owner].head.0 == 3 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(tx.indexes.lock().unwrap()[&owner].head.0, 3, "the search beside it found the new head");
+            assert_eq!(tx.candidates(hash(2).0).await, Some(vec![(3 * 64 + 1, 0)]));
         });
     }
 

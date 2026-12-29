@@ -796,6 +796,10 @@ impl RawChunks for EngineNode {
 /// The engine's one state reader: its catalogs and its records outlive a chain's pause.
 static STATE: std::sync::OnceLock<SwarmState<EngineNode>> = std::sync::OnceLock::new();
 
+/// The engine's one reader of the transaction index: the heads and descriptors it
+/// found outlive a chain's pause, as the state reader's records do.
+static TX: std::sync::OnceLock<crate::swarmtx::SwarmTx<EngineNode>> = std::sync::OnceLock::new();
+
 /// Whether the environment switches a reader on: `<name>=on`. Off unless set; the engine
 /// API's own setting replaces this (plan, part 7).
 fn switched_on(name: &str) -> bool {
@@ -856,7 +860,8 @@ pub fn install(
         tracing::info!("blocks1: block bodies and receipts are read from Swarm where no peer serves them (MYOTIS_SWARM_BLOCKS)");
     }
     if tx_on {
-        reader.set_tx_source(Arc::new(crate::swarmtx::SwarmTx::new(state.clone())));
+        let tx = TX.get_or_init(|| crate::swarmtx::SwarmTx::new(state.clone()));
+        reader.set_tx_source(Arc::new(tx.share()));
         tracing::info!("tx1: a transaction the scan of the newest blocks does not find is looked up on Swarm (MYOTIS_SWARM_TX)");
     }
     if lc_on {
