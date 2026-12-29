@@ -297,12 +297,32 @@ public final class Main {
             }
         }
         applyAddressHistoryConfig(engine);
+        applySwarmSettings(engine);
         runDaemon(engine, canonical, port);
     }
 
     // -------------------------------------------------------------------------
     // Daemon
     // -------------------------------------------------------------------------
+
+    /**
+     * -Dmyotis.swarm.settings=&lt;json&gt; (Gradle: -PswarmSettings): which datasets the engine
+     * reads from Swarm before the peers, as the engine takes them
+     * ({@link MyotisEngine#setSwarmSettingsJson}), for example
+     * {@code {"state":true,"lightClient":true,"blocks":true,"transactions":true}}. Applied
+     * once, in daemon mode only. A refusal stops the daemon with a message, never a daemon
+     * running with the setting silently unapplied.
+     */
+    private static void applySwarmSettings(MyotisEngine engine) {
+        String json = System.getProperty("myotis.swarm.settings");
+        if (json == null || json.isBlank()) return;
+        String answer = engine.setSwarmSettingsJson(json);
+        if (!"{}".equals(answer == null ? null : answer.trim())) {
+            System.err.println("-Dmyotis.swarm.settings: the settings were refused: " + answer);
+            System.exit(2);
+        }
+        System.err.println("Swarm: datasets read before the peers: " + json.trim());
+    }
 
     /**
      * -Dmyotis.addressHistory.config=&lt;file&gt; (Gradle: -PaddressHistoryConfig): the address

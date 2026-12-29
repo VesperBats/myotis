@@ -325,6 +325,10 @@ impl<S: RawChunks> SwarmTx<S> {
 }
 
 impl<S: RawChunks> TxSource for SwarmTx<S> {
+    fn on(&self) -> bool {
+        crate::swarmsettings::get().transactions
+    }
+
     fn candidates(&self, hash: [u8; 32]) -> Answer {
         let this = self.handle();
         Box::pin(async move { this.lookup(hash, Instant::now() + BUDGET).await })

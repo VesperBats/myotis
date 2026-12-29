@@ -86,7 +86,7 @@ than addr1 stay off unless the host turns them on.
    tx1, each checked against a verified header.
 6. **addr1 through the reader crate, with its tip index.** Retires the second copy of
    the format in `rust/myotis-addr1`.
-7. **The API.** Settings, the status field, the source on results, the 60 s rule and
+7. **The API (settings built, [swarm-client-part7.md](swarm-client-part7.md)).** Settings, the status field, the source on results, the 60 s rule and
    the single `latest`, in `:myotis-api`, the C ABI, UniFFI, the JVM and iOS hosts;
    Java and Go engines refuse the setting by name. ABI bump.
 8. **The panic audit** of the vendored ant, the reader, `ethswarm-format`, `ruzstd`

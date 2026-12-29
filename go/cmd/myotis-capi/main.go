@@ -346,6 +346,11 @@ func myotis_set_address_history_config_json(cfg *C.cchar_t) *C.char {
 	return cstr(capi.Unsupported("myotis_set_address_history_config_json"))
 }
 
+//export myotis_set_swarm_settings_json
+func myotis_set_swarm_settings_json(settings *C.cchar_t) *C.char {
+	return cstr(capi.Unsupported("myotis_set_swarm_settings_json"))
+}
+
 //export myotis_read_stats_json
 func myotis_read_stats_json(h C.int64_t) *C.char {
 	return cstr(capi.Unsupported("myotis_read_stats_json"))

@@ -296,6 +296,13 @@ public final class RustMyotisEngine implements MyotisEngine {
         return RustEngineNative.nativeSetAddressHistoryConfigJson(configJson);
     }
 
+    /** Which datasets are read from Swarm first, engine-wide: the native answer as it came
+     *  ({@code "{}"} or the permanent refusal). */
+    @Override
+    public String setSwarmSettingsJson(String settingsJson) {
+        return RustEngineNative.nativeSetSwarmSettingsJson(settingsJson);
+    }
+
     /**
      * The host's {@link DnsTxtLookup} as the generated callback interface the
      * engine calls (blocking, on an engine worker): a refusal crosses as null,

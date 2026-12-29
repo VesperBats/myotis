@@ -67,9 +67,9 @@ impl<S: RawChunks> SwarmLc<S> {
 }
 
 impl<S: RawChunks> LcSource for SwarmLc<S> {
-    /// A node that runs and has found peers.
+    /// Switched on, and a node that runs and has found peers.
     fn ready(&self) -> bool {
-        !self.0.fetcher().peers().is_some_and(|peers| peers < 4)
+        crate::swarmsettings::get().light_client && !self.0.fetcher().peers().is_some_and(|peers| peers < 4)
     }
 
     fn update(&self, period: u64) -> Answer {

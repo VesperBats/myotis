@@ -60,7 +60,7 @@ import (
 // fetch), the remembered stale-anchor policy (59 =
 // myotis_set_stale_anchor_policy) is APPLIED for ASK and CONTINUE and
 // refused only for its fetch-backed CHECKPOINT code.
-const MyotisABIVersion = 64
+const MyotisABIVersion = 65
 
 // ReadBudget is the wall-clock cap on one blocking verified read — the
 // same ~90 s budget the Rust twin gives its reads, so a host's JNA

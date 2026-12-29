@@ -6350,14 +6350,14 @@ impl ElReader {
         let _ = self.block_source.set(source);
     }
 
-    /// The installed block source, unless it is not to be asked: none installed, or
-    /// Tor routing, which it does not route through.
+    /// The installed block source, unless it is not to be asked: none installed, one
+    /// that is switched off, or Tor routing, which it does not route through.
     fn block_source(&self) -> Option<&Arc<dyn crate::el::blocksource::BlockSource>> {
         #[cfg(feature = "tor")]
         if crate::el::tor::is_enabled() {
             return None;
         }
-        self.block_source.get()
+        self.block_source.get().filter(|source| source.on())
     }
 
     /// The body of the block with verified header `header` and hash `hash` from the
@@ -6384,13 +6384,13 @@ impl ElReader {
     }
 
     /// The installed transaction source, unless it is not to be asked: none installed,
-    /// or Tor routing, which it does not route through.
+    /// one that is switched off, or Tor routing, which it does not route through.
     fn tx_source(&self) -> Option<&Arc<dyn crate::el::txsource::TxSource>> {
         #[cfg(feature = "tor")]
         if crate::el::tor::is_enabled() {
             return None;
         }
-        self.tx_source.get()
+        self.tx_source.get().filter(|source| source.on())
     }
 
     /// Where the installed source says the transaction `tx_hash` was mined, if one of
