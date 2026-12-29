@@ -857,7 +857,7 @@ pub fn install(
     }
     if blocks_on {
         reader.set_block_source(Arc::new(crate::swarmblocks::SwarmBlocks::new(state.clone())));
-        tracing::info!("blocks1: block bodies and receipts are read from Swarm where no peer serves them (MYOTIS_SWARM_BLOCKS)");
+        tracing::info!("blocks1: block bodies and receipts are read from Swarm first (MYOTIS_SWARM_BLOCKS)");
     }
     if tx_on {
         let tx = TX.get_or_init(|| crate::swarmtx::SwarmTx::new(state.clone()));

@@ -42,25 +42,33 @@ item, tx_count)` wrap the item as a response for one (`[0, [item]]`), decode it 
 the wire decoders (`decode_block_bodies`, `decode_receipts69`) and verify it; anything
 else is `None`.
 
-**The peers are asked first, exactly as without a source, and the source only where
-they failed** (a rescue, not a race):
+**The source is asked first, then the peers** (the data-source rule: Swarm first, then
+p2p; the owner's word on 2026-12-29, after a first cut that asked the peers first):
 
-- `get_block_by_number_inner`: when the peers' race ends without a block
-  (`PoolReadError::Fatal`; tip-lag stays the retry loop's), `rescued_block` takes the
-  verified header window from the peers once more, header only (a peer that prunes or
-  withholds bodies serves headers all the same), and the body from the source.
-- `block_receipts_at_inner`: the same with `rescued_receipts`, the body and then the
-  receipts from the source (the body's transaction count bounds the receipts).
-- `get_transaction_receipt`: the block's header is verified already (the transaction's
-  location), so the source is asked when no peer served the receipts, and also when
-  there is no peer at all.
+- `get_block_by_number_inner` (`block_source_first`): the verified header window
+  comes from the peers, header only, as every read's does; the body from the source,
+  within 3 seconds (`SOURCE_FIRST_BUDGET`), verified against that header.
+- `block_receipts_at_inner` (`receipts_source_first`): the same, the body and then the
+  receipts from the source (the body's transaction count bounds the receipts), 3
+  seconds together.
+- `get_transaction_receipt`: the block's header is verified already (the
+  transaction's location), so the receipts are asked of the source at once, 3 seconds.
 
-So the peers' paths, their timing and their bookkeeping are untouched: a peer is
-credited and charged by its own answer only, no block is downloaded twice, and a
-build without the switch runs the code it ran before. An earlier cut raced the source
-inside every peer attempt; its review showed what that cost (a source's win booked as
-the peer's serve, a second download behind a short head start, failures reported
-late), and it was taken out.
+Where the source hands over nothing that verifies in that time, the peers are asked
+exactly as without a source: their paths, their timing and their bookkeeping are the
+code from before, and a peer is credited and charged by its own answer only. Where
+the peers fail too, the source is asked once more with its full 8 seconds
+(`rescued_block`, `rescued_receipts`, and for a receipt also when there is no peer at
+all).
+
+What that costs: a read the source cannot serve takes one header-window request more
+(the peers' path fetches the window again with the body) and up to 3 seconds before
+the peers are asked. A source that is not ready (a node in its first seconds, a
+catalog without the dataset) answers at once, and costs only the window.
+
+Not through the source: the bodies that the transaction scan, the log index's
+backfill and the fee samples read in bulk from one peer. Those paths take many blocks
+in one request each; they stay with the peers until they are measured.
 
 `E/swarmblocks.rs`: `SwarmBlocks`, over the engine's catalogs and node. A block's files
 are found through `hdr:<n>` (owner: `View::block(n)`, if the entry lists header
@@ -68,8 +76,8 @@ records) and `tip:<hash>` (owner: `View::head()`, if it lists tip records), both
 at once; a record is taken only if the header in it hashes to the hash asked for. The
 files of a block are kept by its hash (256), so a body and its receipts need the record
 once. A file is read by `Fetcher::file` (16 MiB at most, stored or decoded) and decoded
-as its record says. Eight seconds for the record and the file: the peers have failed
-already, so there is nothing to be quick for. A lookup that failed is repeated
+as its record says. Eight seconds at most for the record and the file (the reader
+cuts a read it makes before the peers at 3). A lookup that failed is repeated
 (`Fetcher::soc_until`, shared with the light-client reader). Nothing is remembered of
 a miss. `swarmstate::install` installs it by its own switch.
 

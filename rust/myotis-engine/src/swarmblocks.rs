@@ -1,7 +1,7 @@
 //! Block bodies and receipts from the blocks1 dataset on Swarm
 //! (`docs/ideas/swarm-client-part5.md`): the engine's [`BlockSource`], asked by the
-//! reader where no peer served the body or the receipts of a block whose header it has
-//! verified.
+//! reader for the body or the receipts of a block whose header it has verified, before
+//! it asks the peers (the rule: Swarm first, then p2p).
 //!
 //! **What is checked here is only that a record is the block's.** A header record
 //! (`hdr:<n>`, for a block the dataset has under its number) or a tip record
@@ -25,9 +25,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// What one read may take, the record and the file. It is asked only where the peers
-/// have already failed, so there is nothing to be quick for: measured on mainnet, a full
-/// block's file takes a young node up to several seconds.
+/// What one read may take at most, the record and the file: measured on mainnet, a
+/// full block's file takes a young node up to several seconds. The reader gives a read
+/// it makes before the peers less (its own budget), and this much where the peers have
+/// failed already.
 const BUDGET: Duration = Duration::from_secs(8);
 
 /// The longest file read, stored or decoded: a body of a full block is a few megabytes.

@@ -1,7 +1,9 @@
 //! A source of block bodies and receipts besides the peers
-//! (`docs/ideas/swarm-client-part5.md`): asked where no peer served them, for a block
-//! whose header the reader has verified. The peers are asked first and exactly as
-//! without a source, and are judged by their own answers.
+//! (`docs/ideas/swarm-client-part5.md`): asked first, for a block whose header the
+//! reader has verified (the rule: Swarm first, then p2p). Where it hands over nothing
+//! that verifies within a short budget, the peers are asked exactly as without a
+//! source, and are judged by their own answers; where they fail too, the source is
+//! asked once more, with more time.
 //!
 //! **A source is a transport, never an authority.** It hands over bytes in the shape a
 //! peer's response carries them, and the reader checks them as it checks a peer's: a body
