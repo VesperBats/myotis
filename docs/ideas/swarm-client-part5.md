@@ -198,10 +198,13 @@ slot).
   holds), the header in its fork's wire shape, the aggregate signature over it under
   the signature slot's fork with two thirds at least (`verify_sync_aggregate`, the
   function every update goes through), its execution data bound to its body, and a
-  signature slot after the attested one. It moves the optimistic header only, forward
-  only; the finalized header and the committees are not touched. This is the spec's
+  signature slot after the attested one, which is after the finalized slot. It moves
+  the optimistic header only, and only to a header that attests a later slot than the
+  one held (the signature slot is not signed, and the store orders by it); the
+  finalized header and the committees are not touched. This is the spec's
   `process_light_client_optimistic_update`, with the two-thirds bar this engine sets
-  for every sync aggregate in place of the spec's lower one.
+  for every sync aggregate in place of the spec's lower one. The reader crate's own
+  check of an optimistic record decodes with this type and shares its 8-slot bound.
 - **The seam** (`rust/myotis-net/src/lcsource.rs`): `LcSource::optimistic(slot)`,
   `None` by default.
 - **When the loop asks** (`source_optimistic` in `sync.rs`): after the peers' finality
@@ -210,8 +213,9 @@ slot).
   than 4 slots behind the clock, every clock slot, until a peer's update moves the
   store again. The records of the clock's slot and the two before it at once, 2
   seconds each; if none of them is there, those of the six slots before (a slot
-  without a block has no record). After three rounds that gave nothing, not for a
-  minute.
+  without a block has no record). After three rounds without an update that
+  verified, not for a minute. An update that verified confirms a restored snapshot,
+  as a finality update does.
 - **What the loop takes** (`optimistic_takes`), before the processor sees it: the
   update's signature slot is the record's own slot, not after the clock's, and at most
   8 slots after the slot it attests; and the attested slot is above the one the store's

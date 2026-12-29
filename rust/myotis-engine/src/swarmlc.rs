@@ -1,5 +1,6 @@
-//! Light-client objects from the lc1 dataset on Swarm (`docs/ideas/swarm-client-part4.md`):
-//! the engine's [`LcSource`], asked by the sync loop before it asks a libp2p peer.
+//! Light-client objects from the lc1 dataset on Swarm (`docs/ideas/swarm-client-part4.md`)
+//! and, for the newest head's optimistic updates, from the head dataset
+//! (`docs/ideas/swarm-client-part5.md`): the engine's [`LcSource`], asked by the sync loop.
 //!
 //! **Nothing is verified here beyond where the bytes came from.** A record is a
 //! single-owner chunk of the dataset's owner (the catalog names it), its object the
@@ -35,7 +36,8 @@ pub struct SwarmLc<S: RawChunks>(pub(crate) SwarmState<S>);
 
 impl<S: RawChunks> SwarmLc<S> {
     /// The object of the record `kind`:`key`, which belongs to sync-committee period
-    /// `period`, read by `budget` from now.
+    /// `period` (not looked at for an optimistic update, which the head dataset holds
+    /// whatever the period), read by `budget` from now.
     /// `may_miss`: the node is told that the record may not exist, so that it gives up
     /// on one sooner.
     async fn object(&self, kind: Kind, key: u64, period: u64, budget: Duration, may_miss: bool) -> Option<Vec<u8>> {
@@ -82,7 +84,7 @@ impl<S: RawChunks> LcSource for SwarmLc<S> {
 
     fn optimistic(&self, slot: u64) -> Answer {
         let this = SwarmLc(self.0.clone());
-        Box::pin(async move { this.object(Kind::Optimistic, slot, slot / (32 * EPOCHS_PER_PERIOD), OPTIMISTIC, true).await })
+        Box::pin(async move { this.object(Kind::Optimistic, slot, 0, OPTIMISTIC, true).await })
     }
 }
 

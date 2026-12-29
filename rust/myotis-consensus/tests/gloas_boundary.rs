@@ -647,6 +647,14 @@ fn an_optimistic_update_moves_the_optimistic_header_only_and_only_if_the_committ
     assert!(p.process_optimistic_update(&older));
     assert_eq!(p.store.optimistic_header().unwrap().execution_block_hash(), [0xab; 32]);
 
+    // So does an older header under a later signature slot: the slot is not signed.
+    let mut relabelled = optimistic(&keys, gloas_header(G + 2, [0; 32], [0xac; 32]));
+    relabelled.signature_slot = G + 8;
+    assert!(p.process_optimistic_update(&relabelled));
+    assert_eq!((p.store.optimistic_slot(), p.store.optimistic_header().unwrap().execution_block_hash()), (G + 4, [0xab; 32]));
+    // A header at or before the finalized slot is refused.
+    assert!(!p.process_optimistic_update(&optimistic(&keys, payload_header(finalized, [0; 32]))));
+
     let fresh = || optimistic(&keys, gloas_header(G + 9, [0; 32], [0xad; 32]));
     // Signed by other keys.
     let mut forged = fresh();
@@ -707,4 +715,18 @@ fn a_gloas_optimistic_update_decodes_from_its_664_bytes() {
     assert!(LightClientOptimisticUpdate::decode_gloas(&[&ssz[..], &[0]].concat()).is_err());
     assert!(LightClientOptimisticUpdate::decode(&ssz).is_err());
     assert!(LightClientOptimisticUpdate::decode(&[]).is_err());
+}
+
+/// A real mainnet update as the head dataset holds it (the reader crate's fixture):
+/// the pre-Gloas layout, pinned by bytes this crate did not assemble.
+#[test]
+fn a_mainnet_optimistic_update_decodes_from_its_wire_bytes() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../swarm-datasets/reader/testdata/lc1/optimistic-mainnet-15805532.ssz");
+    let ssz = std::fs::read(path).expect("the fixture");
+    let u = LightClientOptimisticUpdate::decode_for(LcFork::PreGloas, &ssz).expect("decodes");
+    assert_eq!((u.signature_slot, u.attested_header.beacon.slot), (15_805_532, 15_805_531));
+    let HeaderExecution::Payload(payload) = &u.attested_header.execution else { panic!("a payload-shaped header") };
+    assert_eq!(payload.block_number, 26_565_361);
+    assert!(u.sync_aggregate.count_participants() * 3 >= SYNC_COMMITTEE_SIZE * 2);
+    assert!(LightClientOptimisticUpdate::decode_gloas(&ssz).is_err());
 }

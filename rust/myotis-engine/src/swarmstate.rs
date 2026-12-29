@@ -203,7 +203,7 @@ impl<S: RawChunks> SwarmState<S> {
         let catalogs = self.0.catalogs.lock().ok()?;
         let current = catalogs.current()?;
         let entry = View::new(current.catalog, self.0.slots.chain, (self.0.now)()).head()?;
-        entry.kinds.contains(&18).then_some(entry.owner)
+        entry.kinds.contains(&(myotis_swarm_reader::lc1::record::Kind::Optimistic as u64)).then_some(entry.owner)
     }
 
     /// The owner of the light-client dataset (lc1) for sync-committee period `period`,

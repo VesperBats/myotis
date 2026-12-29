@@ -2921,7 +2921,10 @@ async fn run_sync(
         // An optimistic update from the source, where the peers' poll did not move the
         // store and its head is slots old: after the poll, so that a peer's update of
         // the same slot still counts as the peer's.
-        source_optimistic(&config, &mut processor, &mut source_pace, poll.advanced).await;
+        if source_optimistic(&config, &mut processor, &mut source_pace, poll.advanced).await {
+            // Verified against the (possibly restored) committee, as a finality update is.
+            resume.confirm();
+        }
         if !poll.advanced && hunt.hunting {
             // Starved and the proven/preferred tiers came up dry — burst-probe
             // the unproven pool tail for new LC servers.
@@ -4278,10 +4281,10 @@ const SOURCE_OPTIMISTIC_LAG_SLOTS: u64 = 4;
 /// What reading one optimistic update from the source may take: it is one record, and
 /// the next slot brings the next.
 const SOURCE_OPTIMISTIC_BUDGET: Duration = Duration::from_secs(2);
-/// The most slots an optimistic update's signature may lie after the slot it attests:
-/// one, plus missed slots. Also how far back from the clock's slot records are asked
-/// for: a slot without a block has none.
-const SOURCE_OPTIMISTIC_MAX_GAP: u64 = 8;
+/// The most slots an optimistic update's signature may lie after the slot it attests,
+/// and how far back from the clock's slot records are asked for (a slot without a
+/// block has none).
+const SOURCE_OPTIMISTIC_MAX_GAP: u64 = spec::OPTIMISTIC_MAX_SIGNATURE_GAP;
 /// Records asked for at once: the clock's slot and the two before it first.
 const SOURCE_OPTIMISTIC_WAVE: usize = 3;
 /// Rounds in a row the source may give nothing before it is left alone for
@@ -4326,33 +4329,40 @@ async fn source_optimistic(config: &ChainConfig, processor: &mut LightClientProc
     }
     pace.optimistic_asked = Some(now);
     let slots: Vec<u64> = (0..=SOURCE_OPTIMISTIC_MAX_GAP).map(|back| now - back).collect();
-    let (mut advanced, mut given) = (false, false);
+    let (mut advanced, mut verified) = (false, false);
     // A wave at once, each read by the budget on its own, the newest applied first;
-    // the older wave only if the newer one gave nothing.
+    // the older wave only if the newer one held no record.
     for wave in slots.chunks(SOURCE_OPTIMISTIC_WAVE) {
         let read = futures::future::join_all(
             wave.iter().map(|s| async move { (*s, tokio::time::timeout(SOURCE_OPTIMISTIC_BUDGET, source.optimistic(*s)).await.ok().flatten()) }),
         )
         .await;
+        let mut held_any = false;
         for (asked, ssz) in read {
             let Some(ssz) = ssz else { continue };
-            given = true;
+            held_any = true;
             let fork = config.lc_fork_of_chunk(&[], ssz.len(), LightClientOptimisticUpdate::GLOAS_SIZE);
             let Ok(update) = LightClientOptimisticUpdate::decode_for(fork, &ssz) else { continue };
             let held = processor.store.optimistic_header().map_or(0, |header| header.beacon.slot);
             if !optimistic_takes(&update, asked, now, held, processor.store.finalized_slot()) {
                 continue;
             }
-            if processor.apply_optimistic_update(&update) == FinalityOutcome::Advanced {
-                tracing::info!(optimistic_slot = processor.store.optimistic_slot(), attested = update.attested_header.beacon.slot, "optimistic update applied from the light-client source");
-                advanced = true;
+            match processor.apply_optimistic_update(&update) {
+                FinalityOutcome::Advanced => {
+                    tracing::info!(optimistic_slot = processor.store.optimistic_slot(), attested = update.attested_header.beacon.slot, "optimistic update applied from the light-client source");
+                    (advanced, verified) = (true, true);
+                }
+                FinalityOutcome::Stale => verified = true,
+                FinalityOutcome::Rejected => {}
             }
         }
-        if given {
+        if held_any {
             break;
         }
     }
-    pace.optimistic_missed = if given { 0 } else { pace.optimistic_missed + 1 };
+    // A round without an update that verified counts against the source, whatever
+    // records it held.
+    pace.optimistic_missed = if verified { 0 } else { pace.optimistic_missed + 1 };
     if pace.optimistic_missed >= SOURCE_OPTIMISTIC_TRIES {
         pace.optimistic_missed = 0;
         pace.optimistic_from = Some(Instant::now() + SOURCE_UPDATES_PAUSE);

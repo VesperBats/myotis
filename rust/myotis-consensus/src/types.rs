@@ -664,7 +664,7 @@ impl LightClientUpdate {
 }
 
 // -------------------------------------------------------------------------
-// LightClientFinalityUpdate
+// LightClientOptimisticUpdate
 // -------------------------------------------------------------------------
 
 /// A `LightClientOptimisticUpdate`: the header the sync committee attested, without a
@@ -733,6 +733,10 @@ impl LightClientOptimisticUpdate {
         })
     }
 }
+
+// -------------------------------------------------------------------------
+// LightClientFinalityUpdate
+// -------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub struct LightClientFinalityUpdate {

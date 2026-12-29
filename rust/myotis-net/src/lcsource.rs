@@ -1,7 +1,8 @@
 //! A source of light-client objects besides the libp2p peers
 //! (`docs/ideas/swarm-client-part4.md`): asked by the sync loop before it asks a peer,
-//! for the sync-committee updates it lacks, for a finality update when its own is old,
-//! and for an optimistic update when its head is.
+//! for the sync-committee updates it lacks and for a finality update when its own is
+//! old; and after the peers' poll, where that did not move the store, for an optimistic
+//! update when its head is old.
 //!
 //! **A source is a transport, never an authority.** What it hands over is raw SSZ, as a
 //! peer's response chunk is, and goes through the loop's own
