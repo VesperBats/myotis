@@ -22,7 +22,8 @@ its trust anchors and release checks.
 ## [0.1.27] - 2026-12-30
 
 Update now: this release closes a way for a consensus peer to hold a node's head
-on an old block (see Security). Nothing else changes; the engine ABI stays 64.
+on an old block (see Security). Besides that fix and refreshed trust anchors
+nothing changes; the engine ABI stays 64.
 
 ### Security
 
