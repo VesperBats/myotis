@@ -883,6 +883,16 @@ fn follow_latest<S: RawChunks>(state: &SwarmState<S>, reader: &myotis_net::el::r
     });
 }
 
+/// The catalog the readers use now, for the status: the feed it is from (its owner and
+/// the update's index; `None` for the copy shipped with the build) and when that feed
+/// was last read (unix seconds). `None` before a mainnet chain was started.
+pub fn catalog_in_use() -> Option<(Option<(String, u64)>, Option<u64>)> {
+    let state = STATE.get()?;
+    let catalogs = state.0.catalogs.lock().ok()?;
+    let current = catalogs.current()?;
+    Some((current.feed.map(|(owner, index)| (format!("{owner:#x}"), index)), current.at))
+}
+
 /// The host changed the settings (called while they cannot change again): the state
 /// reader's own switch follows at once, so does the block `latest` is served at, and
 /// with every dataset off the node is no longer wanted. The other readers ask the settings when they are asked; a node that

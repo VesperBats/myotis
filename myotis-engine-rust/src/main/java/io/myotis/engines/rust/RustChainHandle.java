@@ -573,6 +573,8 @@ final class RustChainHandle implements ChainHandle, NodeStatusReads, io.myotis.a
             JsonObject o = v.asObject();
             JsonValue node = o.get("node");
             JsonValue peers = o.get("peers");
+            JsonObject catalog = o.get("catalog") != null && o.get("catalog").isObject() ? o.get("catalog").asObject() : null;
+            JsonValue feed = catalog == null ? null : catalog.get("feed");
             int count = 0;
             if (peers != null && peers.isNumber()) {
                 try {
@@ -587,7 +589,20 @@ final class RustChainHandle implements ChainHandle, NodeStatusReads, io.myotis.a
                     flag(o.get("blocks")),
                     flag(o.get("transactions")),
                     node != null && node.isString() ? node.asString() : io.myotis.api.SwarmStatus.NODE_OFF,
-                    count);
+                    count,
+                    feed != null && feed.isString() ? feed.asString() : null,
+                    feed != null && feed.isString() ? wholeOr(catalog.get("update"), -1L) : -1L,
+                    catalog == null ? 0L : Math.max(0L, wholeOr(catalog.get("readAt"), 0L)));
+        }
+
+        /** A JSON whole number, or {@code otherwise} for anything else. */
+        private static long wholeOr(JsonValue v, long otherwise) {
+            if (v == null || !v.isNumber()) return otherwise;
+            try {
+                return v.asLong();
+            } catch (NumberFormatException notWhole) {
+                return otherwise;
+            }
         }
 
         private static boolean flag(JsonValue v) {
