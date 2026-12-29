@@ -1,7 +1,7 @@
 # The Swarm client, part 3: state1 in front of the snap reads (design)
 
 Status: design, 2026-12-28. Built: the node's ownership, the seam, its install behind
-`MYOTIS_SWARM_STATE=on`, the three reads: accounts (PR 1 below), slots and code
+the Swarm setting `state` (part 7; an environment switch before), the three reads: accounts (PR 1 below), slots and code
 (PR 2), and the EVM's oracle (PR 3). Part of
 [swarm-client-plan.md](swarm-client-plan.md). `R` is `rust/swarm-datasets/reader/src`,
 `N` is `rust/myotis-net/src/el`, `E` is `rust/myotis-engine/src`; `F` is
