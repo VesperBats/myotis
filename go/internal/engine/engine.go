@@ -855,9 +855,9 @@ type Read struct {
 	// bound as the Rust twin's head, anchor.rs; the finalized root is
 	// by construction 13-19 min behind), which is exactly what the
 	// result shapes' anchor/blockNumber/matchedBeaconSlot report.
-	// Which header counts as the head is ordered by the
-	// unauthenticated signature_slot (#774) — see the note in
-	// lc/store.go before claiming more than "attested" of it.
+	// Which header counts as the head is ordered by the slot the
+	// header itself attests, never by the update's unsigned
+	// signature_slot (#774; lc/store.go, updateOptimistic).
 	Head bool
 }
 

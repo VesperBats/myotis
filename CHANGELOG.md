@@ -19,6 +19,28 @@ its trust anchors and release checks.
 
 ## [Unreleased]
 
+### Security
+
+- **A light-client server could take a node's head back to an older block and
+  hold it there.** A light-client update carries the slot it was signed at, and
+  that slot is not covered by the sync committee's signature. All three engines
+  (Rust, Java, Go) took an update's attested header as the newest head whenever
+  its signature slot was higher than the last one, and never compared that slot
+  with the slot the header attests. So one of the consensus peers a node polls
+  could serve a genuine older finality update with its signature slot raised:
+  the node's head went back to that older block, and every honest update after
+  it was turned away as older, until the clock passed the raised slot (at most
+  the rest of the sync-committee period, about 27 hours on mainnet). What the
+  node served stayed cryptographically verified throughout; it was no longer
+  the latest: `latest`, balances and nonces could be shown as of an old block,
+  and reads at the head could fail once peers had pruned that block's state.
+  Finalized data was not affected. Affected: every release so far, on every
+  network, on desktop, Android and iOS, and embedders of any engine. Now the
+  head moves only to a header that attests a later slot than the one held, as
+  the consensus specification has it, and an update whose slots are out of
+  order (`signature_slot > attested slot >= finalized slot`) is refused
+  (#774).
+
 ## [0.1.26] - 2026-12-28
 
 Update before 2027-01-26: from that day on, earlier releases no longer follow

@@ -2457,10 +2457,10 @@ public class BeaconLightClient implements AutoCloseable {
         // re-polling it is "no advance" now — nothing else would push it.
         if (store.isInitialized()
                 && (store.getFinalizedSlot() > syncState.getFinalizedSlot()
-                    // != rather than >: a payload-shaped head re-proven at a LOWER block slot
-                    // (a reorg) must reach the sync state too. A Gloas-shaped one still waits
-                    // for a head above the old slot: noteOptimisticHash orders pending heads by
-                    // slot, as Rust's note_optimistic_hash does.
+                    // != rather than >: whatever head the store holds must reach the sync
+                    // state. The store itself moves its head only to a header that attests a
+                    // later slot (LightClientStore.updateOptimistic), so after a reorg the new
+                    // chain's head arrives with the first update that attests past the old one.
                     || blockSlot(store.getOptimisticHeader()) != syncState.getOptimisticSlot())) {
             updateSyncState();
             persistSnapshot();
@@ -2861,11 +2861,13 @@ public class BeaconLightClient implements AutoCloseable {
      */
     private boolean fillChainStateRoots(String peer, boolean blsVerified) {
         long finalizedSlot = store.getFinalizedSlot();
-        long optimisticSlot = store.getOptimisticSlot();
+        // The slot the header itself attests, the block the fill ends at: not the signature
+        // slot of the update that brought it, which is not signed and may name any slot.
+        long attestedSlot = store.getOptimisticAttestedSlot();
         LightClientHeader attestedHeader = store.getOptimisticHeader();
         byte[] attestedBlockRoot = attestedHeader != null
                 ? attestedHeader.beacon().hashTreeRoot() : null;
-        return fillChainStateRoots(peer, blsVerified, finalizedSlot, optimisticSlot, attestedBlockRoot);
+        return fillChainStateRoots(peer, blsVerified, finalizedSlot, attestedSlot, attestedBlockRoot);
     }
 
     /**

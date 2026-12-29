@@ -366,8 +366,8 @@ class LightClientProcessorTest {
                 "P+1 is verified against committee(P+1)");
     }
 
-    /** {@link #buildUpdate(long, long, long, SyncCommittee, byte[])} attested at its signature slot,
-     *  carrying the current committee. */
+    /** {@link #buildUpdate(long, long, long, SyncCommittee, byte[])} attested at the slot before
+     *  its signature slot, carrying the current committee. */
     private LightClientUpdate buildUpdate(long finalizedSlot, long signatureSlot, byte[] forkVersion) {
         // Attested at the slot before the signature, as an honest update is.
         return buildUpdate(signatureSlot - 1, signatureSlot, finalizedSlot, syncCommittee, forkVersion);
