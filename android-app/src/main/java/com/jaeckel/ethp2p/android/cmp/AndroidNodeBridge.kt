@@ -203,9 +203,18 @@ class AndroidNodeController(
     override fun applyBlsBackend() { NodeService.applyBlsBackend(appContext) }
     override fun applyEngineChoice() { NodeService.applyEngineChoice(appContext) }
     override fun applyTorMode() { NodeService.applyTorMode(appContext) }
-    override fun applySwarmSettings() { NodeService.applySwarmSettings(appContext) }
-    // Known once a network booted or the switch was flipped (NodeService.applySwarmSettings).
-    override val supportsSwarm: Boolean get() = NodeService.swarmSupported()
+    // Off the UI thread: the push takes the lock a network boot may hold, and turning
+    // everything off stops the Swarm node inside the call.
+    override fun applySwarmSettings() {
+        Thread({ NodeService.applySwarmSettings(appContext) }, "swarm-settings").apply { isDaemon = true }.start()
+    }
+
+    // The Android engine library ships the Swarm reader, and the Rust engine is the
+    // default: the row is shown unless the Java engine is preferred (where the screen
+    // disables it anyway). Answered without loading the engine library on this thread.
+    // A from-source build without the reader (-PswarmEngine=false) refuses the push, which
+    // switches the stored preference off again (NodeService.applySwarmSettings).
+    override val supportsSwarm: Boolean get() = !NodeService.preferJavaEngine(appContext)
 
     // Only a -PtorEngine APK links Arti into libmyotis_engine.so (docs/how-it-works/privacy-and-tor.md).
     // Every other APK answers from BuildConfig and never loads the engine library on this

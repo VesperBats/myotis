@@ -328,7 +328,13 @@ class DesktopNodeController(
                     + " without the flag", if (settings.preferJavaEngine()) "java" else "auto")
             return
         }
+        // The Swarm settings are the engine's, and a running network keeps its engine:
+        // before the choice turns to Java, the engine that serves now is told to read
+        // nothing from Swarm (the row is disabled while Java is preferred, so the user
+        // could not stop it), and after a turn back the preference is pushed again.
+        if (settings.preferJavaEngine()) synchronized(swarmApplyLock) { pushSwarm("{}") }
         Engines.select(if (settings.preferJavaEngine()) "java" else "auto")
+        applySwarmSettings()
     }
 
     override fun applyLogIndex(network: String) {
@@ -508,28 +514,44 @@ class DesktopNodeController(
 
     override val supportsSwarm: Boolean get() = swarmSupported
 
+    /** One push at a time: the launch, a flip of the switch and a change of the engine
+     *  choice may each push, and an older value must not land last. */
+    private val swarmApplyLock = Any()
+
+    /** The engine's answer to `json`, or null when it could not be asked at all (no engine
+     *  for this launch's choice, a native library that does not load). */
+    private fun pushSwarm(json: String): String? = try {
+        engine.setSwarmSettingsJson(json)?.trim()
+    } catch (e: RuntimeException) {
+        log.warn("[desktop] the Swarm settings could not be pushed: {}", e.toString())
+        null
+    } catch (e: LinkageError) {
+        log.warn("[desktop] the Swarm settings could not be pushed: {}", e.toString())
+        null
+    }
+
     override fun applySwarmSettings() {
         // Push the persisted "read from Swarm first" preference to the engine
         // (docs/ideas/swarm-client-part7.md). Engine-wide and live: the readers ask the
-        // settings at every read. All-off first, which every engine that can read from
-        // Swarm accepts: an engine that refuses even that (Java, Go) reads nothing from
-        // Swarm and the Settings row is not shown; one that takes it but refuses a
-        // dataset turned on was built without the Swarm reader.
-        val off = engine.setSwarmSettingsJson("{}")?.trim()
-        if (off != "{}") {
+        // settings at every read. What is wanted is pushed as it is, never all-off
+        // first: in the engine all-off stops the Swarm node a running chain reads through.
+        synchronized(swarmApplyLock) {
+            val on = settings.swarmFirst()
+            val answer = pushSwarm(if (on) SWARM_FIRST_JSON else "{}")
+            if (answer == "{}") {
+                swarmSupported = true
+                if (on) log.info("[desktop] reading from Swarm first is on")
+                return
+            }
+            // Refused. All-off refused: an engine that reads nothing from Swarm (Java, Go);
+            // the row is not shown. The datasets refused: a Rust build without the Swarm
+            // reader, which cannot be switched on either. The stored preference goes off
+            // with it, so that it does not come back unseen in a build that has the reader.
             swarmSupported = false
-            return
-        }
-        if (!settings.swarmFirst()) {
-            swarmSupported = true
-            return
-        }
-        val answer = engine.setSwarmSettingsJson(SWARM_FIRST_JSON)?.trim()
-        swarmSupported = answer == "{}"
-        if (!swarmSupported) {
-            log.warn("[desktop] reading from Swarm first was refused by the engine: {}", answer)
-        } else {
-            log.info("[desktop] reading from Swarm first is on")
+            if (on) {
+                log.warn("[desktop] reading from Swarm first was refused by the engine and is switched off: {}", answer)
+                settings.setSwarmFirst(false)
+            }
         }
     }
 

@@ -183,10 +183,22 @@ limit. Off: none.
   starts and on every flip).
 - **Android** (`NodeService`, key `swarm.first` in the app's preferences;
   `applySwarmSettings` on every network boot, under its own lock, and on every flip).
-- **Where the row is shown:** only where the engine takes the settings. Each push
-  first sets every dataset off, which any engine that can read from Swarm accepts; an
-  engine that refuses even that (Java, Go) reads nothing from Swarm, and the row stays
-  hidden. This is how the hosts tell the two refusals apart without parsing them.
+- **What is pushed:** the preference as it is, all four datasets or none; never
+  all-off first as a probe, since in the engine all-off stops the Swarm node a running
+  chain reads through. One push at a time, under a lock. A push that cannot be made (no
+  engine for the launch's choice, a library that does not load) is logged and never a
+  reason not to start.
+- **A refusal** of the datasets (a Rust build without the reader; the Java or Go
+  engine) switches the stored preference off again and is logged, so that it does not
+  come back unseen in a build that has the reader.
+- **Where the row is shown:** on desktop, where the engine took the last push; on
+  Android, unless the Java engine is preferred (its engine library ships the reader,
+  and this is answered without loading the library on the UI thread).
+- **The engine choice.** The settings are the engine's, and a running network keeps its
+  engine. Before the choice turns to Java, the engine that serves now is told to read
+  nothing from Swarm (the row is disabled while Java is preferred, so the user could
+  not stop it otherwise); after a turn back, the preference is pushed again (desktop: at
+  once; Android: at the next network boot).
 - **Not on iOS:** its engine links no Swarm reader.
 
 One switch and not four: a user decides whether the node talks to Swarm at all (its

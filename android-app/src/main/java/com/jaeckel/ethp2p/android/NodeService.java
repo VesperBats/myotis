@@ -721,6 +721,15 @@ public final class NodeService extends Service {
      *  the next network (re)start. Returns the applied choice. */
     public static String applyEngineChoice(android.content.Context c) {
         String choice = EngineGate.engineChoice(android.os.Build.VERSION.SDK_INT, preferJavaEngine(c));
+        // The Swarm settings are the engine's, and a running network keeps its engine:
+        // before the choice turns to Java, the engine that serves now is told to read
+        // nothing from Swarm (the Settings row is disabled while Java is preferred, so the
+        // user could not stop it). A boot pushes the preference again (applySwarmSettings).
+        if ("java".equals(choice) && !"java".equals(io.myotis.engines.Engines.choice())) {
+            synchronized (SWARM_APPLY_LOCK) {
+                pushSwarm("{}");
+            }
+        }
         System.setProperty(io.myotis.engines.Engines.PROP, choice);
         io.myotis.engines.Engines.select(choice);
         return choice;
@@ -749,41 +758,40 @@ public final class NodeService extends Service {
     /** The engine's Swarm settings with every dataset on. */
     private static final String SWARM_FIRST_JSON =
             "{\"state\":true,\"lightClient\":true,\"blocks\":true,\"transactions\":true}";
-    /** Serializes the pushes, as {@link #TOR_APPLY_LOCK} does for Tor: a boot and the
-     *  Settings switch may push at once, and the older value must not land last. */
+    /** Serializes the pushes, as {@link #TOR_APPLY_LOCK} does for Tor: a boot, the
+     *  Settings switch and a change of the engine choice may push at once, and the older
+     *  value must not land last. */
     private static final Object SWARM_APPLY_LOCK = new Object();
-    /** Whether the engine took the Swarm settings at the last push. */
-    private static volatile boolean swarmSupported = false;
 
-    /** Whether this engine can read from Swarm at all: the Settings row is shown only then. */
-    public static boolean swarmSupported() {
-        return swarmSupported;
+    /** The engine's answer to {@code json}, or null when it could not be asked at all. */
+    private static String pushSwarm(String json) {
+        try {
+            String answer = ENGINE.setSwarmSettingsJson(json);
+            return answer == null ? null : answer.trim();
+        } catch (RuntimeException | LinkageError e) {
+            LogBuffer.w(TAG, "the Swarm settings could not be pushed: " + e);
+            return null;
+        }
     }
 
     /** Push the "read from Swarm first" preference to the engine. Engine-wide and live:
-     *  the readers ask the settings at every read. All-off first, which every engine that
-     *  can read from Swarm accepts; an engine that refuses even that (Java) reads nothing
-     *  from Swarm. Returns what was applied, for the boot log line. */
+     *  the readers ask the settings at every read. What is wanted is pushed as it is, never
+     *  all-off first: in the engine all-off stops the Swarm node a running chain reads
+     *  through, and this runs at every network boot. A refusal of the datasets (a build
+     *  without the Swarm reader, the Java engine) switches the stored preference off, so
+     *  that it does not come back unseen. Returns what was applied, for the boot log line. */
     static String applySwarmSettings(android.content.Context c) {
         synchronized (SWARM_APPLY_LOCK) {
-            String off;
-            try {
-                off = ENGINE.setSwarmSettingsJson("{}");
-            } catch (RuntimeException | LinkageError e) {
-                swarmSupported = false;
-                return "n/a (" + e + ")";
+            boolean on = swarmFirst(c);
+            String answer = pushSwarm(on ? SWARM_FIRST_JSON : "{}");
+            if ("{}".equals(answer)) {
+                return on ? "on" : "off";
             }
-            if (off == null || !"{}".equals(off.trim())) {
-                swarmSupported = false;
-                return "n/a (this engine reads nothing from Swarm)";
+            if (on) {
+                setSwarmFirst(c, false);
+                return "refused, switched off (" + answer + ")";
             }
-            if (!swarmFirst(c)) {
-                swarmSupported = true;
-                return "off";
-            }
-            String answer = ENGINE.setSwarmSettingsJson(SWARM_FIRST_JSON);
-            swarmSupported = answer != null && "{}".equals(answer.trim());
-            return swarmSupported ? "on" : "refused (" + answer + ")";
+            return "n/a (this engine reads nothing from Swarm)";
         }
     }
     /** Whether this build can route over Tor at all: an APK built with {@code -PtorEngine}
