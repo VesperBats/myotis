@@ -261,9 +261,11 @@ class LightClientProcessorTest {
         assertNotNull(store.getNextSyncCommittee(), "first update proves the next committee");
         assertTrue(p.processUpdate(boundaryUpdate(300L, BOUNDARY_SLOT + 1, NEW_FORK)));
         assertEquals(300L, store.getFinalizedSlot());
-        // Cross-signed: rejected on both sides.
-        assertFalse(p.processUpdate(boundaryUpdate(400L, BOUNDARY_SLOT, NEW_FORK)));
-        assertFalse(p.processUpdate(boundaryUpdate(400L, BOUNDARY_SLOT + 1, OLD_FORK)));
+        // Cross-signed: rejected on both sides. They finalize a slot below the one they
+        // attest (319 and 320), so that it is the signing domain that refuses them, not the
+        // order of their slots.
+        assertFalse(p.processUpdate(boundaryUpdate(310L, BOUNDARY_SLOT, NEW_FORK)));
+        assertFalse(p.processUpdate(boundaryUpdate(310L, BOUNDARY_SLOT + 1, OLD_FORK)));
         assertEquals(300L, store.getFinalizedSlot());
     }
 

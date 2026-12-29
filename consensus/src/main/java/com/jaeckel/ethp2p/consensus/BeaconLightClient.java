@@ -2816,8 +2816,9 @@ public class BeaconLightClient implements AutoCloseable {
 
     /**
      * The beacon slot of {@code header}'s own block, 0 for none — how the sync state labels a
-     * head (#658). The store tracks its optimistic header at the update's signature slot instead,
-     * which is what its own advance checks and snapshot compare, never a slot the block was at.
+     * head (#658), and what the store orders its optimistic header by (#774). The store also keeps
+     * the signature slot of the update that brought the header, which its snapshot carries and
+     * nothing compares: never a slot the block was at.
      */
     private static long blockSlot(LightClientHeader header) {
         return header != null ? header.beacon().slot() : 0L;
@@ -2862,9 +2863,10 @@ public class BeaconLightClient implements AutoCloseable {
     private boolean fillChainStateRoots(String peer, boolean blsVerified) {
         long finalizedSlot = store.getFinalizedSlot();
         // The slot the header itself attests, the block the fill ends at: not the signature
-        // slot of the update that brought it, which is not signed and may name any slot.
-        long attestedSlot = store.getOptimisticAttestedSlot();
+        // slot of the update that brought it, which is not signed and may name any slot. The
+        // slot and the root from ONE read of the header: another applier may move it between two.
         LightClientHeader attestedHeader = store.getOptimisticHeader();
+        long attestedSlot = blockSlot(attestedHeader);
         byte[] attestedBlockRoot = attestedHeader != null
                 ? attestedHeader.beacon().hashTreeRoot() : null;
         return fillChainStateRoots(peer, blsVerified, finalizedSlot, attestedSlot, attestedBlockRoot);

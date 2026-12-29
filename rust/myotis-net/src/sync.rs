@@ -4709,11 +4709,12 @@ fn publish_stale_anchor(
 }
 
 /// The beacon slot of `store`'s optimistic header's own block, 0 before it
-/// holds one — the status's optimistic slot (#658). The store tracks the
-/// update's signature slot instead, one or more above it, which is what its
-/// advance checks and snapshot compare, never a slot any block was proposed at.
+/// holds one — the status's optimistic slot (#658), and what the store orders
+/// its optimistic header by (#774). The store also keeps the signature slot of
+/// the update that brought the header, one or more above it, which its snapshot
+/// carries and nothing compares: never a slot any block was proposed at.
 fn optimistic_block_slot(store: &LightClientStore) -> u64 {
-    store.optimistic_header().map_or(0, |h| h.beacon.slot)
+    store.optimistic_attested_slot()
 }
 
 /// Dial a few more pool peers while the host holds fewer connections than

@@ -193,9 +193,11 @@ fn catch_up_updates_verify_across_a_fork_boundary() {
     assert!(p.store.next_sync_committee().is_some(), "first update proves the next committee");
     assert!(p.process_update(&catch_up_update(&keys, 300, boundary_slot + 1, NEW)));
     assert_eq!(p.store.finalized_slot(), 300);
-    // Cross-signed: rejected on both sides.
-    assert!(!p.process_update(&catch_up_update(&keys, 400, boundary_slot, NEW)));
-    assert!(!p.process_update(&catch_up_update(&keys, 400, boundary_slot + 1, OLD)));
+    // Cross-signed: rejected on both sides. They finalize a slot below the one they
+    // attest (319 and 320), so that it is the signing domain that refuses them, not
+    // the order of their slots.
+    assert!(!p.process_update(&catch_up_update(&keys, 310, boundary_slot, NEW)));
+    assert!(!p.process_update(&catch_up_update(&keys, 310, boundary_slot + 1, OLD)));
     assert_eq!(p.store.finalized_slot(), 300);
 }
 
