@@ -25,7 +25,7 @@ pub const VERIFY_SWARM_STATE: &str = "swarmState";
 /// For a read of the latest state, a source's newest block older than this, by the
 /// block's own timestamp, is stale: the peers are asked (the owner's decision of
 /// 2026-12-26, `.claude/agent/data-sources.md`). A host may set a shorter limit, never a
-/// longer one; until the engine's API carries that setting, this is the limit.
+/// longer one ([`StateSource::latest_max_age_secs`]): this is the longest.
 pub const STALE_AFTER_SECS: u64 = 60;
 
 /// An answer, or `None`: not available from this source, ask the peers.

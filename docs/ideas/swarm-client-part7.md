@@ -129,10 +129,24 @@ until the source has reached it; if it grows older than the limit meanwhile, the
 is served. A block last served that a reorg replaced holds nothing back.
 
 **Who asks** (`swarmstate::follow_latest`): every 3 seconds, for as long as a mainnet
-reader lives, the engine looks for the newest `ready` record of the state dataset (one
-probe a slot, as before) and tells the reader. Not while `state` is off, the limit is
-0, Tor routing is on or the node has too few peers: then the light client's head is
-asked for.
+reader lives, the engine tells the reader the newest `ready` record of the state
+dataset that it knows, and starts a probe for a newer one beside it (the clock's slot
+and the one before; nothing waits for a probe, since a record that is not written yet
+can take the node half a minute to miss). Not while `state` is off, the limit is 0,
+Tor routing is on or the node has too few peers: then the light client's head is
+asked for. A change of the settings reaches the anchor in the same call
+(`settings_changed`): the limit in force, and the light client's head again at once
+where Swarm's block may no longer be served.
+
+**What keeps the light client's own head:** the anchor of a verification's header
+walk (`ExecAnchor::optimistic_anchor`: a walk is sound from any attested block at or
+above the block it verifies, and a peer's block between the block served and the head
+must still find its anchor), and everything the sync loop itself does.
+
+**The send check** (the verdict on a transaction before it is broadcast) reads the
+sender at the block served and judges that block by its own timestamp and by when it
+was learned. Its freshness bound is about 30 seconds: a block served that is older
+leaves the send unjudged ("head not fresh"), as a stalled head does today.
 
 **The limit** is part of the settings: `"latestMaxAgeSeconds"`, 0 to 60, 60 when left
 out. 0: `latest` is the light client's head always, and Swarm is not asked for the
@@ -146,7 +160,8 @@ nothing changes.
 Tests: `anchor.rs` (`latest_is_served_at_a_sources_block_only_while_fresh_attested_and_never_back`:
 every getter agrees; hold at the block last served until the source reaches it;
 refused: another hash, another state root, a block above the head, the finalized
-block, a block older than the limit, a gap in the ring; a reorg; a limit of 0), the
+block, a block older than the limit by the clock or by the head's own timestamp, a
+gap in the ring; a reorg; a limit of 0; the walk's anchor stays the light client's), the
 settings test (the limit's range). Not tested end to end: the follower against a
 running node (part 9's live tests).
 

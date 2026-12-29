@@ -60,6 +60,9 @@ struct RecentHead {
     /// this head carries ([`ExecAnchor::serve_latest_at`]).
     slot: u64,
     timestamp: u64,
+    /// When this node learned it advancing past the head before, as
+    /// [`Inner::optimistic_adopted`] was while it was the head.
+    adopted: Option<std::time::Instant>,
 }
 
 /// One of the recent heads at a number, as [`ExecAnchor::recent_head_at`]
@@ -173,6 +176,9 @@ struct Inner {
     /// The recent head a source of state asks `latest` to be served at
     /// ([`ExecAnchor::serve_latest_at`]); `None`: at the optimistic head.
     latest_pin: Option<LatestPin>,
+    /// How old, by its timestamp, a block may be that `latest` is served at below the
+    /// head; 0: never ([`ExecAnchor::set_latest_max_age`]).
+    latest_max_age_secs: u64,
     /// The block `latest` was last served at, so that it never goes back to an older
     /// one because the source changed ([`served_below_head`]).
     latest_served: Option<(u64, [u8; 32])>,
@@ -185,7 +191,6 @@ struct LatestPin {
     number: u64,
     hash: [u8; 32],
     state_root: [u8; 32],
-    max_age_secs: u64,
 }
 
 /// How many slots of early heads [`ExecAnchor`] keeps.
@@ -555,7 +560,11 @@ impl ExecAnchor {
     /// Gloas head's header is still being resolved, as
     /// [`Self::finalized_slot`] does. 0 until a head lands.
     pub fn optimistic_slot(&self) -> u64 {
-        self.inner.lock().expect("anchor mutex").optimistic_slot
+        let mut inner = self.inner.lock().expect("anchor mutex");
+        if let Some(served) = served_below_head(&mut inner, unix_now()) {
+            return served.slot;
+        }
+        inner.optimistic_slot
     }
 
     /// Record whether the beacon light client considers its finality CURRENT —
@@ -615,11 +624,13 @@ impl ExecAnchor {
     /// `(block_number, block_hash, slot)` under ONE lock — the anchor a
     /// verified read's header-chain walk ends at (`verify::ladder_precheck`),
     /// which reports the slot as the read's `matchedBeaconSlot`.
+    ///
+    /// Always the light client's own head, whatever block `latest` is served at
+    /// ([`Self::serve_latest_at`]): a header walk is sound from any attested block
+    /// at or above the block it verifies, and a peer's block between the block
+    /// served and the head must still find its anchor.
     pub fn optimistic_anchor(&self) -> Option<(u64, [u8; 32], u64)> {
-        let mut inner = self.inner.lock().expect("anchor mutex");
-        if let Some(served) = served_below_head(&mut inner, unix_now()) {
-            return Some((served.number, served.hash, served.slot));
-        }
+        let inner = self.inner.lock().expect("anchor mutex");
         inner
             .optimistic_block_hash
             .filter(|_| inner.optimistic_block_number > 0)
@@ -627,15 +638,22 @@ impl ExecAnchor {
     }
 
     /// Asks for `latest` to be served at the recent head `number` with `hash` and
-    /// `state_root`, while that block's timestamp is at most `max_age_secs` old; or, with
-    /// `None`, at the optimistic head again. For a source of state that is a slot or two
+    /// `state_root`, while that block's timestamp is no older than the limit
+    /// ([`Self::set_latest_max_age`]); or, with `None`, at the optimistic head again. For a source of state that is a slot or two
     /// behind the light client ([`served_below_head`] has the rules: the block must be
     /// one this anchor attested and still an ancestor of its head, and `latest` never
     /// goes back). Whatever is asked for, a block this anchor does not hold as such is
     /// never served.
-    pub fn serve_latest_at(&self, pin: Option<(u64, [u8; 32], [u8; 32])>, max_age_secs: u64) {
+    pub fn serve_latest_at(&self, pin: Option<(u64, [u8; 32], [u8; 32])>) {
         let mut inner = self.inner.lock().expect("anchor mutex");
-        inner.latest_pin = pin.map(|(number, hash, state_root)| LatestPin { number, hash, state_root, max_age_secs });
+        inner.latest_pin = pin.map(|(number, hash, state_root)| LatestPin { number, hash, state_root });
+    }
+
+    /// How old, by its timestamp, a block may be that `latest` is served at below the
+    /// head; 0 (as from the start): never, `latest` is the head. In force from this
+    /// call, whatever block was asked for before.
+    pub fn set_latest_max_age(&self, max_age_secs: u64) {
+        self.inner.lock().expect("anchor mutex").latest_max_age_secs = max_age_secs;
     }
 
     /// The light client's own optimistic head `(number, hash)`, whatever block `latest`
@@ -730,9 +748,9 @@ impl ExecAnchor {
     pub fn optimistic_head_state(&self) -> Option<HeadState> {
         let mut inner = self.inner.lock().expect("anchor mutex");
         if let Some(served) = served_below_head(&mut inner, unix_now()) {
-            // Learned live when it was the head, before the head now: no later than
-            // the head's own `adopted`.
-            return Some(HeadState { number: served.number, state_root: served.state_root, timestamp: served.timestamp, adopted: inner.optimistic_adopted });
+            // Its own state, as it was the head: a send is judged at the block it is
+            // read at, by when that block was learned.
+            return Some(HeadState { number: served.number, state_root: served.state_root, timestamp: served.timestamp, adopted: served.adopted });
         }
         match inner.optimistic_state_root {
             Some(state_root) if inner.optimistic_timestamp > 0 => Some(HeadState {
@@ -811,7 +829,8 @@ fn set_optimistic(
     inner.optimistic_state_root = Some(state_root);
     inner.optimistic_timestamp = timestamp;
     push_root(&mut inner.known_roots, slot, state_root, true);
-    remember_head(&mut inner.recent_heads, RecentHead { number, hash, parent_hash, state_root, slot, timestamp });
+    let adopted = inner.optimistic_adopted;
+    remember_head(&mut inner.recent_heads, RecentHead { number, hash, parent_hash, state_root, slot, timestamp, adopted });
 }
 
 /// The recent head `latest` is served at when that is not the optimistic head itself,
@@ -829,8 +848,9 @@ fn set_optimistic(
 /// but which attested block is asked for.
 ///
 /// - The pin's block must be in the ring, linked to the head, with the pin's hash and
-///   state root, above the finalized block, and its timestamp at most the pin's
-///   `max_age_secs` old. Else the optimistic head is served.
+///   state root, above the finalized block, and its timestamp no older than the
+///   limit, by the wall clock and by the head's own timestamp. Else the optimistic
+///   head is served.
 /// - `latest` never goes back because the source changed: if the block last served is
 ///   above the pin's and still an ancestor of the head, `latest` stays at THAT block
 ///   (the peers answer for it) until the source reaches it, or until it is older than
@@ -838,18 +858,24 @@ fn set_optimistic(
 ///   ancestor any more (a reorg) holds nothing back.
 fn served_below_head(inner: &mut Inner, now: u64) -> Option<RecentHead> {
     let head = (inner.optimistic_block_number, inner.optimistic_block_hash?);
-    let fresh = |h: &RecentHead, max_age: u64| h.timestamp > 0 && now.saturating_sub(h.timestamp) <= max_age;
+    // Fresh by the wall clock, and by the head's own timestamp: a device clock that is
+    // behind must not make an old block the latest.
+    let head_time = inner.optimistic_timestamp;
+    let fresh = |h: &RecentHead, max_age: u64| {
+        h.timestamp > 0 && now.saturating_sub(h.timestamp) <= max_age && head_time.saturating_sub(h.timestamp) <= max_age
+    };
     let ancestor = |heads: &VecDeque<RecentHead>, number: u64, hash: &[u8; 32]| {
         heads.iter().rev().find(|h| h.number == number).copied().filter(|h| {
             h.hash == *hash && recent_head_at(heads, number).is_some_and(|at| at.linked)
         })
     };
-    let pick = inner.latest_pin.and_then(|pin| {
+    let max_age = inner.latest_max_age_secs;
+    let pick = inner.latest_pin.filter(|_| max_age > 0).and_then(|pin| {
         let at = ancestor(&inner.recent_heads, pin.number, &pin.hash)?;
         let usable = at.state_root == pin.state_root
             && at.number < head.0
             && at.number > inner.execution_block_number
-            && fresh(&at, pin.max_age_secs);
+            && fresh(&at, max_age);
         if !usable {
             return None;
         }
@@ -858,7 +884,7 @@ fn served_below_head(inner: &mut Inner, now: u64) -> Option<RecentHead> {
             // ancestor still and fresh, until the source has reached it.
             Some((number, hash)) if number > at.number && number < head.0 => {
                 match ancestor(&inner.recent_heads, number, &hash) {
-                    Some(held) if fresh(&held, pin.max_age_secs) => Some(held),
+                    Some(held) if fresh(&held, max_age) => Some(held),
                     // Served, and then reorged out: nothing to hold.
                     None => Some(at),
                     // Too old to be the latest data: the head.
@@ -975,28 +1001,34 @@ mod tests {
         anchor.update_finalized(900, [1; 32], 5, [5; 32], t0 + 60);
         feed(&anchor, 10, 20, t0);
         let pin = |n: u8| Some((u64::from(n), [n; 32], [n + 100; 32]));
-        let all = |a: &ExecAnchor| (a.optimistic_head(), a.optimistic_block_number(), a.optimistic_block_hash(), a.optimistic_execution().map(|e| (e.0, e.1)), a.optimistic_anchor().map(|x| x.2), a.optimistic_head_state().map(|h| h.number));
+        let all = |a: &ExecAnchor| (a.optimistic_head(), a.optimistic_block_number(), a.optimistic_block_hash(), a.optimistic_execution().map(|e| (e.0, e.1)), Some(a.optimistic_slot()), a.optimistic_head_state().map(|h| h.number));
         let at = |n: u8| (Some((u64::from(n), [n; 32])), u64::from(n), Some([n; 32]), Some((u64::from(n), [n + 100; 32])), Some(1_000 + u64::from(n)), Some(u64::from(n)));
 
         // No pin: the head. And it is the first block served.
         assert_eq!(all(&anchor), at(20));
         // A pin below what was served does not take `latest` back: the head stays.
-        anchor.serve_latest_at(pin(18), 60);
+        anchor.set_latest_max_age(60);
+        anchor.serve_latest_at(pin(18));
         assert_eq!(all(&anchor), at(20));
         // The head moves on: `latest` holds at the block last served (20), which the
         // peers answer for, until the source reaches it.
         feed(&anchor, 21, 22, t0);
         assert_eq!(all(&anchor), at(20));
-        anchor.serve_latest_at(pin(19), 60);
+        anchor.set_latest_max_age(60);
+        anchor.serve_latest_at(pin(19));
         assert_eq!(all(&anchor), at(20));
-        anchor.serve_latest_at(pin(20), 60);
+        anchor.set_latest_max_age(60);
+        anchor.serve_latest_at(pin(20));
         assert_eq!(all(&anchor), at(20));
         // From there it follows the source, one block for every getter.
-        anchor.serve_latest_at(pin(21), 60);
+        anchor.set_latest_max_age(60);
+        anchor.serve_latest_at(pin(21));
         assert_eq!(all(&anchor), at(21));
         assert_eq!(anchor.light_client_head(), Some((22, [22; 32])));
+        assert_eq!(anchor.optimistic_anchor(), Some((22, [22; 32], 1_022)), "a header walk starts at the light client's head");
         // The source's block is the head itself: the head.
-        anchor.serve_latest_at(pin(22), 60);
+        anchor.set_latest_max_age(60);
+        anchor.serve_latest_at(pin(22));
         assert_eq!(all(&anchor), at(22));
 
         // What the source asks for is served only if this anchor attests it.
@@ -1010,7 +1042,8 @@ mod tests {
             Some((9, [9; 32], [109; 32])),    // a block the ring does not hold
             Some((5, [5; 32], [105; 32])),    // the finalized block
         ] {
-            fresh.serve_latest_at(refused, 60);
+            fresh.set_latest_max_age(60);
+        fresh.serve_latest_at(refused);
             // (A new anchor each time would be served at 18; this one served 20 first,
             // so only what is refused outright is shown by a second anchor below.)
             assert_eq!(all(&fresh), at(20), "{refused:?}");
@@ -1019,7 +1052,8 @@ mod tests {
             let a = ExecAnchor::new();
             a.update_finalized(900, [1; 32], 5, [5; 32], t0 + 60);
             feed(&a, 10, 20, t0);
-            a.serve_latest_at(refused, 60);
+            a.set_latest_max_age(60);
+        a.serve_latest_at(refused);
             assert_eq!(all(&a), at(20), "{why}");
         }
         // A block that was never served before is taken at once, while it is fresh:
@@ -1027,20 +1061,33 @@ mod tests {
         let a = ExecAnchor::new();
         a.update_finalized(900, [1; 32], 5, [5; 32], t0 + 60);
         feed(&a, 10, 20, t0);
-        a.serve_latest_at(pin(14), 60);
+        a.set_latest_max_age(60);
+        a.serve_latest_at(pin(14));
         assert_eq!(all(&a), at(20), "older than the limit");
+        // Fresh by the wall clock is not enough: a device clock that is behind must not
+        // make an old block the latest. Here every block's timestamp is in the future.
+        let ahead = ExecAnchor::new();
+        ahead.update_finalized(900, [1; 32], 5, [5; 32], now + 60);
+        feed(&ahead, 10, 20, now + 1_000);
+        ahead.set_latest_max_age(60);
+        ahead.serve_latest_at(pin(14));
+        assert_eq!(all(&ahead), at(20), "72 seconds behind the head");
+        ahead.serve_latest_at(pin(18));
+        assert_eq!(ahead.optimistic_head(), Some((20, [20; 32])), "the head was served: not back");
         let a = ExecAnchor::new();
         a.update_finalized(900, [1; 32], 5, [5; 32], t0 + 60);
         feed(&a, 10, 20, t0);
-        a.serve_latest_at(pin(18), 60);
+        a.set_latest_max_age(60);
+        a.serve_latest_at(pin(18));
         assert_eq!(all(&a), at(18));
         // A limit of 0 is the head, always; and so is no pin again.
-        a.serve_latest_at(pin(18), 0);
+        a.set_latest_max_age(0);
         assert_eq!(all(&a), at(20));
         let a = ExecAnchor::new();
         a.update_finalized(900, [1; 32], 5, [5; 32], t0 + 60);
         feed(&a, 10, 20, t0);
-        a.serve_latest_at(pin(18), 60);
+        a.set_latest_max_age(60);
+        a.serve_latest_at(pin(18));
         assert_eq!(all(&a), at(18));
         // A gap in the ring above the pin (a head the light client skipped): the link
         // cannot be checked, so the head is served.
@@ -1050,11 +1097,13 @@ mod tests {
         let a = ExecAnchor::new();
         a.update_finalized(900, [1; 32], 5, [5; 32], t0 + 60);
         feed(&a, 10, 20, t0);
-        a.serve_latest_at(pin(19), 60);
+        a.set_latest_max_age(60);
+        a.serve_latest_at(pin(19));
         assert_eq!(all(&a), at(19));
         a.update_optimistic(1_030, 19, [0xb9; 32], [18; 32], [0xc9; 32], t0 + 12 * 19);
         a.update_optimistic(1_031, 20, [0xba; 32], [0xb9; 32], [0xca; 32], t0 + 12 * 20);
-        a.serve_latest_at(pin(18), 60);
+        a.set_latest_max_age(60);
+        a.serve_latest_at(pin(18));
         assert_eq!(a.optimistic_head(), Some((18, [18; 32])), "the block served was reorged out");
     }
 

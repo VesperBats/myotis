@@ -6519,11 +6519,17 @@ impl ElReader {
     }
 
     /// Asks for `latest` to be served at a recent head a source of state holds
-    /// (`(number, hash, state_root)`), while that block is at most `max_age_secs` old;
-    /// `None`: at the light client's head. The anchor serves a block only if it
-    /// attests it and never takes `latest` back ([`ExecAnchor::serve_latest_at`]).
-    pub fn serve_latest_at(&self, pin: Option<(u64, [u8; 32], [u8; 32])>, max_age_secs: u64) {
-        self.anchor.serve_latest_at(pin, max_age_secs.min(crate::el::statesource::STALE_AFTER_SECS));
+    /// (`(number, hash, state_root)`); `None`: at the light client's head. The anchor
+    /// serves a block only if it attests it and it is no older than the limit, and
+    /// never takes `latest` back ([`ExecAnchor::serve_latest_at`]).
+    pub fn serve_latest_at(&self, pin: Option<(u64, [u8; 32], [u8; 32])>) {
+        self.anchor.serve_latest_at(pin);
+    }
+
+    /// The limit on that block's age, by its timestamp: the rule's 60 seconds at most,
+    /// 0 for never (`latest` is the light client's head). In force from this call.
+    pub fn set_latest_max_age(&self, max_age_secs: u64) {
+        self.anchor.set_latest_max_age(max_age_secs.min(crate::el::statesource::STALE_AFTER_SECS));
     }
 
     /// The light client's own head block number, whatever block `latest` is served at.

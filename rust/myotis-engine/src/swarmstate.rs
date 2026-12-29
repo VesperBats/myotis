@@ -299,60 +299,61 @@ impl<S: RawChunks> SwarmState<S> {
         };
         if probe {
             let this = self.clone();
-            tokio::spawn(async move { this.probe(owner, slot).await });
+            tokio::spawn(async move { this.probe(owner, slot, READY_BACK).await });
         }
         false
     }
 
-    /// The newest block the dataset is known to hold, by its `ready` records: looked for
-    /// anew if no probe has run in this slot and none runs now. `None` while the catalog
-    /// names no dataset for block `head` or no record was found yet.
+    /// The newest block the dataset is known to hold, by its `ready` records, as far as
+    /// it is known now; and unless a probe runs, one is started beside this call: for
+    /// the last slots when none is known yet, else for the slot of the clock and the one
+    /// before it (a record is written some seconds into its slot, and a miss can take
+    /// the node half a minute: nothing waits for it). `None` while the catalog names no
+    /// dataset for block `head` or no record was found yet.
     ///
     /// This is what `latest` may be served at (`follow_latest`): the publisher's word for
     /// where the dataset is, which the reader's anchor takes only for a block it attests
     /// itself.
-    pub(crate) async fn newest(&self, head: u64) -> Option<Ready> {
+    pub(crate) fn newest(&self, head: u64) -> Option<Ready> {
         let owner = self.place(head, Part::Accounts)?;
         let slot = self.0.slots.at((self.0.now)());
-        let due = {
+        let (known, start) = {
             let mut reach = self.0.reach.lock().ok()?;
-            let due = reach.probed != Some(slot) && !reach.probing;
-            if due {
+            let start = !reach.probing;
+            if start {
                 reach.probed = Some(slot);
                 reach.probing = true;
             }
-            due
+            (reach.ready.clone(), start)
         };
-        if due {
-            self.probe(owner, slot).await;
+        if start {
+            let (this, back) = (self.clone(), if known.is_some() { 1 } else { READY_BACK });
+            tokio::spawn(async move { this.probe(owner, slot, back).await });
         }
-        self.0.reach.lock().ok()?.ready.clone()
+        known
     }
 
-    /// Looks for the newest `ready` record at `slot` and the few before it, all at once.
+    /// Looks for the newest `ready` record at `slot` and the `back` slots before it, all
+    /// at once, and notes each one found as it comes.
     /// The record is its publisher's word for how far the dataset reaches, which only
     /// decides whether a read is tried: what a read answers is proved by the read.
-    async fn probe(&self, owner: Address, slot: u64) {
+    async fn probe(&self, owner: Address, slot: u64, back: u64) {
         let mut reads = tokio::task::JoinSet::new();
-        for s in slot.saturating_sub(READY_BACK)..=slot {
+        for s in slot.saturating_sub(back)..=slot {
             let fetch = self.0.fetch.clone();
             let id = versions::id::ready(self.0.slots.chain, s);
             reads.spawn(async move { fetch.soc(&owner, &id, true).await });
         }
-        let mut newest: Option<Ready> = None;
         while let Some(read) = reads.join_next().await {
             let Ok(Ok(payload)) = read else { continue };
-            let Ok(ready) = Ready::decode(&payload) else { continue };
-            if newest.as_ref().is_none_or(|n| ready.block > n.block) {
-                newest = Some(ready);
-            }
-        }
-        let Ok(mut reach) = self.0.reach.lock() else { return };
-        reach.probing = false;
-        if let Some(found) = newest {
+            let Ok(found) = Ready::decode(&payload) else { continue };
+            let Ok(mut reach) = self.0.reach.lock() else { continue };
             if reach.ready.as_ref().is_none_or(|r| found.block > r.block) {
                 reach.ready = Some(found);
             }
+        }
+        if let Ok(mut reach) = self.0.reach.lock() {
+            reach.probing = false;
         }
     }
 
@@ -851,31 +852,59 @@ const CATALOG_READ: Duration = Duration::from_secs(150);
 /// times a slot, since the publisher writes a slot's record some seconds into it.
 const LATEST_TICK: Duration = Duration::from_secs(3);
 
+/// The readers of the chains that run, for what a settings change must reach at once
+/// (`settings_changed`). Dead ones are dropped as it is walked.
+static READERS: Mutex<Vec<std::sync::Weak<myotis_net::el::reader::ElReader>>> = Mutex::new(Vec::new());
+
+/// Whether `latest` may be served at the state dataset's newest block under `settings`:
+/// the dataset is on, the host's limit is not 0, and Tor routing is off.
+fn latest_from_swarm(settings: crate::swarmsettings::Settings) -> bool {
+    settings.state && settings.latest_max_age_secs > 0 && !crate::swarmnode::tor_on()
+}
+
 /// Tells `reader` where `latest` may be served: at the newest block the state dataset
-/// holds, while the state dataset is on, the host's limit is not 0 and the node can be
-/// asked; else at the light client's head. The reader's anchor takes that block only if
-/// it attests it, it is an ancestor of its head and no older than the limit, and never
-/// takes `latest` back (`ExecAnchor::serve_latest_at`).
-async fn follow_latest<S: RawChunks>(state: &SwarmState<S>, reader: &myotis_net::el::reader::ElReader) {
+/// holds, while the settings allow it and the node can be asked; else at the light
+/// client's head. The reader's anchor takes that block only if it attests it, it is an
+/// ancestor of its head and no older than the limit, and never takes `latest` back
+/// (`ExecAnchor::serve_latest_at`).
+fn follow_latest<S: RawChunks>(state: &SwarmState<S>, reader: &myotis_net::el::reader::ElReader) {
     let settings = crate::swarmsettings::get();
-    let asked = settings.state
-        && settings.latest_max_age_secs > 0
-        && !crate::swarmnode::tor_on()
-        && !state.0.fetch.peers().is_some_and(|peers| peers < crate::swarmsettings::READY_PEERS);
+    let asked = latest_from_swarm(settings) && !state.0.fetch.peers().is_some_and(|peers| peers < crate::swarmsettings::READY_PEERS);
     let newest = match (asked, reader.light_client_head_number()) {
-        (true, Some(head)) => state.newest(head).await,
+        (true, Some(head)) => state.newest(head),
         _ => None,
     };
-    reader.serve_latest_at(newest.map(|ready| (ready.block, ready.block_hash.0, ready.state_root.0)), settings.latest_max_age_secs);
+    // Under the settings' lock, so that a change by the host is not written over with
+    // what was read before it.
+    crate::swarmsettings::with(|now| {
+        let allowed = latest_from_swarm(now);
+        reader.set_latest_max_age(if allowed { now.latest_max_age_secs } else { 0 });
+        reader.serve_latest_at(newest.filter(|_| allowed).map(|ready| (ready.block, ready.block_hash.0, ready.state_root.0)));
+    });
 }
 
 /// The host changed the settings (called while they cannot change again): the state
-/// reader's own switch follows at once, and with every dataset off the node is no
-/// longer wanted. The other readers ask the settings when they are asked; a node that
+/// reader's own switch follows at once, so does the block `latest` is served at, and
+/// with every dataset off the node is no longer wanted. The other readers ask the settings when they are asked; a node that
 /// is wanted again is the keeper's to start.
 pub fn settings_changed(settings: crate::swarmsettings::Settings) {
     if let Some(state) = STATE.get() {
         state.set_on(settings.state);
+    }
+    // `latest` follows from this call: the limit in force, and the light client's head
+    // again where Swarm's block may no longer be served.
+    if let Ok(mut readers) = READERS.lock() {
+        readers.retain(|reader| match reader.upgrade() {
+            Some(reader) => {
+                let allowed = latest_from_swarm(settings);
+                reader.set_latest_max_age(if allowed { settings.latest_max_age_secs } else { 0 });
+                if !allowed {
+                    reader.serve_latest_at(None);
+                }
+                true
+            }
+            None => false,
+        });
     }
     if !settings.any() {
         crate::swarmnode::set_wanted(crate::swarmnode::Reader::State, false);
@@ -922,11 +951,15 @@ pub fn install(
     }
     // What `latest` is served at follows the state dataset's newest block, for as long
     // as the reader lives.
+    if let Ok(mut readers) = READERS.lock() {
+        readers.retain(|reader| reader.strong_count() > 0);
+        readers.push(Arc::downgrade(reader));
+    }
     let (follower, followed) = (state.clone(), Arc::downgrade(reader));
     rt.spawn(async move {
         loop {
             match followed.upgrade() {
-                Some(reader) if !reader.is_stopping() => follow_latest(&follower, &reader).await,
+                Some(reader) if !reader.is_stopping() => follow_latest(&follower, &reader),
                 _ => break,
             }
             tokio::time::sleep(LATEST_TICK).await;
