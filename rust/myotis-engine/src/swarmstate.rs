@@ -751,6 +751,10 @@ fn values(account: Option<Account>) -> AccountValues {
 }
 
 impl<S: RawChunks> StateSource for SwarmState<S> {
+    fn on(&self) -> bool {
+        self.0.on.load(Ordering::Relaxed)
+    }
+
     fn account(&self, state_root: [u8; 32], block: u64, address: [u8; 20]) -> Answer<AccountValues> {
         let this = self.clone();
         Box::pin(async move { Some(values(this.account_at(B256::from(state_root), block, keccak256(address)).await?)) })
@@ -808,37 +812,37 @@ static STATE: std::sync::OnceLock<SwarmState<EngineNode>> = std::sync::OnceLock:
 /// found outlive a chain's pause, as the state reader's records do.
 static TX: std::sync::OnceLock<crate::swarmtx::SwarmTx<EngineNode>> = std::sync::OnceLock::new();
 
-/// Whether the environment switches a reader on: `<name>=on`. Off unless set; the engine
-/// API's own setting replaces this (plan, part 7).
-fn switched_on(name: &str) -> bool {
-    match std::env::var(name).as_deref() {
-        Ok("on" | "1" | "true") => true,
-        Ok("" | "off" | "0" | "false") | Err(_) => false,
-        Ok(other) => {
-            tracing::warn!(name, value = other, "not one of on|off: the reads from Swarm it names are left off");
-            false
-        }
-    }
-}
-
 /// How often the keeper looks after the node and the catalog.
 const KEEPER_TICK: Duration = Duration::from_secs(30);
 /// What one read of the catalog feed may take: a miss can take the node 30 s, is asked for
 /// twice, and every read ends on one.
 const CATALOG_READ: Duration = Duration::from_secs(150);
 
-/// Installs the readers of the datasets that are switched on, if this is Ethereum
-/// mainnet; nothing otherwise. `MYOTIS_SWARM_STATE=on`: the state reader on the chain's
-/// `reader`. `MYOTIS_SWARM_BLOCKS=on`: the block reader on it. `MYOTIS_SWARM_TX=on`: the
-/// transaction index's reader on it. `MYOTIS_SWARM_LC=on`: the
-/// light-client reader in `lc`, the slot of the
-/// chain's config that its sync loop reads. `dir`: the engine's data directory, where
-/// the catalogs read are kept.
+/// The host changed the settings (called while they cannot change again): the state
+/// reader's own switch follows at once, and with every dataset off the node is no
+/// longer wanted. The other readers ask the settings when they are asked; a node that
+/// is wanted again is the keeper's to start.
+pub fn settings_changed(settings: crate::swarmsettings::Settings) {
+    if let Some(state) = STATE.get() {
+        state.set_on(settings.state);
+    }
+    if !settings.any() {
+        crate::swarmnode::set_wanted(crate::swarmnode::Reader::State, false);
+    }
+}
+
+/// Installs the readers of the Swarm datasets on a chain that starts, if it is
+/// Ethereum mainnet; nothing otherwise. The state, block and transaction readers on the
+/// chain's `reader`, the light-client reader in `lc`, the slot of the chain's config that
+/// its sync loop reads. Each asks the host's settings (`swarmsettings`) whenever it is
+/// asked, and reads nothing while its dataset is off; all are off until a host turns
+/// one on. `dir`: the engine's data directory, where the catalogs read are kept.
 ///
 /// With them runs a keeper, for as long as that `reader` lives (a chain that pauses or stops
-/// drops its reader, and the keeper ends with it; a resume installs anew): it starts the
-/// node when none runs, so that no read ever does, and brings the catalog up to date when
-/// it is due. Under Tor routing it does neither: the node does not route through Tor.
+/// drops its reader, and the keeper ends with it; a resume installs anew): while a
+/// dataset is on it starts the node when none runs, so that no read ever does, and brings
+/// the catalog up to date when it is due. Under Tor routing it does neither: the node
+/// does not route through Tor. While every dataset is off it wants no node.
 pub fn install(
     reader: &Arc<myotis_net::el::reader::ElReader>,
     rt: &tokio::runtime::Handle,
@@ -846,9 +850,7 @@ pub fn install(
     dir: Option<&std::path::Path>,
     lc: &myotis_net::lcsource::Slot,
 ) {
-    let (state_on, lc_on, blocks_on, tx_on) =
-        (switched_on("MYOTIS_SWARM_STATE"), switched_on("MYOTIS_SWARM_LC"), switched_on("MYOTIS_SWARM_BLOCKS"), switched_on("MYOTIS_SWARM_TX"));
-    if chain_id != Slots::MAINNET.chain || !(state_on || lc_on || blocks_on || tx_on) {
+    if chain_id != Slots::MAINNET.chain {
         return;
     }
     let state = STATE.get_or_init(|| {
@@ -857,24 +859,15 @@ pub fn install(
         SwarmState::new(Fetcher::new(Arc::new(EngineNode)), Slots::MAINNET, catalogs)
     });
     let install = state.0.installs.fetch_add(1, Ordering::SeqCst) + 1;
-    crate::swarmnode::set_wanted(crate::swarmnode::Reader::State, true);
-    if state_on {
-        state.set_on(true);
-        reader.set_state_source(Arc::new(state.clone()));
-        tracing::info!("state1: accounts, storage and code are read from Swarm first (MYOTIS_SWARM_STATE)");
-    }
-    if blocks_on {
-        reader.set_block_source(Arc::new(crate::swarmblocks::SwarmBlocks::new(state.clone())));
-        tracing::info!("blocks1: block bodies and receipts are read from Swarm first (MYOTIS_SWARM_BLOCKS)");
-    }
-    if tx_on {
-        let tx = TX.get_or_init(|| crate::swarmtx::SwarmTx::new(state.clone()));
-        reader.set_tx_source(Arc::new(tx.share()));
-        tracing::info!("tx1: a transaction the scan of the newest blocks does not find is looked up on Swarm (MYOTIS_SWARM_TX)");
-    }
-    if lc_on {
-        lc.set(Arc::new(crate::swarmlc::SwarmLc(state.clone())));
-        tracing::info!("lc1: light-client updates are read from Swarm first (MYOTIS_SWARM_LC)");
+    crate::swarmsettings::with(|settings| state.set_on(settings.state));
+    let settings = crate::swarmsettings::get();
+    reader.set_state_source(Arc::new(state.clone()));
+    reader.set_block_source(Arc::new(crate::swarmblocks::SwarmBlocks::new(state.clone())));
+    let tx = TX.get_or_init(|| crate::swarmtx::SwarmTx::new(state.clone()));
+    reader.set_tx_source(Arc::new(tx.share()));
+    lc.set(Arc::new(crate::swarmlc::SwarmLc(state.clone())));
+    if settings.any() {
+        tracing::info!(?settings, "Swarm datasets are read before the peers");
     }
     let (state, alive, dir) = (state.clone(), Arc::downgrade(reader), dir.map(std::path::Path::to_path_buf));
     rt.spawn(async move {
@@ -883,12 +876,20 @@ pub fn install(
         // longer: the keeper must not start a node for them.
         let running = || alive.upgrade().is_some_and(|reader| !reader.is_stopping());
         while running() {
-            if !crate::swarmnode::tor_on() {
+            // The settings as they are now: a host may change them while the chain runs.
+            // Under the settings' lock, as `set_json` writes it: of a change by the
+            // host and this tick, the later one's answer stands.
+            let mut wanted = false;
+            crate::swarmsettings::with(|settings| {
+                wanted = settings.any();
+                crate::swarmnode::set_wanted(crate::swarmnode::Reader::State, wanted);
+            });
+            if wanted && !crate::swarmnode::tor_on() {
                 state.keep(dir.as_deref(), &running).await;
             }
             tokio::time::sleep(KEEPER_TICK).await;
         }
-        // The state reader no longer wants the node, which stops if the history does not
+        // The readers no longer want the node, which stops if the history does not
         // either. Unless a newer install came meanwhile (a resume within this keeper's
         // sleep): its node is not this keeper's to stop, and it still wants one.
         if state.0.installs.load(Ordering::SeqCst) == install {
@@ -927,6 +928,14 @@ impl SwarmState<EngineNode> {
             // The chain was paused while the node started: no node outlives it.
             if !running() {
                 crate::swarmnode::stop();
+            } else {
+                // The host turned every dataset off while it started: the readers no
+                // longer want it (under the settings' lock, as the keeper's tick).
+                crate::swarmsettings::with(|settings| {
+                    if !settings.any() {
+                        crate::swarmnode::set_wanted(crate::swarmnode::Reader::State, false);
+                    }
+                });
             }
             return;
         }

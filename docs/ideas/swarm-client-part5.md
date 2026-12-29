@@ -1,9 +1,10 @@
 # The Swarm client, part 5: the head, blocks and transactions
 
 Status: 2026-12-29. Built: bodies and receipts from blocks1 (PR 1 below), behind
-`MYOTIS_SWARM_BLOCKS=on`, transaction lookups from tx1 (PR 2), behind
-`MYOTIS_SWARM_TX=on`, and the newest block from the head dataset (PR 3), behind
-`MYOTIS_SWARM_LC=on` (all mainnet, off by default). Part of
+the Swarm setting `blocks`, transaction lookups from tx1 (PR 2), behind
+`transactions`, and the newest block from the head dataset (PR 3), behind
+`lightClient` (all mainnet, off by default; the settings are part 7's,
+[swarm-client-part7.md](swarm-client-part7.md), and were environment switches before). Part of
 [swarm-client-plan.md](swarm-client-plan.md). `N` is `rust/myotis-net/src/el`, `E` is
 `rust/myotis-engine/src`, `F` is `ethswarm-format` at the pinned commit.
 
@@ -152,7 +153,7 @@ as not seen, for `eth_getTransactionByHash` and `eth_getTransactionReceipt` alik
 - **The seam** (`N/txsource.rs`): `TxSource::candidates(hash)` answers a list of
   `(block, position)`, or `None` when the source could not be read. The engine's
   `SwarmTx` (`E/swarmtx.rs`) implements it over tx1 and is installed by
-  `swarmstate::install` when `MYOTIS_SWARM_TX=on`.
+  `swarmstate::install`, asked while the setting `transactions` is on.
 - **When it is asked** (`locate_mined_tx`): only after the scan, for a hash the scan
   did not find, under that hash's own lock. Again for the same hash after 5 minutes
   when it answered (the index grows by a unit of 64 finalized blocks, about 13 minutes),
@@ -252,7 +253,7 @@ slot).
   signed and the store orders by it, so without this an old header under a new
   signature slot would move the head back.
 - **The engine** (`SwarmLc::optimistic`): the record of the head dataset's owner, where
-  the catalog's head entry lists kind 18. Behind `MYOTIS_SWARM_LC=on`, like the rest of
+  the catalog's head entry lists kind 18. Behind the setting `lightClient`, like the rest of
   the light-client reads.
 
 Measured 2026-12-29 on Swarm mainnet (one run, a debug build): the records of the

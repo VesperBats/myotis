@@ -21,6 +21,12 @@ use std::pin::Pin;
 pub type Answer = Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send>>;
 
 pub trait BlockSource: Send + Sync + 'static {
+    /// Whether the source is to be asked now: a host's switch lives in the source.
+    /// While it is not, every read runs as without a source.
+    fn on(&self) -> bool {
+        true
+    }
+
     /// The body of block `number` with hash `hash`, as one item of an eth `BlockBodies`
     /// response: the RLP list `[transactions, ommers, withdrawals?]`.
     fn body(&self, number: u64, hash: [u8; 32]) -> Answer;

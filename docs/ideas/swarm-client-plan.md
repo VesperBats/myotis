@@ -1,7 +1,7 @@
 # The Swarm client: plan
 
 Status: plan, 2026-12-28. Parts 1 and 2 are built, and of part 3 the account read
-([swarm-client-part3.md](swarm-client-part3.md)), off unless `MYOTIS_SWARM_STATE=on`. The rule this implements is
+([swarm-client-part3.md](swarm-client-part3.md)), off unless the host's Swarm settings turn it on (part 7). The rule this implements is
 `.claude/agent/data-sources.md` (*Data from Swarm*); where the two differ, the rule
 holds. Branch: parts into `feature/swarm-datasets`.
 
@@ -86,7 +86,7 @@ than addr1 stay off unless the host turns them on.
    tx1, each checked against a verified header.
 6. **addr1 through the reader crate, with its tip index.** Retires the second copy of
    the format in `rust/myotis-addr1`.
-7. **The API.** Settings, the status field, the source on results, the 60 s rule and
+7. **The API (settings built, [swarm-client-part7.md](swarm-client-part7.md)).** Settings, the status field, the source on results, the 60 s rule and
    the single `latest`, in `:myotis-api`, the C ABI, UniFFI, the JVM and iOS hosts;
    Java and Go engines refuse the setting by name. ABI bump.
 8. **The panic audit** of the vendored ant, the reader, `ethswarm-format`, `ruzstd`

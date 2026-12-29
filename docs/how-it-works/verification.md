@@ -233,7 +233,9 @@ tied to the beacon chain. The decision logic lives in `rust/myotis-net/src/el/ve
   [address-activity.md](address-activity.md#answering-from-block-access-lists).
 
 - **`swarmState`** (Rust engine, account and storage reads, only where reading state
-  from Swarm is switched on: `MYOTIS_SWARM_STATE=on`, mainnet, off by default) — no proof
+  from Swarm is switched on: the engine's Swarm settings, `"state": true`, set by the
+  host (the daemon's `-PswarmSettings`, `myotis-rpcd --swarm-settings`); mainnet, off by
+  default) — no proof
   was fetched from a peer. The engine read the account's records from the state dataset
   on Swarm (state1) and rebuilt the state root from them; the answer is given only when
   that root is the one the beacon chain attested for the block the read is anchored at.

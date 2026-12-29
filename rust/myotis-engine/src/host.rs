@@ -3471,6 +3471,14 @@ pub fn set_address_history_config_json(json: &str) -> String {
     crate::addrhist::set_config_json(json)
 }
 
+/// `set_swarm_settings_json`: which datasets the engine reads from Swarm before the
+/// peers (`swarmsettings`): `{"state", "lightClient", "blocks", "transactions"}`, each a
+/// boolean, `false` when left out. Engine-wide, applied whole or refused (-32602); a
+/// build without the Swarm reader refuses any dataset turned on.
+pub fn set_swarm_settings_json(json: &str) -> String {
+    crate::swarmsettings::set_json(json)
+}
+
 /// `nativeGetTransactionReceiptJson`: verified `eth_getTransactionReceipt` for a
 /// running handle. `tx_hash_hex` is the 0x-hex 32-byte tx hash. Returns the
 /// receipt JSON when the tx is found+verified in the scanned window, the literal

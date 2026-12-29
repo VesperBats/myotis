@@ -1,6 +1,6 @@
 # The Swarm client, part 4: lc1 into the sync loop
 
-Status: built, 2026-12-28, behind `MYOTIS_SWARM_LC=on` (mainnet, off by default). Part
+Status: built, 2026-12-28, behind the Swarm setting `lightClient` (mainnet, off by default; an environment switch until part 7). Part
 of [swarm-client-plan.md](swarm-client-plan.md). `N` is `rust/myotis-net/src`, `E` is
 `rust/myotis-engine/src`, `R` is `rust/swarm-datasets/reader/src`.
 

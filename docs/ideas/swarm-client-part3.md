@@ -1,7 +1,7 @@
 # The Swarm client, part 3: state1 in front of the snap reads (design)
 
 Status: design, 2026-12-28. Built: the node's ownership, the seam, its install behind
-`MYOTIS_SWARM_STATE=on`, the three reads: accounts (PR 1 below), slots and code
+the Swarm setting `state` (part 7; an environment switch before), the three reads: accounts (PR 1 below), slots and code
 (PR 2), and the EVM's oracle (PR 3). Part of
 [swarm-client-plan.md](swarm-client-plan.md). `R` is `rust/swarm-datasets/reader/src`,
 `N` is `rust/myotis-net/src/el`, `E` is `rust/myotis-engine/src`; `F` is
@@ -23,7 +23,7 @@ and cannot go back. The 60-second rule is applied all the same, to head reads: a
 whose own timestamp is more than 60 s old is not asked of Swarm (`STALE_AFTER_SECS`),
 which is also where a host's shorter limit lands with part 7. The pre-broadcast
 check's read, which has two seconds in all, never asks Swarm. Mainnet only. Off unless switched on
-(`MYOTIS_SWARM_STATE=on` until the API of part 7).
+(the Swarm setting `state`, part 7; an environment switch before).
 
 ## What "verified" means
 

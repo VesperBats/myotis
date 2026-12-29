@@ -212,6 +212,10 @@ impl<S: RawChunks> SwarmBlocks<S> {
 }
 
 impl<S: RawChunks> BlockSource for SwarmBlocks<S> {
+    fn on(&self) -> bool {
+        crate::swarmsettings::get().blocks
+    }
+
     fn body(&self, number: u64, hash: [u8; 32]) -> Answer {
         self.read(number, hash, Which::Body)
     }

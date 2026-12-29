@@ -36,7 +36,7 @@ extern "C" {
  * rust/myotis-engine/src/lib.rs and is pinned to it by a capi.rs unit test
  * (header_pins_the_current_abi_version), so a bump that forgets this file
  * fails `cargo test`. Gate on this macro — do not copy the number. */
-#define MYOTIS_ABI_VERSION 64
+#define MYOTIS_ABI_VERSION 65
 
 /* Availability + ABI handshake. Installs the log ring subscriber (idempotent)
  * and returns the engine's ABI version; refuse to call anything else if it
@@ -536,6 +536,15 @@ char *myotis_set_address_history_config_json(const char *config_json);
 /* Whether this build serves the address history at all (the Swarm reader linked, not
  * mobile): false = every call above is the permanent refusal. */
 bool myotis_address_history_supported(void);
+
+/* v65: which datasets the engine reads from Swarm before the peers, engine-wide:
+ * {"state": bool, "lightClient": bool, "blocks": bool, "transactions": bool}, each
+ * false when left out, applied whole ("{}") or refused with the permanent
+ * {"error","code":-32602} (an unknown key, a value that is not a boolean, a key given
+ * twice, a dataset turned on in a build without the Swarm reader). All off until set.
+ * The datasets are Ethereum mainnet's: on another chain a dataset that is on reads
+ * nothing from Swarm. The returned string is freed with myotis_string_free. */
+char *myotis_set_swarm_settings_json(const char *settings_json);
 
 /* v28: the read-fetch shadow-cache counters (docs/how-it-works/read-stats.md): how much of
  * the verified account / storage / bytecode fetch traffic a cache would have

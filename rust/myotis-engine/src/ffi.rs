@@ -613,6 +613,17 @@ pub fn set_address_history_config_json(config_json: String) -> String {
     crate::host::set_address_history_config_json(&config_json)
 }
 
+/// Which datasets the engine reads from Swarm before the peers, engine-wide:
+/// `{"state": bool, "lightClient": bool, "blocks": bool, "transactions": bool}`, each
+/// `false` when left out, applied whole. `{}`, or the permanent
+/// `{"error","code":-32602}` (an unknown key, a value that is not a boolean, a key
+/// given twice, a dataset turned on in a build without the Swarm reader or on iOS). Mainnet only: on another chain a
+/// dataset that is on reads nothing from Swarm. ABI >= 65.
+#[uniffi::export]
+pub fn set_swarm_settings_json(settings_json: String) -> String {
+    crate::host::set_swarm_settings_json(&settings_json)
+}
+
 /// Read-fetch shadow-cache counters as JSON (schema 1: `account` / `storage`
 /// / `code` fetch, repeat and avoidable-cost counters plus age buckets; see
 /// docs/how-it-works/read-stats.md). `{"error":…}` when the handle has no EL reader.

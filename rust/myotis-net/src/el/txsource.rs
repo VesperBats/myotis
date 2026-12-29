@@ -20,6 +20,11 @@ use std::pin::Pin;
 pub type Answer = Pin<Box<dyn Future<Output = Option<Vec<(u64, u32)>>> + Send>>;
 
 pub trait TxSource: Send + Sync + 'static {
+    /// Whether the source is to be asked now: a host's switch lives in the source.
+    fn on(&self) -> bool {
+        true
+    }
+
     /// Where the transaction with hash `hash` may have been mined.
     fn candidates(&self, hash: [u8; 32]) -> Answer;
 }

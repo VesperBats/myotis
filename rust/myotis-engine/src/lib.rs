@@ -22,6 +22,7 @@ mod swarmfetch;
 #[cfg(feature = "swarm")]
 mod swarmcatalog;
 mod swarmnode;
+mod swarmsettings;
 #[cfg(feature = "swarm")]
 mod swarmstate;
 #[cfg(feature = "swarm")]
@@ -481,7 +482,16 @@ uniffi::setup_scaffolding!();
 ///      so a host that implements the port is never paired with an engine that
 ///      ignores it. `RustChainHandle` reads the key; the JVM desktop/daemon,
 ///      Android, iOS and the Node addon call the setter.
-pub const ABI_VERSION: i32 = 64;
+/// v65: `set_swarm_settings_json` (C ABI `myotis_set_swarm_settings_json`): which
+///      datasets the engine reads from Swarm before the peers, engine-wide and applied
+///      whole: `{"state", "lightClient", "blocks", "transactions"}`, each a boolean,
+///      `false` when left out; anything else is the permanent -32602, as is a dataset
+///      turned on in a build without the Swarm reader. It replaces the environment
+///      switches of the builds before it (`MYOTIS_SWARM_STATE`, `_LC`, `_BLOCKS`,
+///      `_TX`), which are no longer read. All off until a host sets it. An additive
+///      function, bumped so a host that sets it is never paired with an engine that
+///      lacks it. The Java and Go engines refuse it.
+pub const ABI_VERSION: i32 = 65;
 
 // Keep the workspace edge alive so `cargo build -p myotis-engine` type-checks the
 // consensus crate too.

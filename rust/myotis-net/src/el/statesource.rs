@@ -32,6 +32,12 @@ pub const STALE_AFTER_SECS: u64 = 60;
 pub type Answer<T> = Pin<Box<dyn Future<Output = Option<T>> + Send>>;
 
 pub trait StateSource: Send + Sync + 'static {
+    /// Whether the source is to be asked now: a host's switch lives in the source.
+    /// While it is not, every read runs as without a source.
+    fn on(&self) -> bool {
+        true
+    }
+
     /// The account `address` in the state under `state_root`, the state root of block
     /// `block`: its values, with `exists` false for an account the state does not hold.
     /// `None` when this source cannot say.

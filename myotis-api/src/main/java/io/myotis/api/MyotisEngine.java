@@ -82,4 +82,31 @@ public interface MyotisEngine {
     default String setAddressHistoryConfigJson(String configJson) {
         return VerifiedReads.ADDRESS_HISTORY_REFUSED;
     }
+
+    /**
+     * Which datasets the engine reads from Swarm before the peers, engine-wide (ABI 65):
+     * {@code {"state": true, "lightClient": true, "blocks": true, "transactions": true}}. Each
+     * key is a boolean and {@code false} when left out; the settings are applied whole
+     * ({@code "{}"}), so a key left out turns its dataset off. {@code state}: accounts, storage
+     * and code; {@code lightClient}: light-client updates and the newest head; {@code blocks}:
+     * block bodies and receipts; {@code transactions}: where a transaction was mined. What is
+     * read from Swarm is checked on the device against a block the light client verified, as a
+     * peer's answer is; where Swarm lacks the data, is too slow or fails the check, the peers
+     * are asked. All off until set. The datasets are Ethereum mainnet's: on another chain a
+     * dataset that is on reads nothing from Swarm. The address history has its own settings
+     * ({@link #setAddressHistoryConfigJson}).
+     *
+     * <p>Anything else is refused whole with the permanent {@code {"error","code":-32602}}, and
+     * what was set before stays: an unknown key, a value that is not a boolean, a key given
+     * twice, a dataset turned on in a build without the Swarm reader (iOS; the desktop and
+     * Android builds ship it). Default: refused,
+     * this engine reads nothing from Swarm.
+     */
+    default String setSwarmSettingsJson(String settingsJson) {
+        return SWARM_SETTINGS_REFUSED;
+    }
+
+    /** The permanent refusal of an engine that reads nothing from Swarm. */
+    String SWARM_SETTINGS_REFUSED =
+            "{\"error\":\"reading from Swarm needs the Rust engine built with its Swarm reader\",\"code\":-32602}";
 }
