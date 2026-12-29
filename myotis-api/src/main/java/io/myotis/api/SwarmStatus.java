@@ -22,6 +22,13 @@ package io.myotis.api;
  *                     readers'. A newer engine may report a value this list does not
  *                     have: show it as it is
  * @param peers        the node's connected peers, 0 unless it is starting or ready
+ * @param catalogFeed  the catalog the readers go by: the owner of the catalog feed it was
+ *                     read from, as 0x-hex; null for the copy shipped with the build, and
+ *                     before a chain that reads from Swarm was started. The catalog names
+ *                     where each dataset is: where it names none for what is asked, a
+ *                     dataset that is on reads nothing from Swarm although the node is ready
+ * @param catalogUpdate that update's index in its feed; -1 with a null {@code catalogFeed}
+ * @param catalogReadAt when the catalog feed was last read, unix seconds; 0 if never
  */
 public record SwarmStatus(
         boolean state,
@@ -29,7 +36,10 @@ public record SwarmStatus(
         boolean blocks,
         boolean transactions,
         String node,
-        int peers) {
+        int peers,
+        String catalogFeed,
+        long catalogUpdate,
+        long catalogReadAt) {
 
     public static final String NODE_OFF = "off";
     public static final String NODE_TOR = "tor";
