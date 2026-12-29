@@ -2909,8 +2909,6 @@ async fn run_sync(
         if source_finality(&config, &mut processor, &mut source_pace).await {
             resume.confirm();
         }
-        // And an optimistic update from it, where the store's head is slots old.
-        source_optimistic(&config, &mut processor, &mut source_pace).await;
         let poll =
             poll_finality(&config, &client, &mut pool, &mut processor, &mut clcache, &hunt.confirmed)
                 .await;
@@ -2920,6 +2918,10 @@ async fn run_sync(
             // just as well as one that advanced.
             resume.confirm();
         }
+        // An optimistic update from the source, where the peers' poll did not move the
+        // store and its head is slots old: after the poll, so that a peer's update of
+        // the same slot still counts as the peer's.
+        source_optimistic(&config, &mut processor, &mut source_pace, poll.advanced).await;
         if !poll.advanced && hunt.hunting {
             // Starved and the proven/preferred tiers came up dry — burst-probe
             // the unproven pool tail for new LC servers.
@@ -4197,6 +4199,12 @@ struct SourcePace {
     finality_missed: (u64, u32),
     /// The clock slot it was last asked for an optimistic update in: once a slot.
     optimistic_asked: Option<u64>,
+    /// Whether the store's head was found slots behind, and no peer's update has moved
+    /// it since: the source is asked every slot.
+    optimistic_engaged: bool,
+    /// Rounds in a row it gave no optimistic update, and until when it is left alone.
+    optimistic_missed: u32,
+    optimistic_from: Option<Instant>,
 }
 
 impl SourcePace {
@@ -4264,45 +4272,90 @@ async fn source_finality(config: &ChainConfig, processor: &mut LightClientProces
 
 /// Slots the store's optimistic header may be behind the clock before the source is
 /// asked for a newer one: while the peers serve, their finality poll keeps it within a
-/// slot or two, and the source is not needed.
+/// slot or two, and the source is not needed. Once it is asked, it is asked every slot
+/// until a peer's update moves the store again.
 const SOURCE_OPTIMISTIC_LAG_SLOTS: u64 = 4;
 /// What reading one optimistic update from the source may take: it is one record, and
 /// the next slot brings the next.
 const SOURCE_OPTIMISTIC_BUDGET: Duration = Duration::from_secs(2);
 /// The most slots an optimistic update's signature may lie after the slot it attests:
-/// one, plus missed slots. An older header under a new signature slot is not taken (the
-/// store orders by the signature slot, which is not signed).
+/// one, plus missed slots. Also how far back from the clock's slot records are asked
+/// for: a slot without a block has none.
 const SOURCE_OPTIMISTIC_MAX_GAP: u64 = 8;
+/// Records asked for at once: the clock's slot and the two before it first.
+const SOURCE_OPTIMISTIC_WAVE: usize = 3;
+/// Rounds in a row the source may give nothing before it is left alone for
+/// [`SOURCE_UPDATES_PAUSE`].
+const SOURCE_OPTIMISTIC_TRIES: u32 = 3;
+
+/// Whether the loop takes the optimistic update `update`, read as the record of
+/// signature slot `asked` at clock slot `now`, on top of a store whose optimistic
+/// header attests slot `held` and whose finalized slot is `finalized`. The signature
+/// slot is not signed, and the store orders by it: so it must be the record's own slot,
+/// not after the clock's, and close to the slot attested; and the header must be newer
+/// than the one held, or an old header under a new signature slot would move the head
+/// back.
+fn optimistic_takes(update: &LightClientOptimisticUpdate, asked: u64, now: u64, held: u64, finalized: u64) -> bool {
+    let attested = update.attested_header.beacon.slot;
+    update.signature_slot == asked
+        && update.signature_slot <= now
+        && update.signature_slot.saturating_sub(attested) <= SOURCE_OPTIMISTIC_MAX_GAP
+        && attested > held
+        && attested > finalized
+}
 
 /// An optimistic update from the config's source, applied by the loop's own processor
 /// ([`LightClientProcessor::apply_optimistic_update`]: the committee's signature, two
-/// thirds at least), when the store's optimistic header is slots behind the clock:
-/// after a start or a pause, or while no peer serves. Asked once a clock slot, for the
-/// records of that slot and the two before it. Whether one moved the header.
-async fn source_optimistic(config: &ChainConfig, processor: &mut LightClientProcessor, pace: &mut SourcePace) -> bool {
+/// thirds at least), while the peers do not keep the store's head current: after their
+/// poll of this round (`peers_advanced`: it moved the store, and the source is not
+/// needed), from when the store's optimistic header is slots behind the clock until a
+/// poll moves it again. Asked once a clock slot: the records of that slot and the two
+/// before it, then of the slots before those. Whether one moved the header.
+async fn source_optimistic(config: &ChainConfig, processor: &mut LightClientProcessor, pace: &mut SourcePace, peers_advanced: bool) -> bool {
+    if peers_advanced {
+        pace.optimistic_engaged = false;
+        return false;
+    }
     let Some(source) = lc_source(config).filter(|source| source.ready()) else { return false };
     let now = config.current_slot_estimate();
-    if now < 3 || processor.store.optimistic_slot() + SOURCE_OPTIMISTIC_LAG_SLOTS >= now || pace.optimistic_asked == Some(now) {
+    if processor.store.optimistic_slot() + SOURCE_OPTIMISTIC_LAG_SLOTS < now {
+        pace.optimistic_engaged = true;
+    }
+    if !pace.optimistic_engaged || now < SOURCE_OPTIMISTIC_MAX_GAP || pace.optimistic_asked == Some(now) || pace.optimistic_from.is_some_and(|from| Instant::now() < from) {
         return false;
     }
     pace.optimistic_asked = Some(now);
-    // All at once, each by the budget on its own, the newest applied first.
-    let read = futures::future::join_all(
-        [now, now - 1, now - 2].map(|s| async move { tokio::time::timeout(SOURCE_OPTIMISTIC_BUDGET, source.optimistic(s)).await.ok().flatten() }),
-    )
-    .await;
-    let mut advanced = false;
-    for ssz in read.into_iter().flatten() {
-        let fork = config.lc_fork_of_chunk(&[], ssz.len(), LightClientOptimisticUpdate::GLOAS_SIZE);
-        let Ok(update) = LightClientOptimisticUpdate::decode_for(fork, &ssz) else { continue };
-        let attested = update.attested_header.beacon.slot;
-        if update.signature_slot > now || update.signature_slot.saturating_sub(attested) > SOURCE_OPTIMISTIC_MAX_GAP {
-            continue;
+    let slots: Vec<u64> = (0..=SOURCE_OPTIMISTIC_MAX_GAP).map(|back| now - back).collect();
+    let (mut advanced, mut given) = (false, false);
+    // A wave at once, each read by the budget on its own, the newest applied first;
+    // the older wave only if the newer one gave nothing.
+    for wave in slots.chunks(SOURCE_OPTIMISTIC_WAVE) {
+        let read = futures::future::join_all(
+            wave.iter().map(|s| async move { (*s, tokio::time::timeout(SOURCE_OPTIMISTIC_BUDGET, source.optimistic(*s)).await.ok().flatten()) }),
+        )
+        .await;
+        for (asked, ssz) in read {
+            let Some(ssz) = ssz else { continue };
+            given = true;
+            let fork = config.lc_fork_of_chunk(&[], ssz.len(), LightClientOptimisticUpdate::GLOAS_SIZE);
+            let Ok(update) = LightClientOptimisticUpdate::decode_for(fork, &ssz) else { continue };
+            let held = processor.store.optimistic_header().map_or(0, |header| header.beacon.slot);
+            if !optimistic_takes(&update, asked, now, held, processor.store.finalized_slot()) {
+                continue;
+            }
+            if processor.apply_optimistic_update(&update) == FinalityOutcome::Advanced {
+                tracing::info!(optimistic_slot = processor.store.optimistic_slot(), attested = update.attested_header.beacon.slot, "optimistic update applied from the light-client source");
+                advanced = true;
+            }
         }
-        if processor.apply_optimistic_update(&update) == FinalityOutcome::Advanced {
-            tracing::info!(optimistic_slot = processor.store.optimistic_slot(), attested, "optimistic update applied from the light-client source");
-            advanced = true;
+        if given {
+            break;
         }
+    }
+    pace.optimistic_missed = if given { 0 } else { pace.optimistic_missed + 1 };
+    if pace.optimistic_missed >= SOURCE_OPTIMISTIC_TRIES {
+        pace.optimistic_missed = 0;
+        pace.optimistic_from = Some(Instant::now() + SOURCE_UPDATES_PAUSE);
     }
     advanced
 }
@@ -6935,36 +6988,66 @@ mod tests {
         let early = config_at(signed - 1);
         let early_source = source(vec![(signed - 1, ssz.clone())]);
         early.lc_source.set(early_source.clone());
-        assert!(!source_optimistic(&early, &mut processor, &mut SourcePace::default()).await);
+        assert!(!source_optimistic(&early, &mut processor, &mut SourcePace::default(), false).await);
         assert_eq!(early_source.asked.lock().unwrap().as_slice(), &[signed - 1, signed - 2, signed - 3]);
+        // Under another slot's record than its own signature slot: not taken.
+        let relabelled = config_at(signed + 2);
+        relabelled.lc_source.set(source(vec![(signed + 1, ssz.clone())]));
+        assert!(!source_optimistic(&relabelled, &mut processor, &mut SourcePace::default(), false).await);
         // One byte of the signed header changed: the committee did not sign it.
         let mut forged = ssz.clone();
         *forged.last_mut().unwrap() ^= 1;
         let config = config_at(signed + 1);
         config.lc_source.set(source(vec![(signed, forged), (signed - 1, vec![7; 300])]));
-        assert!(!source_optimistic(&config, &mut processor, &mut SourcePace::default()).await);
+        assert!(!source_optimistic(&config, &mut processor, &mut SourcePace::default(), false).await);
         assert_eq!(processor.store.optimistic_slot(), before);
         // The real one moves the optimistic header, and only that; once a slot.
         let config = config_at(signed + 1);
         let live = source(vec![(signed, ssz.clone())]);
         config.lc_source.set(live.clone());
         let mut pace = SourcePace::default();
-        assert!(source_optimistic(&config, &mut processor, &mut pace).await);
+        assert!(source_optimistic(&config, &mut processor, &mut pace, false).await);
         assert_eq!((processor.store.optimistic_slot(), processor.store.finalized_slot()), (signed, finalized));
         assert_eq!(processor.store.optimistic_header().unwrap().beacon.slot, update.attested_header.beacon.slot);
-        assert!(!source_optimistic(&config, &mut processor, &mut pace).await);
+        assert!(!source_optimistic(&config, &mut processor, &mut pace, false).await);
+        assert_eq!(live.asked.lock().unwrap().len(), 3, "the newest wave gave one: the older is not asked");
+        // It stays asked every slot, until a peer's update moves the store.
+        assert!(pace.optimistic_engaged);
+        assert!(!source_optimistic(&config, &mut processor, &mut pace, true).await);
+        assert!(!pace.optimistic_engaged);
         // The store's head is current now: not asked at all.
-        assert!(!source_optimistic(&config, &mut processor, &mut SourcePace::default()).await);
+        assert!(!source_optimistic(&config, &mut processor, &mut SourcePace::default(), false).await);
         assert_eq!(live.asked.lock().unwrap().len(), 3);
+        // An older header never moves the head back, whatever signature slot it carries.
+        let held = processor.store.optimistic_header().unwrap().beacon.slot;
+        let mut old = update.clone();
+        old.signature_slot = signed + 3;
+        assert!(!optimistic_takes(&old, signed + 3, signed + 20, held, finalized));
+        assert!(optimistic_takes(&update, signed, signed + 20, held - 1, finalized));
+        assert!(!optimistic_takes(&update, signed, signed + 20, held - 1, held), "not at or below the finalized slot");
+        // A source that gives nothing is asked for all nine slots, and after a few
+        // rounds left alone for a while.
+        let empty = source(vec![]);
+        let silent = config_at(signed + 40);
+        silent.lc_source.set(empty.clone());
+        let mut pace = SourcePace::default();
+        for round in 0..SOURCE_OPTIMISTIC_TRIES {
+            pace.optimistic_asked = None;
+            assert!(!source_optimistic(&silent, &mut processor, &mut pace, false).await);
+            assert_eq!(empty.asked.lock().unwrap().len(), 9 * (round as usize + 1));
+        }
+        pace.optimistic_asked = None;
+        assert!(!source_optimistic(&silent, &mut processor, &mut pace, false).await);
+        assert_eq!(empty.asked.lock().unwrap().len(), 9 * SOURCE_OPTIMISTIC_TRIES as usize);
         // Slots later it is old again, and the same update moves nothing.
         let later = config_at(signed + 20);
         later.lc_source.set(source(vec![(signed + 20, ssz.clone())]));
-        assert!(!source_optimistic(&later, &mut processor, &mut SourcePace::default()).await);
+        assert!(!source_optimistic(&later, &mut processor, &mut SourcePace::default(), false).await);
         // No source, and one that is coming up: nothing.
-        assert!(!source_optimistic(&config_at(signed + 20), &mut processor, &mut SourcePace::default()).await);
+        assert!(!source_optimistic(&config_at(signed + 20), &mut processor, &mut SourcePace::default(), false).await);
         let coming = config_at(signed + 20);
         coming.lc_source.set(Arc::new(NotReady));
-        assert!(!source_optimistic(&coming, &mut processor, &mut SourcePace::default()).await);
+        assert!(!source_optimistic(&coming, &mut processor, &mut SourcePace::default(), false).await);
     }
 
     #[tokio::test]

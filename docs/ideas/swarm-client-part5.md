@@ -133,11 +133,20 @@ slot).
   for every sync aggregate in place of the spec's lower one.
 - **The seam** (`rust/myotis-net/src/lcsource.rs`): `LcSource::optimistic(slot)`,
   `None` by default.
-- **When the loop asks** (`source_optimistic` in `sync.rs`): only while the store's
-  optimistic header is more than 4 slots behind the clock, once a clock slot, for the
-  records of that slot and the two before it, 2 seconds each, all at once. An update
-  signed after the clock's slot, or more than 8 slots after the slot it attests, is
-  not taken. The peers are polled all the same.
+- **When the loop asks** (`source_optimistic` in `sync.rs`): after the peers' finality
+  poll of the round, and only if that did not move the store (a peer's update of the
+  same slot stays the peer's win). From when the store's optimistic header is more
+  than 4 slots behind the clock, every clock slot, until a peer's update moves the
+  store again. The records of the clock's slot and the two before it at once, 2
+  seconds each; if none of them is there, those of the six slots before (a slot
+  without a block has no record). After three rounds that gave nothing, not for a
+  minute.
+- **What the loop takes** (`optimistic_takes`), before the processor sees it: the
+  update's signature slot is the record's own slot, not after the clock's, and at most
+  8 slots after the slot it attests; and the attested slot is above the one the store's
+  optimistic header attests, and above the finalized slot. The signature slot is not
+  signed and the store orders by it, so without this an old header under a new
+  signature slot would move the head back.
 - **The engine** (`SwarmLc::optimistic`): the record of the head dataset's owner, where
   the catalog's head entry lists kind 18. Behind `MYOTIS_SWARM_LC=on`, like the rest of
   the light-client reads.
@@ -151,8 +160,9 @@ after the fork moves the optimistic header only; refused: other keys, the other 
 domain, another header than the one signed, fewer than two thirds, a signature at the
 attested slot, a period the store has no committee for, a shape that is not the
 slot's; the Gloas format's 664 bytes), `sync.rs` (a real mainnet update, cut from the
-corpus' finality update: taken only when the store's head is old, not before its
-signature slot, not with a byte changed, once a slot), `swarmlc.rs` (read from the
+corpus' finality update: taken only when the store's head is old and no peer moved
+it, not before its signature slot, not under another slot's record, not with a byte
+changed, never an older header, once a slot, with a pause when the source is empty), `swarmlc.rs` (read from the
 head dataset's owner only, and only its own slot's record; the live read).
 
 ## Not built, and why it is separate

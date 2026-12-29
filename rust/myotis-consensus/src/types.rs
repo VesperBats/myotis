@@ -866,6 +866,10 @@ const MIN_PRE_GLOAS_HEADER_SIZE: usize = LightClientHeader::FIXED_SIZE + 568; //
 // (`ChainConfig::lc_fork_of_chunk` in myotis-net).
 const _: () = assert!(LightClientHeader::GLOAS_SIZE < MIN_PRE_GLOAS_HEADER_SIZE);
 const _: () = assert!(
+    LightClientOptimisticUpdate::GLOAS_SIZE
+        < LightClientOptimisticUpdate::FIXED_SIZE + MIN_PRE_GLOAS_HEADER_SIZE
+);
+const _: () = assert!(
     LightClientBootstrap::GLOAS_SIZE
         < LightClientBootstrap::MIN_FIXED_SIZE + MIN_PRE_GLOAS_HEADER_SIZE
 );
