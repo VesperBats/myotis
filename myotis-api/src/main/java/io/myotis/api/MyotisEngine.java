@@ -96,6 +96,14 @@ public interface MyotisEngine {
      * dataset that is on reads nothing from Swarm. The address history has its own settings
      * ({@link #setAddressHistoryConfigJson}).
      *
+     * <p>{@code "latestMaxAgeSeconds"}, 0 to 60 (60 when left out): with {@code state} on,
+     * {@code latest} is the newest block Swarm holds while that block's timestamp is no older
+     * than this, the same block for every method ({@code eth_blockNumber} included), so it may
+     * be a slot or two behind the light client's head; it never goes back to an older block
+     * because the source changed. A host whose user prefers the peers' newer block sets a
+     * shorter limit, down to 0 (the light client's head always; the peers alone answer the
+     * latest data). A longer limit is refused, not shortened.
+     *
      * <p>Anything else is refused whole with the permanent {@code {"error","code":-32602}}, and
      * what was set before stays: an unknown key, a value that is not a boolean, a key given
      * twice, a dataset turned on in a build without the Swarm reader (iOS; the desktop and
