@@ -1,7 +1,7 @@
 //! Block bodies and receipts from the blocks1 dataset on Swarm
 //! (`docs/ideas/swarm-client-part5.md`): the engine's [`BlockSource`], asked by the
-//! reader where no peer served the body or the receipts of a block whose header it has
-//! verified.
+//! reader for the body or the receipts of a block whose header it has verified, before
+//! it asks the peers (the rule: Swarm first, then p2p).
 //!
 //! **What is checked here is only that a record is the block's.** A header record
 //! (`hdr:<n>`, for a block the dataset has under its number) or a tip record
@@ -12,7 +12,9 @@
 //! header, as it checks a peer's. The dataset's publisher is a transport.
 //!
 //! A read ends at its deadline; a record that is not there, a node that is not ready and
-//! a catalog without the dataset are `None`, and the read fails as the peers left it.
+//! a catalog without the dataset are `None`, and the peers are asked. A read runs to its
+//! own end whoever stops waiting for it, and what it gave is kept for a short while: the
+//! reader asks with little patience first, and again where the peers fail.
 
 use crate::swarmfetch::RawChunks;
 use crate::swarmstate::SwarmState;
@@ -25,9 +27,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// What one read may take, the record and the file. It is asked only where the peers
-/// have already failed, so there is nothing to be quick for: measured on mainnet, a full
-/// block's file takes a young node up to several seconds.
+/// What one read may take at most, the record and the file: measured on mainnet, a
+/// full block's file takes a young node up to several seconds. The reader gives a read
+/// it makes before the peers less (its own budget), and this much where the peers have
+/// failed already.
 const BUDGET: Duration = Duration::from_secs(8);
 
 /// The longest file read, stored or decoded: a body of a full block is a few megabytes.
@@ -37,21 +40,116 @@ const MAX_FILE: u64 = 16 << 20;
 /// same block, and a block read twice needs its record once.
 const REMEMBERED: usize = 256;
 
+/// How long a block the dataset did not have is not asked for again, from when its
+/// read ended: a block asked for before the peers is often one the publisher has not
+/// written yet, and a wallet polls it every few seconds.
+const MISS_KEPT: Duration = Duration::from_secs(10);
+
+/// Reads kept after they ended, for the readers that come while or after one is read:
+/// the reader gives a read before the peers less time than a large file needs, and
+/// asks again.
+const KEPT: usize = 8;
+
+/// Reads that run at once. A read goes on when its reader stops waiting (after 3
+/// seconds, for the peers), and takes up to 16 of the node's lookups at a time
+/// (`swarmfetch`): unbounded, the abandoned ones of a slow node pile up beside the new
+/// ones, and its 24 peers fail them. One more than this is not started, and its block
+/// reads as not available, which is not kept as a miss.
+const AT_ONCE: usize = 2;
+
+/// Which file of a block.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Which {
+    Body,
+    Receipts,
+}
+
+/// What a read gave, and when it ended.
+type Ended = (Option<Arc<Vec<u8>>>, Instant);
+
+/// One read of a block's file, running or ended: `None` while it runs. It runs to its
+/// own end, whoever waits.
+#[derive(Clone)]
+struct Read(tokio::sync::watch::Receiver<Option<Ended>>);
+
+impl Read {
+    fn ended(&self) -> Option<Ended> {
+        self.0.borrow().clone()
+    }
+}
+
+/// The reads of the last files asked for, by block hash and file.
+type Reads = Arc<Mutex<HashMap<([u8; 32], Which), Read>>>;
+
 /// The reader: the engine's catalogs and its node, through the state reader that holds
 /// them.
 pub struct SwarmBlocks<S: RawChunks> {
     state: SwarmState<S>,
     /// The body's and the receipts' file of a block, by its hash.
     files: Arc<Mutex<HashMap<[u8; 32], (FileRef, FileRef)>>>,
+    /// The reads of the last files asked for, by block hash and file.
+    reads: Reads,
+    /// What bounds the reads that run at once.
+    permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl<S: RawChunks> SwarmBlocks<S> {
     pub(crate) fn new(state: SwarmState<S>) -> Self {
-        SwarmBlocks { state, files: Arc::default() }
+        SwarmBlocks { state, files: Arc::default(), reads: Arc::default(), permits: Arc::new(tokio::sync::Semaphore::new(AT_ONCE)) }
     }
 
     fn handle(&self) -> Self {
-        SwarmBlocks { state: self.state.clone(), files: Arc::clone(&self.files) }
+        SwarmBlocks { state: self.state.clone(), files: Arc::clone(&self.files), reads: Arc::clone(&self.reads), permits: Arc::clone(&self.permits) }
+    }
+
+    /// The read of `which` file of block `number` with hash `hash`: the one that runs
+    /// or is kept, or a new one, started here and left to run to its end whoever
+    /// stops waiting. A read that gave nothing is kept for [`MISS_KEPT`] after it
+    /// ended; of those that gave a file, the [`KEPT`] that ended last, and a miss goes
+    /// before a file does.
+    fn read(&self, number: u64, hash: [u8; 32], which: Which) -> Answer {
+        let key = (hash, which);
+        let mut result = {
+            let Ok(mut reads) = self.reads.lock() else { return Box::pin(async { None }) };
+            reads.retain(|_, read| !matches!(read.ended(), Some((None, at)) if at.elapsed() >= MISS_KEPT));
+            match reads.get(&key) {
+                Some(read) => read.0.clone(),
+                None => {
+                    let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else { return Box::pin(async { None }) };
+                    // Room for one more: of the reads that ended, a miss goes first,
+                    // then the file whose read ended longest ago.
+                    while reads.len() >= KEPT {
+                        let oldest = reads
+                            .iter()
+                            .filter_map(|(key, read)| read.ended().map(|(file, at)| (file.is_some(), at, *key)))
+                            .min_by_key(|(is_file, at, _)| (*is_file, *at))
+                            .map(|(_, _, key)| key);
+                        match oldest {
+                            Some(oldest) => reads.remove(&oldest),
+                            None => break,
+                        };
+                    }
+                    let (done, result) = tokio::sync::watch::channel(None);
+                    reads.insert(key, Read(result.clone()));
+                    let this = self.handle();
+                    tokio::spawn(async move {
+                        let deadline = Instant::now() + BUDGET;
+                        let file = async {
+                            let (body, receipts) = this.files(number, hash, deadline).await?;
+                            this.file(if which == Which::Body { body } else { receipts }, deadline).await
+                        }
+                        .await;
+                        drop(permit);
+                        let _ = done.send(Some((file.map(Arc::new), Instant::now())));
+                    });
+                    result
+                }
+            }
+        };
+        Box::pin(async move {
+            let ended = result.wait_for(Option::is_some).await.ok()?.clone();
+            ended.and_then(|(file, _)| file).map(|file| file.as_ref().clone())
+        })
     }
 
     /// The files of block `number` with hash `hash`: from its header record where the
@@ -119,21 +217,11 @@ impl<S: RawChunks> BlockSource for SwarmBlocks<S> {
     }
 
     fn body(&self, number: u64, hash: [u8; 32]) -> Answer {
-        let this = self.handle();
-        Box::pin(async move {
-            let deadline = Instant::now() + BUDGET;
-            let (body, _) = this.files(number, hash, deadline).await?;
-            this.file(body, deadline).await
-        })
+        self.read(number, hash, Which::Body)
     }
 
     fn receipts(&self, number: u64, hash: [u8; 32]) -> Answer {
-        let this = self.handle();
-        Box::pin(async move {
-            let deadline = Instant::now() + BUDGET;
-            let (_, receipts) = this.files(number, hash, deadline).await?;
-            this.file(receipts, deadline).await
-        })
+        self.read(number, hash, Which::Receipts)
     }
 }
 
@@ -195,6 +283,39 @@ mod tests {
             assert_eq!(blocks.body(2_000, other.hash_slow().0).await, None);
             // A block the dataset has no record of.
             assert_eq!(blocks.body(2_001, header(2_001).hash_slow().0).await, None);
+            // Neither a file just read nor a block just missed is asked for again.
+            let asked = store.asked.lock().unwrap().len();
+            assert_eq!(blocks.body(2_001, header(2_001).hash_slow().0).await, None);
+            assert_eq!(blocks.body(3_000, new.hash_slow().0).await, Some(body.clone()));
+            assert_eq!(store.asked.lock().unwrap().len(), asked);
+            // A read goes on when the one who asked stops waiting, and serves the next.
+            let late = header(2_500);
+            let record = HeaderRecord { anchor: Anchor::HistoricalSummaries, header: late.clone(), body: files.0, receipts: files.1 };
+            store.add_soc(&key, &header_id(1, 2_500), &record.encode().unwrap());
+            drop(blocks.receipts(2_500, late.hash_slow().0));
+            for _ in 0..200 {
+                if blocks.reads.lock().unwrap().values().all(|read| read.ended().is_some()) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let asked = store.asked.lock().unwrap().len();
+            assert_eq!(blocks.receipts(2_500, late.hash_slow().0).await, Some(receipts.clone()));
+            assert_eq!(store.asked.lock().unwrap().len(), asked);
+            // Misses do not push a file out: after more blocks the dataset lacks than
+            // reads are kept, the file read first is still there.
+            for n in 0..KEPT as u64 + 2 {
+                assert_eq!(blocks.body(4_000 + n, header(4_000 + n).hash_slow().0).await, None);
+            }
+            let asked = store.asked.lock().unwrap().len();
+            assert_eq!(blocks.receipts(2_500, late.hash_slow().0).await, Some(receipts.clone()));
+            assert_eq!(store.asked.lock().unwrap().len(), asked);
+            // No more reads at once than the bound: one more is not started, and is no miss.
+            let held: Vec<_> = (0..AT_ONCE).map(|_| Arc::clone(&blocks.permits).try_acquire_owned().unwrap()).collect();
+            let fresh = header(5_000);
+            assert_eq!(blocks.body(5_000, fresh.hash_slow().0).await, None);
+            assert!(!blocks.reads.lock().unwrap().contains_key(&(fresh.hash_slow().0, Which::Body)));
+            drop(held);
         });
     }
 
@@ -237,7 +358,8 @@ mod tests {
                     tries += 1;
                     match blocks.body(number, hash).await {
                         Some(file) => break file,
-                        None if tries < 20 => tokio::time::sleep(Duration::from_millis(500)).await,
+                        // A miss is kept for a while: not asked again at once.
+                        None if tries < 8 => tokio::time::sleep(MISS_KEPT / 2).await,
                         None => panic!("no body of block {number}"),
                     }
                 };
@@ -249,7 +371,7 @@ mod tests {
                     tries += 1;
                     match blocks.receipts(number, hash).await {
                         Some(file) => break file,
-                        None if tries < 20 => tokio::time::sleep(Duration::from_millis(500)).await,
+                        None if tries < 8 => tokio::time::sleep(MISS_KEPT / 2).await,
                         None => panic!("no receipts of block {number}"),
                     }
                 };

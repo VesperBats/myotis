@@ -23,7 +23,7 @@ and cannot go back. The 60-second rule is applied all the same, to head reads: a
 whose own timestamp is more than 60 s old is not asked of Swarm (`STALE_AFTER_SECS`),
 which is also where a host's shorter limit lands with part 7. The pre-broadcast
 check's read, which has two seconds in all, never asks Swarm. Mainnet only. Off unless switched on
-(`MYOTIS_SWARM_STATE=on` until the API of part 7).
+(the Swarm setting `state`, part 7; an environment switch before).
 
 ## What "verified" means
 

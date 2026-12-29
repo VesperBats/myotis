@@ -1,7 +1,7 @@
 # The Swarm client: plan
 
 Status: plan, 2026-12-28. Parts 1 and 2 are built, and of part 3 the account read
-([swarm-client-part3.md](swarm-client-part3.md)), off unless `MYOTIS_SWARM_STATE=on`. The rule this implements is
+([swarm-client-part3.md](swarm-client-part3.md)), off unless the host's Swarm settings turn it on (part 7). The rule this implements is
 `.claude/agent/data-sources.md` (*Data from Swarm*); where the two differ, the rule
 holds. Branch: parts into `feature/swarm-datasets`.
 
