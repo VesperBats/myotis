@@ -6554,8 +6554,13 @@ impl ElReader {
     /// attested block's own slot, the one a head-anchored read reports as its
     /// `matchedBeaconSlot` (#658). Like [`Self::finalized_slot`], it trails the
     /// light client while a Gloas head's header is still being resolved.
+    ///
+    /// Always the light client's own head, also while `latest` is served at a block
+    /// below it ([`ExecAnchor::serve_latest_at`]): a header walk ends at that head, so
+    /// a read a peer proved at its own head reports up to this slot, and a read at
+    /// the block served reports a slot below it.
     pub fn optimistic_slot(&self) -> u64 {
-        self.anchor.optimistic_slot()
+        self.anchor.light_client_head_slot()
     }
 
     /// Fetch + verify one account, running the full beacon-anchor ladder.
@@ -6902,7 +6907,7 @@ impl ElReader {
             .hedged_read(
                 &peers,
                 HEDGE_DELAY,
-                |peer| async move { self.get_account_from(&peer, address, fin).await },
+                |peer| async move { self.get_account_from(&peer, address, fin, None).await },
                 |(r, _): &(VerifiedAccount, Duration)| {
                     r.verify_method.is_some() || is_global_fail(r.fail_reason)
                 },
@@ -6924,6 +6929,32 @@ impl ElReader {
                 snap_elapsed,
             );
         }
+        Ok(result)
+    }
+
+    /// One account, proved by the peers at the light client's own head `head`, whatever
+    /// block `latest` is served at: for the send check (#531), whose verdict needs that
+    /// head's root. No state source, no fallback to another root, no cache bookkeeping.
+    async fn account_at_own_head(&self, address: [u8; 20], head: HeadState) -> Result<VerifiedAccount, String> {
+        #[cfg(feature = "tor")]
+        if crate::el::tor::is_enabled() {
+            return Err("Tor reads are not at the anchored root".to_string());
+        }
+        let peers = self.pool.snap_peers_for(&address).await;
+        if peers.is_empty() {
+            return Err("no snap peer available".to_string());
+        }
+        let (result, _) = self
+            .hedged_read(
+                &peers,
+                HEDGE_DELAY,
+                |peer| async move { self.get_account_from(&peer, address, None, Some(head)).await },
+                |(r, _): &(VerifiedAccount, Duration)| r.verify_method.is_some() || is_global_fail(r.fail_reason),
+                |(r, _): &(VerifiedAccount, Duration)| r.verify_method.is_some(),
+                |_: &str| false,
+                "a verifiable account at the head",
+            )
+            .await?;
         Ok(result)
     }
 
@@ -7092,10 +7123,20 @@ impl ElReader {
         peer: &ManagedPeer,
         address: [u8; 20],
         fin: Option<FinalizedExecution>,
+        own_head: Option<HeadState>,
     ) -> Result<(VerifiedAccount, Duration), String> {
         let started = Instant::now();
-        let (state_root, block_number, attested_timestamp, outcome) =
-            self.snap_account_at(peer, address, fin).await?;
+        let (state_root, block_number, attested_timestamp, outcome) = match own_head {
+            // Exactly this head's root (`account_at_own_head`), or nothing.
+            Some(head) => {
+                let outcome = peer
+                    .snap_get_account(&head.state_root, &address)
+                    .await
+                    .map_err(|e| format!("head-root query failed ({e})"))?;
+                (head.state_root, head.number, proven_timestamp(head.timestamp), outcome)
+            }
+            None => self.snap_account_at(peer, address, fin).await?,
+        };
         let snap_elapsed = started.elapsed();
         // Anchor the (proof-valid) state root to the beacon chain. The anchor
         // path's root short-circuits via the stateRootMatch fast path; the
@@ -9354,7 +9395,7 @@ impl ElReader {
         log_fee_summary(summary);
         self.ensure_fee_follower();
         match hit {
-            Lookup::Fresh(est) => Ok(est),
+            Lookup::Fresh(est) => Ok(est.raised_for(self.anchor.latest_below_head())),
             Lookup::Stale(est, staleness) => {
                 tracing::debug!(
                     head = head.0,
@@ -9362,7 +9403,7 @@ impl ElReader {
                     age_secs = staleness.age.as_secs(),
                     "fee estimate: serving a previous head's value while refreshing"
                 );
-                Ok(est.raised_for(staleness.behind))
+                Ok(est.raised_for(staleness.behind.saturating_add(self.anchor.latest_below_head())))
             }
             Lookup::Miss => {
                 // A compute already in flight (the follower's, or another
@@ -9371,12 +9412,12 @@ impl ElReader {
                 // its compute: no other read can take a permit and park it
                 // behind that lock in between (PR #535 review).
                 let result = match Arc::clone(&self.fee_estimate_compute).try_lock_owned() {
-                    Ok(flight) => {
-                        self.bounded_fee_compute(FEE_READ_WAIT, move |r| async move {
+                    Ok(flight) => self
+                        .bounded_fee_compute(FEE_READ_WAIT, move |r| async move {
                             r.fee_estimate_refresh_locked(head, flight).await
                         })
                         .await
-                    }
+                        .map(|est| est.raised_for(self.anchor.latest_below_head())),
                     Err(_) => self.wait_for_fee(FEE_READ_WAIT, || self.estimate_settled()).await,
                 };
                 let _ = self.with_fee_cache(|c| c.stats.missed(false, result.is_ok(), Instant::now()));
@@ -9441,11 +9482,14 @@ impl ElReader {
     /// usable one, or that its compute just failed.
     fn estimate_settled(&self) -> Option<Result<FeeEstimate, String>> {
         let head = self.anchored_head().ok()?;
+        // `latest` served below the light client's head (a source of state that is
+        // behind): the price is raised for those blocks too, as for a stale memo.
+        let below = self.anchor.latest_below_head();
         self.with_fee_cache(|c| {
             let now = Instant::now();
             match c.estimate.lookup(head, now, true) {
-                Lookup::Fresh(est) => Some(Ok(est)),
-                Lookup::Stale(est, staleness) => Some(Ok(est.raised_for(staleness.behind))),
+                Lookup::Fresh(est) => Some(Ok(est.raised_for(below))),
+                Lookup::Stale(est, staleness) => Some(Ok(est.raised_for(staleness.behind.saturating_add(below)))),
                 Lookup::Miss => c.estimate.failed_recently(head, now).then(|| Err(ESTIMATE_JUST_FAILED.to_string())),
             }
         })
@@ -10562,8 +10606,16 @@ impl ElReader {
             return PreBroadcast::Unchecked("account reads busy");
         };
         let reader = Arc::clone(self);
+        // While `latest` is served below the head, a head read is a read of that
+        // block: the verdict needs the head's own root, so the peers are asked at it.
+        let below = self.anchor.optimistic_head_state().is_none_or(|served| served.state_root != head.state_root);
         let read = tokio::spawn(async move {
             let _permit = permit;
+            if below {
+                return reader
+                    .request_with_budget(send_check::DETACHED_READ_BUDGET, reader.account_at_own_head(from, head))
+                    .await;
+            }
             reader
                 // At the head itself (no lag): the verdict needs the head's
                 // own state root.
@@ -10606,7 +10658,9 @@ impl ElReader {
         if tx.chain_id.is_some_and(|id| id != self.chain_id) {
             return Err("another chain's transaction");
         }
-        let head = self.anchor.optimistic_head_state().ok_or("no verified head yet")?;
+        // The light client's own head, also while `latest` is served below it: the
+        // bound was sized for this head, and a block served below it is older.
+        let head = self.anchor.light_client_head_state().ok_or("no verified head yet")?;
         if !send_check::head_is_fresh(now_unix, head.timestamp, head.adopted.map(|at| at.elapsed()), self.block_time) {
             return Err("head not fresh");
         }
@@ -10617,7 +10671,7 @@ impl ElReader {
     /// timestamp against the wall clock, and since this node adopted it on
     /// its monotonic clock — the two freshness bounds, apart.
     fn head_ages_s(&self) -> (Option<u64>, Option<u64>) {
-        let Some(head) = self.anchor.optimistic_head_state() else {
+        let Some(head) = self.anchor.light_client_head_state() else {
             return (None, None);
         };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok();

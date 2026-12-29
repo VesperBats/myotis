@@ -142,9 +142,14 @@ is served. A block last served that a reorg replaced holds nothing back.
 
 **Who asks** (`swarmstate::follow_latest`): every 3 seconds, for as long as a mainnet
 reader lives, the engine tells the reader the newest `ready` record of the state
-dataset that it knows, and starts a probe for a newer one beside it (the clock's slot
-and the one before; nothing waits for a probe, since a record that is not written yet
-can take the node half a minute to miss). Not while `state` is off, the limit is 0,
+dataset that it knows, and looks for newer ones beside it (`SwarmState::look`): one
+lookup per slot, from the slot after the newest record found, at most 8 before the
+clock's, up to the clock's. Nothing waits for a lookup, and none holds back another: a
+record that is not written yet can take the node half a minute to miss. A slot that
+was missed is asked for again after 4 seconds if it is the clock's or the one before,
+after 30 seconds if it is older (a publisher catching up), and never once a newer
+record was found. What this costs in lookups on a running node is not measured yet
+(part 9). Not while `state` is off, the limit is 0,
 Tor routing is on or the node has too few peers: then the light client's head is
 asked for. A change of the settings reaches the anchor in the same call
 (`settings_changed`): the limit in force, and the light client's head again at once
@@ -169,12 +174,30 @@ it was (the status's `optimisticBlockNumber`, which every host reports, follows 
 anchor), and latest reads are answered from Swarm. With it off, or the limit 0,
 nothing changes.
 
+Three things stay at the light client's own head while `latest` is served below it
+(review of myotis#1010):
+
+- **The pre-send check** (#531). Its bound on a head's age (30 s on mainnet) was sized
+  for the light client's head, which is itself 13 to 28 s old; a block below it is a
+  slot or more older and would leave most sends unjudged. So a send is judged at the
+  light client's head, by an account read the peers prove at that head's root
+  (`account_at_own_head`); with `latest` at the head the read is the one it was.
+- **`eth_gasPrice`.** The fee estimate is computed at the block served, and its gas
+  price is raised by 12.5 % for every block `latest` is below the light client's head
+  (`FeeEstimate::raised_for`, as for a stale memo), so that a legacy transaction is not
+  left under the base fee. `eth_feeHistory` at `latest` names the block served, as the
+  one-block rule asks.
+- **`optimisticSlot`** of a proof result is the light client's head slot: a header walk
+  ends at that head, so `matchedBeaconSlot` never exceeds it. A read at the block served
+  reports a slot below it.
+
 Tests: `anchor.rs` (`latest_is_served_at_a_sources_block_only_while_fresh_attested_and_never_back`:
 every getter agrees; hold at the block last served until the source reaches it;
 refused: another hash, another state root, a block above the head, the finalized
 block, a block older than the limit by the clock or by the head's own timestamp, a
 gap in the ring; a reorg; a limit of 0; the walk's anchor stays the light client's), the
-settings test (the limit's range). Not tested end to end: the follower against a
+settings test (the limit's range), `swarmstate.rs` (a lookup that never returns holds
+back no later slot; a missed record is asked for again, a late one is found). Not tested end to end: the follower against a
 running node (part 9's live tests).
 
 Not in it: the `eth_getLogs` exception of the rule (the log index's top for `latest`

@@ -63,7 +63,10 @@ import java.util.List;
  *                              against: the attested header's own slot, not the later
  *                              signature slot of the sync aggregate that attested it (#658);
  *                              0 if none. Read once the proof is in, so a head that moved on
- *                              during the read leaves {@code matchedBeaconSlot} below it. Like
+ *                              during the read leaves {@code matchedBeaconSlot} below it, and
+ *                              so does a read at a block below the head (the Rust engine
+ *                              with the Swarm state dataset on serves {@code latest} a slot
+ *                              or two below it): this slot stays the head's. Like
  *                              {@code finalizedSlot} it is the head the reads have RESOLVED:
  *                              from Gloas on, a newer head waits for its execution header, and
  *                              meanwhile this can trail {@code finalizedSlot}
