@@ -936,6 +936,7 @@ private class TuningFields(settings: Settings) {
     var nativeBls by mutableStateOf(settings.nativeBlsEnabled())
     var preferJava by mutableStateOf(settings.preferJavaEngine())
     var torRouting by mutableStateOf(settings.torEnabled())
+    var swarmFirst by mutableStateOf(settings.swarmFirst())
 }
 
 /**
@@ -1081,6 +1082,35 @@ private fun NodeTuning(
                         "takes over Tor fails — it never falls back to your IP. Takes effect " +
                         "immediately — the next read or send on a running Rust-engine network routes " +
                         "over Tor (no restart needed)."
+                },
+            )
+        }
+        // Reading from Swarm first: shown only where the engine can (controller.supportsSwarm).
+        // Not under Tor routing: the Swarm node does not route through Tor, so the engine
+        // reads nothing from Swarm then.
+        if (controller.supportsSwarm) {
+            SwitchRow(
+                label = "Read from Swarm first (experimental)",
+                checked = f.swarmFirst && !f.preferJava,
+                enabled = !f.preferJava,
+                onChange = { on -> f.swarmFirst = on; settings.setSwarmFirst(on); controller.applySwarmSettings() },
+            )
+            SettingsNote(
+                if (f.preferJava) {
+                    "Turn off “Prefer Java engine” first — the Swarm reader is built into the Rust engine only."
+                } else {
+                    "Off (default): everything is read from the node's peers. On (Ethereum mainnet): " +
+                        "account, storage and contract code, light-client updates, block bodies and " +
+                        "receipts, and the lookup of older transactions are asked of the Swarm network " +
+                        "first. Every answer from Swarm is checked on this device against a block the " +
+                        "light client verified, exactly as a peer's answer is; where Swarm lacks the " +
+                        "data, is too slow or fails the check, the peers are asked. With it on, the " +
+                        "latest block is the newest one Swarm holds while that is at most a minute old, " +
+                        "so it can be a block or two behind the peers' head. The engine runs a Swarm " +
+                        "node for this: it connects to Swarm peers from your IP, and what it asks for " +
+                        "narrows down which accounts and transactions you look at, as asking a peer " +
+                        "does. Nothing is read from Swarm while Tor routing is on. Takes effect " +
+                        "immediately; the Status tab's Swarm row shows whether the Swarm node is ready."
                 },
             )
         }

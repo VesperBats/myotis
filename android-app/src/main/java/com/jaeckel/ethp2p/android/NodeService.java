@@ -137,6 +137,7 @@ public final class NodeService extends Service {
     private static final String K_NATIVE_BLS = "nativeBls";
     private static final String K_PREFER_JAVA = "engine.preferJava";
     private static final String K_TOR_ROUTING = "tor.routing";
+    private static final String K_SWARM_FIRST = "swarm.first";
     private static final String K_IDLE_PAUSE_MIN = "idlePauseMinutes";
     private static final String K_STAY_AWAKE_CHARGING = "stayAwakeWhileCharging";
     private static final String K_EXPERT_MODE = "expertMode";
@@ -734,6 +735,56 @@ public final class NodeService extends Service {
     }
     public static void setTorEnabled(android.content.Context c, boolean v) {
         prefs(c).edit().putBoolean(K_TOR_ROUTING, v).apply();
+    }
+
+    /** "Read from Swarm first" (docs/ideas/swarm-client-part7.md): off by default. Applied
+     *  by {@link #applySwarmSettings}. */
+    public static boolean swarmFirst(android.content.Context c) {
+        return prefs(c).getBoolean(K_SWARM_FIRST, false);
+    }
+    public static void setSwarmFirst(android.content.Context c, boolean v) {
+        prefs(c).edit().putBoolean(K_SWARM_FIRST, v).apply();
+    }
+
+    /** The engine's Swarm settings with every dataset on. */
+    private static final String SWARM_FIRST_JSON =
+            "{\"state\":true,\"lightClient\":true,\"blocks\":true,\"transactions\":true}";
+    /** Serializes the pushes, as {@link #TOR_APPLY_LOCK} does for Tor: a boot and the
+     *  Settings switch may push at once, and the older value must not land last. */
+    private static final Object SWARM_APPLY_LOCK = new Object();
+    /** Whether the engine took the Swarm settings at the last push. */
+    private static volatile boolean swarmSupported = false;
+
+    /** Whether this engine can read from Swarm at all: the Settings row is shown only then. */
+    public static boolean swarmSupported() {
+        return swarmSupported;
+    }
+
+    /** Push the "read from Swarm first" preference to the engine. Engine-wide and live:
+     *  the readers ask the settings at every read. All-off first, which every engine that
+     *  can read from Swarm accepts; an engine that refuses even that (Java) reads nothing
+     *  from Swarm. Returns what was applied, for the boot log line. */
+    static String applySwarmSettings(android.content.Context c) {
+        synchronized (SWARM_APPLY_LOCK) {
+            String off;
+            try {
+                off = ENGINE.setSwarmSettingsJson("{}");
+            } catch (RuntimeException | LinkageError e) {
+                swarmSupported = false;
+                return "n/a (" + e + ")";
+            }
+            if (off == null || !"{}".equals(off.trim())) {
+                swarmSupported = false;
+                return "n/a (this engine reads nothing from Swarm)";
+            }
+            if (!swarmFirst(c)) {
+                swarmSupported = true;
+                return "off";
+            }
+            String answer = ENGINE.setSwarmSettingsJson(SWARM_FIRST_JSON);
+            swarmSupported = answer != null && "{}".equals(answer.trim());
+            return swarmSupported ? "on" : "refused (" + answer + ")";
+        }
     }
     /** Whether this build can route over Tor at all: an APK built with {@code -PtorEngine}
      *  ({@link BuildConfig#TOR_ENGINE}) whose loaded engine library confirms it. Every other
@@ -2721,6 +2772,9 @@ public final class NodeService extends Service {
             String torMode = "java".equals(engineChoice)
                     ? "n/a (java engine has no Tor path)"
                     : applyTorMode(this);
+            // And what is read from Swarm first (engine-wide and live; see applySwarmSettings).
+            String swarmFirst = applySwarmSettings(this);
+            LogBuffer.i(TAG, "[" + n + "] Swarm first: " + swarmFirst);
             LogBuffer.i(TAG, "[" + n + "] booting (snap target " + snapTarget(this)
                     + ", rpc port " + rpcPort
                     + ", state-freshness " + (strictStateFreshness(this) ? "strict" : "relaxed")

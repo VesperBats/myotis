@@ -121,6 +121,22 @@ interface NodeController {
     fun applyTorMode() {}
 
     /**
+     * Push the persisted "read from Swarm first" preference ([Settings.swarmFirst]) to
+     * the engine (the API's `MyotisEngine.setSwarmSettingsJson`). Engine-wide and live:
+     * what is turned off is not read from the next read on. The desktop and Android
+     * actuals do it at start and on every flip of the switch; the default does nothing
+     * (iOS links no Swarm reader).
+     */
+    fun applySwarmSettings() {}
+
+    /**
+     * Whether this engine can read from Swarm at all (the Rust engine with its Swarm
+     * reader): the Settings row is shown only then, so a switch is never offered that
+     * the engine would refuse.
+     */
+    val supportsSwarm: Boolean get() = false
+
+    /**
      * Push the persisted web-page access policy ([Settings.webAccessMode] +
      * [Settings.webAccessOrigins]) down to every running network's JSON-RPC listener
      * (#502). Live: the next request is judged by it, no restart. Hosts also apply it
@@ -517,6 +533,17 @@ interface Settings {
      */
     fun torEnabled(): Boolean = false
     fun setTorEnabled(v: Boolean) {}
+
+    /**
+     * "Read from Swarm first": the engine asks the Swarm network before its peers for
+     * the data it has there (state, light-client updates, blocks, transaction lookups),
+     * checks every answer as it checks a peer's, and asks the peers where Swarm lacks
+     * the data, is too slow or fails the check. Default false. Hosts that cannot
+     * support it keep the default no-op getter/setter; the desktop and Android actuals
+     * persist it and [NodeController.applySwarmSettings] pushes it down.
+     */
+    fun swarmFirst(): Boolean = false
+    fun setSwarmFirst(v: Boolean) {}
 
     /**
      * Web page access (#502): which browser origins may use the JSON-RPC listeners —

@@ -1,8 +1,8 @@
 # The Swarm client, part 7: the API
 
 Status: 2026-12-29. Built: the settings (PR 1 below) and the status field (PR 2).
-the 60-second rule with the single `latest` (PR 3). Not built: a control in the apps,
-the source on results. Part of [swarm-client-plan.md](swarm-client-plan.md).
+the 60-second rule with the single `latest` (PR 3), the switch in the desktop and
+Android apps (PR 4). Not built: the source on results. Part of [swarm-client-plan.md](swarm-client-plan.md).
 
 ## The settings (PR 1)
 
@@ -167,6 +167,31 @@ running node (part 9's live tests).
 
 Not in it: the `eth_getLogs` exception of the rule (the log index's top for `latest`
 while at most 4 blocks behind) is unchanged and now measured against the block served.
+
+## The switch in the apps (PR 4)
+
+One preference, "Read from Swarm first (experimental)", in Settings (expert mode) on
+desktop and Android, off by default. On: all four datasets, with the rule's 60-second
+limit. Off: none.
+
+- **Shared UI** (`ui`): `Settings.swarmFirst` / `setSwarmFirst`,
+  `NodeController.applySwarmSettings` and `supportsSwarm`, all with defaults that do
+  nothing, so iOS and the test fakes are untouched; a `SwitchRow` with its note in
+  `NodeTuning`, disabled while the Java engine is preferred.
+- **Desktop** (`DesktopSettings`, key `swarm.first` in `settings.properties`;
+  `DesktopNodeController.applySwarmSettings`, called from `Main.kt` before any network
+  starts and on every flip).
+- **Android** (`NodeService`, key `swarm.first` in the app's preferences;
+  `applySwarmSettings` on every network boot, under its own lock, and on every flip).
+- **Where the row is shown:** only where the engine takes the settings. Each push
+  first sets every dataset off, which any engine that can read from Swarm accepts; an
+  engine that refuses even that (Java, Go) reads nothing from Swarm, and the row stays
+  hidden. This is how the hosts tell the two refusals apart without parsing them.
+- **Not on iOS:** its engine links no Swarm reader.
+
+One switch and not four: a user decides whether the node talks to Swarm at all (its
+own peers, its own disclosure), not which dataset. The four keys stay in the engine
+setting for the daemon, `myotis-rpcd` and library users.
 
 ## Decisions made here, for the owner
 

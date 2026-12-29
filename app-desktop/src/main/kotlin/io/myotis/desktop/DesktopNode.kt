@@ -88,6 +88,9 @@ class DesktopNodeController(
 
     private val log = org.slf4j.LoggerFactory.getLogger(DesktopNodeController::class.java)
 
+    /** The engine's Swarm settings with every dataset on (`MyotisEngine.setSwarmSettingsJson`). */
+    private val SWARM_FIRST_JSON = """{"state":true,"lightClient":true,"blocks":true,"transactions":true}"""
+
     // Per-network boot stamp driving the UI uptime: stamped when a boot BEGINS (any engine,
     // Java or Rust) — uptime counts from the start request (Status button / app-launch
     // auto-start), not from when the blocking start() finished — and cleared on drop
@@ -497,6 +500,36 @@ class DesktopNodeController(
         if (applied.origins().size != asked.origins().size) {
             log.warn("[desktop] web page access: not every allowed site is an origin — asked {}, applying {}",
                 asked.origins(), applied.origins())
+        }
+    }
+
+    /** Whether the engine took the Swarm settings at the last push: see [applySwarmSettings]. */
+    @Volatile private var swarmSupported = false
+
+    override val supportsSwarm: Boolean get() = swarmSupported
+
+    override fun applySwarmSettings() {
+        // Push the persisted "read from Swarm first" preference to the engine
+        // (docs/ideas/swarm-client-part7.md). Engine-wide and live: the readers ask the
+        // settings at every read. All-off first, which every engine that can read from
+        // Swarm accepts: an engine that refuses even that (Java, Go) reads nothing from
+        // Swarm and the Settings row is not shown; one that takes it but refuses a
+        // dataset turned on was built without the Swarm reader.
+        val off = engine.setSwarmSettingsJson("{}")?.trim()
+        if (off != "{}") {
+            swarmSupported = false
+            return
+        }
+        if (!settings.swarmFirst()) {
+            swarmSupported = true
+            return
+        }
+        val answer = engine.setSwarmSettingsJson(SWARM_FIRST_JSON)?.trim()
+        swarmSupported = answer == "{}"
+        if (!swarmSupported) {
+            log.warn("[desktop] reading from Swarm first was refused by the engine: {}", answer)
+        } else {
+            log.info("[desktop] reading from Swarm first is on")
         }
     }
 
@@ -1088,6 +1121,9 @@ class DesktopSettings(
     // Tor verified-read routing (docs/how-it-works/privacy-and-tor.md) — experimental, Rust-engine-only,
     // off by default. Persists independently; applyTorMode() pushes it to the Rust engine.
     private var torRouting = false
+    // Read from Swarm first (docs/ideas/swarm-client-part7.md): off by default. Persists
+    // independently; applySwarmSettings() pushes it to the engine.
+    private var swarmFirst = false
     // Expert mode (Logs/Index tabs, full Status rows, advanced settings); off by default.
     private var expert = false
     // Web page access (#502): default Specific sites with none allowed — every web page
@@ -1235,6 +1271,8 @@ class DesktopSettings(
     override fun setPreferJavaEngine(v: Boolean) = mutate { preferJava = v }
     override fun torEnabled(): Boolean = synchronized(this) { torRouting }
     override fun setTorEnabled(v: Boolean) = mutate { torRouting = v }
+    override fun swarmFirst(): Boolean = synchronized(this) { swarmFirst }
+    override fun setSwarmFirst(v: Boolean) = mutate { swarmFirst = v }
     override fun supportsWebAccess(): Boolean = true   // persisted here, pushed by the controller
     override fun webAccessMode(): WebAccessMode = synchronized(this) { webAccess }
     override fun setWebAccessMode(mode: WebAccessMode) = mutate { webAccess = mode }
@@ -1280,6 +1318,7 @@ class DesktopSettings(
         p.getProperty(K_NATIVE_BLS)?.toBooleanStrictOrNull()?.let { nativeBls = it }
         p.getProperty(K_PREFER_JAVA)?.toBooleanStrictOrNull()?.let { preferJava = it }
         p.getProperty(K_TOR)?.toBooleanStrictOrNull()?.let { torRouting = it }
+        p.getProperty(K_SWARM_FIRST)?.toBooleanStrictOrNull()?.let { swarmFirst = it }
         p.getProperty(K_EXPERT)?.toBooleanStrictOrNull()?.let { expert = it }
         p.getProperty(K_APP_NAP)?.toBooleanStrictOrNull()?.let { allowNap = it }
         // An unknown mode name (a hand edit, a newer version's value) keeps the safe default.
@@ -1391,6 +1430,7 @@ class DesktopSettings(
         p.setProperty(K_NATIVE_BLS, nativeBls.toString())
         p.setProperty(K_PREFER_JAVA, preferJava.toString())
         p.setProperty(K_TOR, torRouting.toString())
+        p.setProperty(K_SWARM_FIRST, swarmFirst.toString())
         p.setProperty(K_EXPERT, expert.toString())
         p.setProperty(K_APP_NAP, allowNap.toString())
         p.setProperty(K_WEB_ACCESS, webAccess.name)
@@ -1443,6 +1483,7 @@ class DesktopSettings(
         // now (its true meant "auto", which is the default — nothing to migrate).
         const val K_PREFER_JAVA = "engine.preferJava"
         const val K_TOR = "torRouting"
+        const val K_SWARM_FIRST = "swarm.first"
         const val K_EXPERT = "expertMode"
         const val K_APP_NAP = "appNap.allow"
         const val K_WEB_ACCESS = "webAccess.mode"

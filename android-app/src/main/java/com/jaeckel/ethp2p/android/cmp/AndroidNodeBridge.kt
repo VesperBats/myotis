@@ -203,6 +203,9 @@ class AndroidNodeController(
     override fun applyBlsBackend() { NodeService.applyBlsBackend(appContext) }
     override fun applyEngineChoice() { NodeService.applyEngineChoice(appContext) }
     override fun applyTorMode() { NodeService.applyTorMode(appContext) }
+    override fun applySwarmSettings() { NodeService.applySwarmSettings(appContext) }
+    // Known once a network booted or the switch was flipped (NodeService.applySwarmSettings).
+    override val supportsSwarm: Boolean get() = NodeService.swarmSupported()
 
     // Only a -PtorEngine APK links Arti into libmyotis_engine.so (docs/how-it-works/privacy-and-tor.md).
     // Every other APK answers from BuildConfig and never loads the engine library on this
@@ -521,6 +524,8 @@ class AndroidSettings(private val ctx: Context) : Settings {
     override fun setPreferJavaEngine(v: Boolean) = NodeService.setPreferJavaEngine(ctx, v)
     override fun torEnabled(): Boolean = NodeService.torEnabled(ctx)
     override fun setTorEnabled(v: Boolean) = NodeService.setTorEnabled(ctx, v)
+    override fun swarmFirst(): Boolean = NodeService.swarmFirst(ctx)
+    override fun setSwarmFirst(v: Boolean) = NodeService.setSwarmFirst(ctx, v)
     override fun javaEngineUnavailableReason(): String? = NodeService.javaEngineUnavailableReason()
 
     override fun idlePauseMinutes(): Int = NodeService.idlePauseMinutes(ctx)
