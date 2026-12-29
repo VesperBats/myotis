@@ -156,3 +156,9 @@ mod tests {
         assert_ne!(finalized_root_gindex(9), FINALIZED_ROOT_GINDEX_GLOAS);
     }
 }
+
+/// The most slots an optimistic update's signature slot may lie after the slot it
+/// attests, for a reader that takes one from a store of records: one, plus missed
+/// slots. The signature slot is not signed, so a reader bounds it; and it steps back
+/// as many slots from the clock for a record.
+pub const OPTIMISTIC_MAX_SIGNATURE_GAP: u64 = 8;

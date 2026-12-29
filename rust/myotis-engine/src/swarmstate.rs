@@ -198,6 +198,14 @@ impl<S: RawChunks> SwarmState<S> {
         self.0.slots.chain
     }
 
+    /// The owner of the live head dataset, if it holds optimistic updates.
+    pub(crate) fn optimistic_owner(&self) -> Option<Address> {
+        let catalogs = self.0.catalogs.lock().ok()?;
+        let current = catalogs.current()?;
+        let entry = View::new(current.catalog, self.0.slots.chain, (self.0.now)()).head()?;
+        entry.kinds.contains(&(myotis_swarm_reader::lc1::record::Kind::Optimistic as u64)).then_some(entry.owner)
+    }
+
     /// The owner of the light-client dataset (lc1) for sync-committee period `period`,
     /// if the catalog in use names one that has records of `kind`.
     pub(crate) fn lc_owner(&self, period: u64, kind: u8) -> Option<Address> {

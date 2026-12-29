@@ -1,7 +1,8 @@
 //! A source of light-client objects besides the libp2p peers
 //! (`docs/ideas/swarm-client-part4.md`): asked by the sync loop before it asks a peer,
 //! for the sync-committee updates it lacks and for a finality update when its own is
-//! old.
+//! old; and after the peers' poll, where that did not move the store, for an optimistic
+//! update when its head is old.
 //!
 //! **A source is a transport, never an authority.** What it hands over is raw SSZ, as a
 //! peer's response chunk is, and goes through the loop's own
@@ -31,6 +32,13 @@ pub trait LcSource: Send + Sync + 'static {
     /// A `LightClientFinalityUpdate` the source holds for epoch `epoch` of the clock:
     /// one attested in that epoch or later.
     fn finality(&self, epoch: u64) -> Answer;
+
+    /// A `LightClientOptimisticUpdate` signed at slot `slot`: the newest header the
+    /// sync committee attested, without a finality proof. A source that holds none
+    /// answers `None`.
+    fn optimistic(&self, _slot: u64) -> Answer {
+        Box::pin(async { None })
+    }
 }
 
 /// Where a chain's config holds its source: empty until a host sets one, then that one
