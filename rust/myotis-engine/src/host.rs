@@ -4342,6 +4342,10 @@ fn status_object(
             .map(serde_json::Value::from)
             .unwrap_or(serde_json::Value::Null),
     );
+    // Which datasets this chain reads from Swarm before the peers, and how the
+    // Swarm node is (`swarmsettings::status`); null on a chain or in a build that
+    // reads nothing from Swarm. Engine-wide settings, the chain's view of them.
+    obj.insert("swarm".into(), crate::swarmsettings::status(network));
     // Weak-subjectivity bound (periods) the engine enforces. While beaconState
     // is STALE_ANCHOR, currentPeriod is the refused anchor's period, so
     // targetPeriod - currentPeriod is the anchor age judged against this.
@@ -4471,7 +4475,7 @@ const NOT_STARTED_FALLBACK: &str = concat!(
     r#""finalizedBlockNumber":0,"executionBlockNumber":0,"elHunting":false,"#,
     r#""peerHeaderRequests":0,"peerHeaderRequestsServed":0,"#,
     r#""peerBodyRequests":0,"peerBodyRequestsServed":0,"upgradeAdvisory":null,"checkpointAlarm":null,"#,
-    r#""dataUsage":null,"networkMetering":"UNKNOWN","dnsDiscovery":null,"earlyHead":null}"#,
+    r#""dataUsage":null,"networkMetering":"UNKNOWN","dnsDiscovery":null,"swarm":null,"earlyHead":null}"#,
 );
 
 #[cfg(test)]
@@ -5138,9 +5142,15 @@ mod tests {
                   "optimisticBlockNumber", "finalizedBlockNumber", "executionBlockNumber"] {
             assert_eq!(v[k], 0, "{k} should be 0 when not started");
         }
-        // Round-trips through the fallback constant too.
+        // Round-trips through the fallback constant too. But for `swarm`, which is the
+        // engine's settings and its Swarm node, not the handle's state: an object on
+        // mainnet in a build that reads from Swarm (`swarmsettings::status`), null in
+        // the fallback.
         let fb: serde_json::Value =
             serde_json::from_str(NOT_STARTED_FALLBACK).expect("fallback valid json");
+        assert_eq!(v["swarm"].is_object(), crate::swarmsettings::reader_linked());
+        let mut v = v;
+        v["swarm"] = serde_json::Value::Null;
         assert_eq!(v, fb);
     }
 

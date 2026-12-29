@@ -299,7 +299,7 @@ impl<S: RawChunks> SwarmTx<S> {
     /// are none and not everything could be read, which says nothing of the hash.
     async fn lookup(&self, hash: [u8; 32], deadline: Instant) -> Option<Vec<(u64, u32)>> {
         // A node in its first seconds misses records that exist: not asked.
-        if self.state.fetcher().peers().is_some_and(|peers| peers < 4) {
+        if self.state.fetcher().peers().is_some_and(|peers| peers < crate::swarmsettings::READY_PEERS) {
             return None;
         }
         let (owners, unread) = self.state.tx_owners();

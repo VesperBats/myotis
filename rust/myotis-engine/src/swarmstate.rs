@@ -527,7 +527,7 @@ impl<S: RawChunks> SwarmState<S> {
         }
         // A node in its first seconds, or with a peer or two, misses records that exist:
         // not asked. (The probe above runs all the same: its miss costs nothing.)
-        if self.0.fetch.peers().is_some_and(|peers| peers < 4) {
+        if self.0.fetch.peers().is_some_and(|peers| peers < crate::swarmsettings::READY_PEERS) {
             return None;
         }
         // A read that came out is the same for good: the root names the state.
@@ -817,6 +817,16 @@ const KEEPER_TICK: Duration = Duration::from_secs(30);
 /// What one read of the catalog feed may take: a miss can take the node 30 s, is asked for
 /// twice, and every read ends on one.
 const CATALOG_READ: Duration = Duration::from_secs(150);
+
+/// The catalog the readers use now, for the status: the feed it is from (its owner and
+/// the update's index; `None` for the copy shipped with the build) and when that feed
+/// was last read (unix seconds). `None` before a mainnet chain was started.
+pub fn catalog_in_use() -> Option<(Option<(String, u64)>, Option<u64>)> {
+    let state = STATE.get()?;
+    let catalogs = state.0.catalogs.lock().ok()?;
+    let current = catalogs.current()?;
+    Some((current.feed.map(|(owner, index)| (format!("{owner:#x}"), index)), current.at))
+}
 
 /// The host changed the settings (called while they cannot change again): the state
 /// reader's own switch follows at once, and with every dataset off the node is no

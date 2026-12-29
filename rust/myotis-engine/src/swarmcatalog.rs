@@ -38,7 +38,7 @@ const NOT_READY_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
 /// The peers a node needs before a feed is read through it. With one or two, the node can
 /// report a chunk that exists as not found; a feed read ends on a miss, so it would then end
 /// early.
-const MIN_PEERS: u32 = 4;
+const MIN_PEERS: u32 = crate::swarmsettings::READY_PEERS;
 
 /// Waits, until `deadline` at most, for a node that can be asked: not in its first seconds
 /// without usable peers, and with more than a handful of them. Whether it got there.

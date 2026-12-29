@@ -93,6 +93,12 @@ import java.util.List;
  *                              its own text in a trusted surface; the received text is
  *                              in the engine log. null = discovery works, was never
  *                              started, or the engine does not walk at all.
+ * @param swarm                 what this chain reads from Swarm before its peers and how
+ *                              the engine's Swarm node is ({@link SwarmStatus}; ABI 65).
+ *                              null where nothing can be read from Swarm: a chain
+ *                              without datasets (all but Ethereum mainnet), a build
+ *                              without the Swarm reader (mobile iOS), the Java and Go
+ *                              engines
  */
 public record StatusSnapshot(
         boolean running,
@@ -138,5 +144,6 @@ public record StatusSnapshot(
         DataUsage dataUsage,
         NetworkMetering networkMetering,
         String checkpointAlarm,
-        String dnsDiscoveryWarning) {
+        String dnsDiscoveryWarning,
+        SwarmStatus swarm) {
 }

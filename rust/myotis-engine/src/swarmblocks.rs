@@ -161,7 +161,7 @@ impl<S: RawChunks> SwarmBlocks<S> {
         }
         let fetch = self.state.fetcher();
         // A node in its first seconds misses records that exist: not asked.
-        if fetch.peers().is_some_and(|peers| peers < 4) {
+        if fetch.peers().is_some_and(|peers| peers < crate::swarmsettings::READY_PEERS) {
             return None;
         }
         let chain = self.state.chain();

@@ -86,6 +86,24 @@ internal object StatusJson {
         // bootnodes and discv4 still seed peers.
         val dns = s.dnsDiscoveryWarning()
         if (dns == null) put("dnsDiscovery", JsonNull) else put("dnsDiscovery", dns)
+        // What the chain reads from Swarm before its peers, and its Swarm node; null
+        // where nothing can be read from Swarm (the engine's own status shape).
+        val swarm = s.swarm()
+        if (swarm == null) put("swarm", JsonNull) else put("swarm", buildJsonObject {
+            put("state", swarm.state())
+            put("lightClient", swarm.lightClient())
+            put("blocks", swarm.blocks())
+            put("transactions", swarm.transactions())
+            put("node", swarm.node())
+            put("peers", swarm.peers())
+            // The catalog in use, in the engine's shape; null fields for the shipped copy.
+            put("catalog", buildJsonObject {
+                val feed = swarm.catalogFeed()
+                if (feed == null) put("feed", JsonNull) else put("feed", feed)
+                if (feed == null) put("update", JsonNull) else put("update", swarm.catalogUpdate())
+                if (swarm.catalogReadAt() == 0L) put("readAt", JsonNull) else put("readAt", swarm.catalogReadAt())
+            })
+        })
     }
 
     /** Mirrors CommandHandler.handleBeaconStatus, incl. its STALE_ANCHOR and

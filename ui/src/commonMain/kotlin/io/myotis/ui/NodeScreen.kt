@@ -1609,6 +1609,10 @@ private fun StatusView(s: NodeSnapshot, hostSleeps: Boolean) {
         s.dnsDiscoveryWarning?.let {
             StatusRow("DNS discovery", "off — $it", help = StatusHelp.DNS_DISCOVERY)
         }
+        // What is read from Swarm before the peers, and whether its node can be asked.
+        s.swarm?.let {
+            StatusRow("Swarm", it, help = StatusHelp.SWARM)
+        }
         // Pseudo-sleep observability: how much the node has idle-slept, and when/why it
         // last woke. Foreground (opening the app) is excluded from the "last woke" reason,
         // so this keeps showing the last real request/catch-up wake even as you view it.
@@ -2241,6 +2245,30 @@ private fun groupDigits(s: String): String {
     val digits = s.ifEmpty { "0" }
     if (digits.length <= 3 || !digits.all { it in '0'..'9' }) return digits
     return digits.reversed().chunked(3).joinToString(",").reversed()
+}
+
+/**
+ * The API's SwarmStatus as the Status "Swarm" row shows it: which data is read from
+ * Swarm before the chain's peers, and whether the Swarm node can be asked yet. The
+ * node's own peers are named "Swarm peers", to keep them apart from the chain's.
+ */
+fun swarmLabel(state: Boolean, lightClient: Boolean, blocks: Boolean, transactions: Boolean, node: String, peers: Int): String {
+    val on = listOfNotNull(
+        "state".takeIf { state },
+        "light client".takeIf { lightClient },
+        "blocks".takeIf { blocks },
+        "transactions".takeIf { transactions },
+    )
+    if (on.isEmpty()) return "off"
+    val count = if (peers == 1) "1 Swarm peer" else "$peers Swarm peers"
+    val nodeText = when (node) {
+        "ready" -> "node ready ($count)"
+        "starting" -> "node starting ($count); the chain's peers are asked meanwhile"
+        "tor" -> "not under Tor; the chain's peers are asked"
+        "off" -> "node not running; the chain's peers are asked"
+        else -> "node $node"
+    }
+    return on.joinToString(", ") + " first; " + nodeText
 }
 
 /** The API's NetworkMetering name as the Status "Connection" row shows it. */
@@ -3001,6 +3029,11 @@ private object StatusHelp {
     const val CONNECTION = "Whether the device's current network is metered (mobile data, a " +
         "hotspot) or unmetered (Wi-Fi, Ethernet), as the app told the engine; \"unknown\" " +
         "where the host cannot tell (desktop). For debugging."
+    const val SWARM = "Which data this node reads from the Swarm network before it asks its " +
+        "peers. Everything read from Swarm is checked on this device against a block the " +
+        "light client verified, exactly as a peer's answer is; where Swarm lacks the data, is " +
+        "too slow or fails the check, the peers are asked. While the Swarm node is off or still " +
+        "finding its own peers, every read goes to the peers."
     const val DNS_DISCOVERY = "EIP-1459 peer lists come from the DNS resolver this device is " +
         "configured with — only that one, never a public resolver, so DNS-over-TLS, a VPN or " +
         "a local Tor port stay in force. A resolver that answers no TXT record (a filter, a " +
