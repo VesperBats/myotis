@@ -45,22 +45,28 @@ else is `None`.
 **The source is asked first, then the peers** (the data-source rule: Swarm first, then
 p2p; the owner's word on 2026-12-29, after a first cut that asked the peers first):
 
-- `get_block_by_number_inner`, `block_receipts_at_inner`
-  (`header_then_sourced_body`): the verified header window is fetched once, from the
-  peers, header only. The body is asked of the source, within 3 seconds
-  (`SOURCE_FIRST_BUDGET`), and verified against that header; for receipts, the
-  receipts after it, 3 seconds more at most. Where the source hands over nothing that
-  verifies in time, the peers are asked for the body (and the receipts) alone, of the
-  header already verified (`get_block_from`, `block_receipts_from` with `known`): the
-  same race, the same checks, the same bookkeeping, one request less each.
+- `get_block_by_number_inner` (`header_then_sourced_body`),
+  `block_receipts_at_inner` (`header_then_sourced_block`): the verified header window
+  is fetched once, from the peers, header only. The body is asked of the source and,
+  for a receipts read, the receipts at the same moment, each within the one 3 seconds
+  (`SOURCE_FIRST_BUDGET`): a receipts read waits for the source no longer than a body
+  read. Both are verified against that header. Where the source hands over nothing
+  that verifies in time, the peers are asked for what is still missing, of the header
+  already verified (`get_block_from`, `block_receipts_from` with `known`): the body,
+  the body and the receipts, or with the source's body in hand the receipts alone.
+  The same race, the same checks, the same bookkeeping.
+- The log index's own receipts reads (its appender, and the fill an `eth_getLogs` up
+  to the head waits for) are not asked of the source first: they have 5 seconds for a
+  run of blocks, and stay with the peers until they are measured with a source.
 - `get_transaction_receipt`: the block's header is verified already (the
   transaction's location), so the receipts are asked of the source at once, 3 seconds.
 
 A peer is credited and charged by its own answer only: for the header window as
-always, for the body if it was asked for one. Where the peers fail too, the source is
-asked once more and waited for up to 8 seconds (`SOURCE_LAST_BUDGET`); for a receipt
-also when there is no peer at all. Without a source installed, every path is the code
-from before.
+always, for the body if it was asked for one. Where the peers fail too, or there is no
+peer to ask (a deep block none of them announces, which pruned peers still serve the
+header of), the source is waited for up to 8 seconds a file (`SOURCE_LAST_BUDGET`); for
+a receipt also when there is no peer at all. Without a source installed, every path is
+the code from before.
 
 What a block the source does not have costs: one lookup of its record, which a node
 with peers answers in well under a second (measured: 0.4 s for a record that is not
@@ -88,8 +94,11 @@ files of a block are kept by its hash (256), so a body and its receipts need the
 once. A file is read by `Fetcher::file` (16 MiB at most, stored or decoded) and decoded
 as its record says. Eight seconds at most for the record and the file. A read runs
 in its own task to its own end, whoever stops waiting: the reader waits 3 seconds
-first, and a large file that needs longer is there when it asks again. The last four
-files read are kept, a miss for 10 seconds. A lookup that failed is repeated
+first, and a large file that needs longer is there when it asks again. At most two
+reads run at once (a third is not started, and its block reads as not available):
+each takes up to 16 of the node's lookups at a time, and abandoned ones would pile up
+on a slow node. Eight reads are kept after they ended; a miss for 10 seconds from its
+end, and a miss goes before a file does. A lookup that failed is repeated
 (`Fetcher::soc_until`, shared with the light-client reader). `swarmstate::install`
 installs it by its own switch.
 

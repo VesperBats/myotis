@@ -40,15 +40,22 @@ const MAX_FILE: u64 = 16 << 20;
 /// same block, and a block read twice needs its record once.
 const REMEMBERED: usize = 256;
 
-/// How long a block the dataset did not have is not asked for again: a block asked
-/// for before the peers is often one the publisher has not written yet, and a wallet
-/// polls it every few seconds.
+/// How long a block the dataset did not have is not asked for again, from when its
+/// read ended: a block asked for before the peers is often one the publisher has not
+/// written yet, and a wallet polls it every few seconds.
 const MISS_KEPT: Duration = Duration::from_secs(10);
 
-/// Files read whose bytes are kept, for the readers that come while or after one is
-/// read: the reader gives a read before the peers less time than a large file needs,
-/// and asks again.
-const KEPT: usize = 4;
+/// Reads kept after they ended, for the readers that come while or after one is read:
+/// the reader gives a read before the peers less time than a large file needs, and
+/// asks again.
+const KEPT: usize = 8;
+
+/// Reads that run at once. A read goes on when its reader stops waiting (after 3
+/// seconds, for the peers), and takes up to 16 of the node's lookups at a time
+/// (`swarmfetch`): unbounded, the abandoned ones of a slow node pile up beside the new
+/// ones, and its 24 peers fail them. One more than this is not started, and its block
+/// reads as not available, which is not kept as a miss.
+const AT_ONCE: usize = 2;
 
 /// Which file of a block.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -57,12 +64,18 @@ enum Which {
     Receipts,
 }
 
-/// One read of a block's file, running or done: `None` while it runs, then what it
-/// gave. It runs on whoever waits, to its own end.
+/// What a read gave, and when it ended.
+type Ended = (Option<Arc<Vec<u8>>>, Instant);
+
+/// One read of a block's file, running or ended: `None` while it runs. It runs to its
+/// own end, whoever waits.
 #[derive(Clone)]
-struct Read {
-    result: tokio::sync::watch::Receiver<Option<Option<Arc<Vec<u8>>>>>,
-    started: Instant,
+struct Read(tokio::sync::watch::Receiver<Option<Ended>>);
+
+impl Read {
+    fn ended(&self) -> Option<Ended> {
+        self.0.borrow().clone()
+    }
 }
 
 /// The reads of the last files asked for, by block hash and file.
@@ -76,39 +89,48 @@ pub struct SwarmBlocks<S: RawChunks> {
     files: Arc<Mutex<HashMap<[u8; 32], (FileRef, FileRef)>>>,
     /// The reads of the last files asked for, by block hash and file.
     reads: Reads,
+    /// What bounds the reads that run at once.
+    permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl<S: RawChunks> SwarmBlocks<S> {
     pub(crate) fn new(state: SwarmState<S>) -> Self {
-        SwarmBlocks { state, files: Arc::default(), reads: Arc::default() }
+        SwarmBlocks { state, files: Arc::default(), reads: Arc::default(), permits: Arc::new(tokio::sync::Semaphore::new(AT_ONCE)) }
     }
 
     fn handle(&self) -> Self {
-        SwarmBlocks { state: self.state.clone(), files: Arc::clone(&self.files), reads: Arc::clone(&self.reads) }
+        SwarmBlocks { state: self.state.clone(), files: Arc::clone(&self.files), reads: Arc::clone(&self.reads), permits: Arc::clone(&self.permits) }
     }
 
     /// The read of `which` file of block `number` with hash `hash`: the one that runs
     /// or is kept, or a new one, started here and left to run to its end whoever
-    /// stops waiting. A read that gave nothing is kept for [`MISS_KEPT`], one that
-    /// gave the file while it is among the last [`KEPT`].
+    /// stops waiting. A read that gave nothing is kept for [`MISS_KEPT`] after it
+    /// ended; of those that gave a file, the [`KEPT`] that ended last, and a miss goes
+    /// before a file does.
     fn read(&self, number: u64, hash: [u8; 32], which: Which) -> Answer {
         let key = (hash, which);
         let mut result = {
             let Ok(mut reads) = self.reads.lock() else { return Box::pin(async { None }) };
-            reads.retain(|_, read| !matches!(&*read.result.borrow(), Some(None)) || read.started.elapsed() < MISS_KEPT);
+            reads.retain(|_, read| !matches!(read.ended(), Some((None, at)) if at.elapsed() >= MISS_KEPT));
             match reads.get(&key) {
-                Some(read) => read.result.clone(),
+                Some(read) => read.0.clone(),
                 None => {
-                    // Room for one more: the oldest read that is done goes.
+                    let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else { return Box::pin(async { None }) };
+                    // Room for one more: of the reads that ended, a miss goes first,
+                    // then the file whose read ended longest ago.
                     while reads.len() >= KEPT {
-                        let oldest = reads.iter().filter(|(_, read)| read.result.borrow().is_some()).min_by_key(|(_, read)| read.started).map(|(key, _)| *key);
+                        let oldest = reads
+                            .iter()
+                            .filter_map(|(key, read)| read.ended().map(|(file, at)| (file.is_some(), at, *key)))
+                            .min_by_key(|(is_file, at, _)| (*is_file, *at))
+                            .map(|(_, _, key)| key);
                         match oldest {
                             Some(oldest) => reads.remove(&oldest),
                             None => break,
                         };
                     }
                     let (done, result) = tokio::sync::watch::channel(None);
-                    reads.insert(key, Read { result: result.clone(), started: Instant::now() });
+                    reads.insert(key, Read(result.clone()));
                     let this = self.handle();
                     tokio::spawn(async move {
                         let deadline = Instant::now() + BUDGET;
@@ -117,15 +139,16 @@ impl<S: RawChunks> SwarmBlocks<S> {
                             this.file(if which == Which::Body { body } else { receipts }, deadline).await
                         }
                         .await;
-                        let _ = done.send(Some(file.map(Arc::new)));
+                        drop(permit);
+                        let _ = done.send(Some((file.map(Arc::new), Instant::now())));
                     });
                     result
                 }
             }
         };
         Box::pin(async move {
-            let done = result.wait_for(Option::is_some).await.ok()?;
-            done.clone().flatten().map(|file| file.as_ref().clone())
+            let ended = result.wait_for(Option::is_some).await.ok()?.clone();
+            ended.and_then(|(file, _)| file).map(|file| file.as_ref().clone())
         })
     }
 
@@ -267,7 +290,7 @@ mod tests {
             store.add_soc(&key, &header_id(1, 2_500), &record.encode().unwrap());
             drop(blocks.receipts(2_500, late.hash_slow().0));
             for _ in 0..200 {
-                if blocks.reads.lock().unwrap().values().all(|read| read.result.borrow().is_some()) {
+                if blocks.reads.lock().unwrap().values().all(|read| read.ended().is_some()) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -275,6 +298,20 @@ mod tests {
             let asked = store.asked.lock().unwrap().len();
             assert_eq!(blocks.receipts(2_500, late.hash_slow().0).await, Some(receipts.clone()));
             assert_eq!(store.asked.lock().unwrap().len(), asked);
+            // Misses do not push a file out: after more blocks the dataset lacks than
+            // reads are kept, the file read first is still there.
+            for n in 0..KEPT as u64 + 2 {
+                assert_eq!(blocks.body(4_000 + n, header(4_000 + n).hash_slow().0).await, None);
+            }
+            let asked = store.asked.lock().unwrap().len();
+            assert_eq!(blocks.receipts(2_500, late.hash_slow().0).await, Some(receipts.clone()));
+            assert_eq!(store.asked.lock().unwrap().len(), asked);
+            // No more reads at once than the bound: one more is not started, and is no miss.
+            let held: Vec<_> = (0..AT_ONCE).map(|_| Arc::clone(&blocks.permits).try_acquire_owned().unwrap()).collect();
+            let fresh = header(5_000);
+            assert_eq!(blocks.body(5_000, fresh.hash_slow().0).await, None);
+            assert!(!blocks.reads.lock().unwrap().contains_key(&(fresh.hash_slow().0, Which::Body)));
+            drop(held);
         });
     }
 
