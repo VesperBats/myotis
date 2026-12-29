@@ -1,8 +1,9 @@
 # The Swarm client, part 5: the head, blocks and transactions
 
-Status: 2026-12-28. Built: bodies and receipts from blocks1 (PR 1 below), behind
-`MYOTIS_SWARM_BLOCKS=on` (mainnet, off by default). Not built: transaction lookups from
-tx1 (PR 2), the newest block from the head dataset (PR 3). Part of
+Status: 2026-12-29. Built: bodies and receipts from blocks1 (PR 1 below), behind
+`MYOTIS_SWARM_BLOCKS=on`, and transaction lookups from tx1 (PR 2), behind
+`MYOTIS_SWARM_TX=on` (both mainnet, off by default). Not built: the newest block from
+the head dataset (PR 3). Part of
 [swarm-client-plan.md](swarm-client-plan.md). `N` is `rust/myotis-net/src/el`, `E` is
 `rust/myotis-engine/src`, `F` is `ethswarm-format` at the pinned commit.
 
@@ -113,12 +114,78 @@ reads. A warm, long-running node was not measured.
   serves a header window and fails the body or the receipts, which the offline reader
   has no stand-in for. What they call is tested piece by piece.
 
+## Transactions from tx1 (PR 2)
+
+Without it, a transaction hash is found only by a scan of the newest blocks (eight on
+the first poll, then the blocks since, at most 128 a poll): an older transaction reads
+as not seen, for `eth_getTransactionByHash` and `eth_getTransactionReceipt` alike.
+
+- **The seam** (`N/txsource.rs`): `TxSource::candidates(hash)` answers a list of
+  `(block, position)`, or `None` when the source could not be read. The engine's
+  `SwarmTx` (`E/swarmtx.rs`) implements it over tx1 and is installed by
+  `swarmstate::install` when `MYOTIS_SWARM_TX=on`.
+- **When it is asked** (`locate_mined_tx`): only after the scan, for a hash the scan
+  did not find, under that hash's own lock. Again for the same hash after 5 minutes
+  when it answered (the index grows by a unit of 64 finalized blocks, about 13 minutes),
+  after 30 seconds when it could not be read. Not for a transaction this node
+  broadcast itself while the finalized block is still below the head it was broadcast
+  at (the index holds finalized blocks only). Never under Tor routing. A first poll for
+  a hash nobody mined now waits for the lookup, up to 8 seconds, once.
+  The lookup and its candidates' block reads have 30 seconds together, and at most
+  four lookups run at once (one more reads as not available).
+- **Not asked when the scan itself fails** (no peer serves the header window): the
+  read fails as today. A candidate's block needs a verified header window, which only
+  the peers have.
+- **What makes a candidate true** (`sourced_location`, `located_at`): the block at the
+  candidate's number is read as `eth_getBlockByNumber` reads it (the header from the
+  node's anchored window or, deeper, the checkpoint table; the body from a peer or,
+  with part 5a, from blocks1, against that header's `transactionsRoot`), and the bytes
+  at the candidate's position must hash to the hash asked for. Only candidates at or
+  below the finalized block are looked at, the newest four. What follows (the
+  transaction's fields) is today's code on a location found this way. The receipt
+  read differs in one point: for a location more than 512 blocks below the finalized
+  block it asks only the peers that may hold the block and does not charge one that
+  answers that it has no receipts, as the reads by number do.
+- **What the index cannot do:** make a wrong answer. A wrong record, a fingerprint
+  shared by two hashes or a forged bucket ends in a block that does not have the hash
+  at that position, and is dropped. It can leave a transaction out: that hash reads as
+  not seen, as it does today.
+- **What a lookup reads** (`SwarmTx::lookup`): the origin, the newest head record,
+  the descriptor of every slice of the head's cover (kept, they never change; at most
+  64 slices) and in each the one bucket of the hash, all slices at once. A paged
+  bucket's pages file is read whole and checked whole (at most 16 MiB). 7 seconds for
+  all of it.
+- **The head search** (`SwarmTx::search`): the clock's guess first, then below it in
+  doubling steps to a record that is there, then by halves to the newest. Every clean
+  answer is kept (the newest found, the lowest missing), so a search that is cut goes
+  on from there; a node that cannot answer (not ready, stopped, failing) decides
+  nothing. A cold index is searched inside the lookup, with half its time. A head
+  found is used for 5 minutes; after that it still serves the lookups at once, and a
+  newer one is looked for beside them, one search an owner at a time. Heads and
+  descriptors outlive a chain's pause.
+- **What the Swarm network sees:** the addresses of the buckets asked for, one per
+  slice. A bucket is a range of hash prefixes and holds a few hundred transactions of
+  its slice (a unit's slice has about 70 buckets for about 18,000 transactions), so
+  whoever sees the requests learns that the hash is one of a few hundred of each
+  slice, not which. The same kind of disclosure as an addr1 lookup, and the reason it
+  stays off under Tor.
+
+Measured 2026-12-29 on Swarm mainnet (one run, a debug build, a node started for the
+test): the index's head record 2,528 found from the clock's guess, 9 slices in its
+cover. Three transactions of block 26,700,027, each named at its own position and
+nowhere else: the first after 16 s (the node's first seconds, the head and the
+descriptors), then 0.3 s and 3.6 s. A hash no block holds: read whole in 0.4 s, no
+candidate.
+
+Tests: `E/swarmtx.rs` (candidates from every slice of the newest head's cover, newest
+first, the head and descriptors read once; a paged bucket; a slice that cannot be read
+says nothing unless another names a candidate; no index in the catalog, nothing asked;
+the live lookup, ignored by default), `N/reader.rs` (which candidates are looked at; a
+candidate holds only if the block has that hash at that position). Not tested end to
+end: the path through `locate_mined_tx`, for the same reason as the rescue paths above.
+
 ## Not built, and why it is separate
 
-- **tx1 (PR 2):** a transaction older than the head's scan window reads as not seen
-  today. tx1 names candidates `(block, position)` for a hash; each is proved by the
-  block's verified body. It holds nothing newer than the last unit of 64 finalized
-  blocks.
 - **The head (PR 3):** an `optimistic:<s>` record is a light-client optimistic update.
   The loop has no consumer for one: it needs a check on the loop's own processor (the
   committee's signature, two thirds, at most eight slots back) before it may move the

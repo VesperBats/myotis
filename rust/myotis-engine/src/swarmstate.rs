@@ -226,6 +226,36 @@ impl<S: RawChunks> SwarmState<S> {
         entry.kinds.iter().any(|k| *k == 27 || *k == 29).then_some(entry.owner)
     }
 
+    /// The owners of the transaction index (tx1) the catalog in use names, each with
+    /// slice and bucket records, the one whose index starts last first; and whether
+    /// the catalog names more of the index than this reader can read (an entry with a
+    /// record kind it does not know), so that a miss in what it read says nothing.
+    pub(crate) fn tx_owners(&self) -> (Vec<Address>, bool) {
+        let Ok(catalogs) = self.0.catalogs.lock() else { return (vec![], true) };
+        let Some(current) = catalogs.current() else { return (vec![], true) };
+        let view = View::new(current.catalog, self.0.slots.chain, (self.0.now)());
+        let dataset = myotis_swarm_reader::catalog::Dataset::Tx1;
+        let entries = view.entries(dataset);
+        let listed = entries.len();
+        let mut owners: Vec<(u64, Address)> = entries
+            .into_iter()
+            .filter(|e| [6, 9, 10].iter().all(|kind| e.kinds.contains(kind)))
+            .filter_map(|e| match e.coverage {
+                Coverage::Blocks { first, .. } => Some((first, e.owner)),
+                _ => None,
+            })
+            .collect();
+        let unread = view.unread(dataset) || owners.len() < listed;
+        owners.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let mut seen = HashSet::new();
+        (owners.into_iter().filter_map(|(_, owner)| seen.insert(owner).then_some(owner)).collect(), unread)
+    }
+
+    /// The reader's clock, unix seconds.
+    pub(crate) fn now(&self) -> u64 {
+        (self.0.now)()
+    }
+
     /// Where the catalog in use says `part` of the state at block `n` is: the dataset's
     /// owner, if `n` is above its base (the base's own block is read differently, and is
     /// left to the peers).
@@ -766,6 +796,10 @@ impl RawChunks for EngineNode {
 /// The engine's one state reader: its catalogs and its records outlive a chain's pause.
 static STATE: std::sync::OnceLock<SwarmState<EngineNode>> = std::sync::OnceLock::new();
 
+/// The engine's one reader of the transaction index: the heads and descriptors it
+/// found outlive a chain's pause, as the state reader's records do.
+static TX: std::sync::OnceLock<crate::swarmtx::SwarmTx<EngineNode>> = std::sync::OnceLock::new();
+
 /// Whether the environment switches a reader on: `<name>=on`. Off unless set; the engine
 /// API's own setting replaces this (plan, part 7).
 fn switched_on(name: &str) -> bool {
@@ -787,7 +821,8 @@ const CATALOG_READ: Duration = Duration::from_secs(150);
 
 /// Installs the readers of the datasets that are switched on, if this is Ethereum
 /// mainnet; nothing otherwise. `MYOTIS_SWARM_STATE=on`: the state reader on the chain's
-/// `reader`. `MYOTIS_SWARM_BLOCKS=on`: the block reader on it. `MYOTIS_SWARM_LC=on`: the
+/// `reader`. `MYOTIS_SWARM_BLOCKS=on`: the block reader on it. `MYOTIS_SWARM_TX=on`: the
+/// transaction index's reader on it. `MYOTIS_SWARM_LC=on`: the
 /// light-client reader in `lc`, the slot of the
 /// chain's config that its sync loop reads. `dir`: the engine's data directory, where
 /// the catalogs read are kept.
@@ -803,8 +838,9 @@ pub fn install(
     dir: Option<&std::path::Path>,
     lc: &myotis_net::lcsource::Slot,
 ) {
-    let (state_on, lc_on, blocks_on) = (switched_on("MYOTIS_SWARM_STATE"), switched_on("MYOTIS_SWARM_LC"), switched_on("MYOTIS_SWARM_BLOCKS"));
-    if chain_id != Slots::MAINNET.chain || !(state_on || lc_on || blocks_on) {
+    let (state_on, lc_on, blocks_on, tx_on) =
+        (switched_on("MYOTIS_SWARM_STATE"), switched_on("MYOTIS_SWARM_LC"), switched_on("MYOTIS_SWARM_BLOCKS"), switched_on("MYOTIS_SWARM_TX"));
+    if chain_id != Slots::MAINNET.chain || !(state_on || lc_on || blocks_on || tx_on) {
         return;
     }
     let state = STATE.get_or_init(|| {
@@ -822,6 +858,11 @@ pub fn install(
     if blocks_on {
         reader.set_block_source(Arc::new(crate::swarmblocks::SwarmBlocks::new(state.clone())));
         tracing::info!("blocks1: block bodies and receipts are read from Swarm where no peer serves them (MYOTIS_SWARM_BLOCKS)");
+    }
+    if tx_on {
+        let tx = TX.get_or_init(|| crate::swarmtx::SwarmTx::new(state.clone()));
+        reader.set_tx_source(Arc::new(tx.share()));
+        tracing::info!("tx1: a transaction the scan of the newest blocks does not find is looked up on Swarm (MYOTIS_SWARM_TX)");
     }
     if lc_on {
         lc.set(Arc::new(crate::swarmlc::SwarmLc(state.clone())));

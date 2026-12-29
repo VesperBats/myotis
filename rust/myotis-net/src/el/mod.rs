@@ -40,5 +40,6 @@ pub mod served;
 pub mod snap;
 pub mod blocksource;
 pub mod statesource;
+pub mod txsource;
 pub mod tx;
 pub mod verify;
