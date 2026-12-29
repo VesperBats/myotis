@@ -13,7 +13,7 @@ use myotis_consensus::spec::SYNC_COMMITTEE_SIZE;
 use myotis_consensus::store::{FinalityOutcome, LightClientProcessor, LightClientStore};
 use myotis_consensus::types::{
     BeaconBlockHeader, HeaderExecution, LightClientBootstrap, LightClientFinalityUpdate,
-    LightClientHeader, LightClientUpdate, SszError, SyncAggregate,
+    LightClientOptimisticUpdate, LightClientUpdate, SszError,
 };
 
 use super::postage::{ProvenStorage, StorageProof};
@@ -23,7 +23,7 @@ use crate::chain::ChainSpec;
 /// The most slots an optimistic update's signature slot may lie after the slot it attests
 /// (`lc1.md`, *Optimistic*): one, plus missed slots. The readers' step back is the same
 /// (`lc1.mjs`, `OPTIMISTIC_LOOKBACK`), so a head shown is at most about twice that old.
-pub const OPTIMISTIC_MAX_LAG: u64 = 8;
+pub const OPTIMISTIC_MAX_LAG: u64 = myotis_consensus::spec::OPTIMISTIC_MAX_SIGNATURE_GAP;
 
 /// A finality update that verifies in form but is attested before the epoch it is asked
 /// for: the source is behind, or finality is stalling. Not a fault of the source.
@@ -147,67 +147,6 @@ pub struct Optimistic {
     pub execution: (Option<u64>, B256),
     /// Members of the sync committee that signed, of 512 (at least two thirds).
     pub participants: usize,
-}
-
-/// A `LightClientOptimisticUpdate`: the attested header, the sync aggregate and the
-/// signature slot. Myotis decodes the other light-client objects; this one is small.
-struct OptimisticUpdate {
-    attested_header: LightClientHeader,
-    sync_aggregate: SyncAggregate,
-    signature_slot: u64,
-}
-
-impl OptimisticUpdate {
-    /// Pre-Gloas: an offset to the header (variable), the aggregate, the slot, the header.
-    const FIXED: usize = 4 + SyncAggregate::ENCODED_SIZE + 8;
-    /// Gloas: the fixed-size header, the aggregate, the slot.
-    const GLOAS_SIZE: usize = LightClientHeader::GLOAS_SIZE + SyncAggregate::ENCODED_SIZE + 8;
-
-    fn decode_for(fork: LcFork, b: &[u8]) -> Result<Self, SszError> {
-        let slot = |at: usize| -> Result<u64, SszError> {
-            Ok(u64::from_le_bytes(b[at..at + 8].try_into().map_err(
-                |_| SszError("optimistic update: truncated".into()),
-            )?))
-        };
-        match fork {
-            LcFork::PreGloas => {
-                if b.len() < Self::FIXED {
-                    return Err(SszError(format!(
-                        "optimistic update of {} bytes, at least {} expected",
-                        b.len(),
-                        Self::FIXED
-                    )));
-                }
-                let offset = u32::from_le_bytes(b[0..4].try_into().unwrap()) as usize;
-                if offset != Self::FIXED {
-                    return Err(SszError(format!(
-                        "optimistic update: header offset {offset}, {} expected",
-                        Self::FIXED
-                    )));
-                }
-                Ok(Self {
-                    sync_aggregate: SyncAggregate::decode(&b[4..4 + SyncAggregate::ENCODED_SIZE])?,
-                    signature_slot: slot(4 + SyncAggregate::ENCODED_SIZE)?,
-                    attested_header: LightClientHeader::decode(&b[Self::FIXED..])?,
-                })
-            }
-            LcFork::Gloas => {
-                if b.len() != Self::GLOAS_SIZE {
-                    return Err(SszError(format!(
-                        "Gloas optimistic update of {} bytes, {} expected",
-                        b.len(),
-                        Self::GLOAS_SIZE
-                    )));
-                }
-                const H: usize = LightClientHeader::GLOAS_SIZE;
-                Ok(Self {
-                    attested_header: LightClientHeader::decode_gloas(&b[..H])?,
-                    sync_aggregate: SyncAggregate::decode(&b[H..H + SyncAggregate::ENCODED_SIZE])?,
-                    signature_slot: slot(H + SyncAggregate::ENCODED_SIZE)?,
-                })
-            }
-        }
-    }
 }
 
 /// The execution block a light-client header names: number (`None` in the Gloas shape) and
@@ -558,7 +497,7 @@ impl Verifier {
         Ok(decode_shaped(
             &self.schedule,
             ssz,
-            OptimisticUpdate::decode_for,
+            LightClientOptimisticUpdate::decode_for,
             |u| u.attested_header.beacon.slot,
             "an optimistic update",
         )?
@@ -574,7 +513,7 @@ impl Verifier {
         let u = decode_shaped(
             &self.schedule,
             ssz,
-            OptimisticUpdate::decode_for,
+            LightClientOptimisticUpdate::decode_for,
             |u| u.attested_header.beacon.slot,
             "an optimistic update",
         )?;

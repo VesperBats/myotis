@@ -664,6 +664,77 @@ impl LightClientUpdate {
 }
 
 // -------------------------------------------------------------------------
+// LightClientOptimisticUpdate
+// -------------------------------------------------------------------------
+
+/// A `LightClientOptimisticUpdate`: the header the sync committee attested, without a
+/// finality proof.
+#[derive(Debug, Clone)]
+pub struct LightClientOptimisticUpdate {
+    pub attested_header: LightClientHeader,
+    pub sync_aggregate: SyncAggregate,
+    pub signature_slot: u64,
+}
+
+impl LightClientOptimisticUpdate {
+    /// Pre-Gloas: the offset of the header (variable), the aggregate, the slot; the
+    /// header follows.
+    pub const FIXED_SIZE: usize = 4 + SyncAggregate::ENCODED_SIZE + 8; // 172
+    /// Gloas: attested 496 + aggregate 160 + slot 8, fixed.
+    pub const GLOAS_SIZE: usize = LightClientHeader::GLOAS_SIZE + SyncAggregate::ENCODED_SIZE + 8; // 664
+
+    /// Decode in the wire format of `fork` (the fork of the attested slot).
+    pub fn decode_for(fork: LcFork, ssz_bytes: &[u8]) -> Result<Self, SszError> {
+        match fork {
+            LcFork::PreGloas => Self::decode(ssz_bytes),
+            LcFork::Gloas => Self::decode_gloas(ssz_bytes),
+        }
+    }
+
+    /// Decode the Gloas format: exactly [`Self::GLOAS_SIZE`] bytes.
+    pub fn decode_gloas(ssz_bytes: &[u8]) -> Result<Self, SszError> {
+        if ssz_bytes.len() != Self::GLOAS_SIZE {
+            return err(format!(
+                "Gloas LightClientOptimisticUpdate requires {} bytes, got {}",
+                Self::GLOAS_SIZE,
+                ssz_bytes.len()
+            ));
+        }
+        const H: usize = LightClientHeader::GLOAS_SIZE;
+        const SLOT: usize = H + SyncAggregate::ENCODED_SIZE;
+        Ok(Self {
+            attested_header: LightClientHeader::decode_gloas(&ssz_bytes[..H])?,
+            sync_aggregate: SyncAggregate::decode(&ssz_bytes[H..SLOT])?,
+            signature_slot: ssz::read_u64(ssz_bytes, SLOT)
+                .ok_or_else(|| SszError("Gloas LightClientOptimisticUpdate: truncated".into()))?,
+        })
+    }
+
+    /// Decode the pre-Gloas format. The header is the only variable field, so its
+    /// offset is the fixed part's size and nothing else.
+    pub fn decode(ssz_bytes: &[u8]) -> Result<Self, SszError> {
+        if ssz_bytes.len() < Self::FIXED_SIZE {
+            return err(format!(
+                "LightClientOptimisticUpdate requires at least {} bytes, got {}",
+                Self::FIXED_SIZE,
+                ssz_bytes.len()
+            ));
+        }
+        let offset = ssz::read_u32(ssz_bytes, 0).map(|o| o as usize);
+        if offset != Some(Self::FIXED_SIZE) {
+            return err(format!("Invalid attestedHeader offset: {offset:?}"));
+        }
+        const SLOT: usize = 4 + SyncAggregate::ENCODED_SIZE;
+        Ok(Self {
+            sync_aggregate: SyncAggregate::decode(&ssz_bytes[4..SLOT])?,
+            signature_slot: ssz::read_u64(ssz_bytes, SLOT)
+                .ok_or_else(|| SszError("LightClientOptimisticUpdate: truncated signatureSlot".into()))?,
+            attested_header: LightClientHeader::decode(&ssz_bytes[Self::FIXED_SIZE..])?,
+        })
+    }
+}
+
+// -------------------------------------------------------------------------
 // LightClientFinalityUpdate
 // -------------------------------------------------------------------------
 
@@ -798,6 +869,10 @@ const MIN_PRE_GLOAS_HEADER_SIZE: usize = LightClientHeader::FIXED_SIZE + 568; //
 // blob-parameter fork) without ever misreading a pre-Gloas one
 // (`ChainConfig::lc_fork_of_chunk` in myotis-net).
 const _: () = assert!(LightClientHeader::GLOAS_SIZE < MIN_PRE_GLOAS_HEADER_SIZE);
+const _: () = assert!(
+    LightClientOptimisticUpdate::GLOAS_SIZE
+        < LightClientOptimisticUpdate::FIXED_SIZE + MIN_PRE_GLOAS_HEADER_SIZE
+);
 const _: () = assert!(
     LightClientBootstrap::GLOAS_SIZE
         < LightClientBootstrap::MIN_FIXED_SIZE + MIN_PRE_GLOAS_HEADER_SIZE
