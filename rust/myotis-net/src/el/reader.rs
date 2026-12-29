@@ -744,6 +744,9 @@ const TX_SOURCE_BUDGET: std::time::Duration = std::time::Duration::from_secs(8);
 const TX_SOURCE_AGAIN: std::time::Duration = std::time::Duration::from_secs(300);
 /// The same after a try that could not read the source, or a candidate's block.
 const TX_SOURCE_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+/// What asking the source and reading its candidates' blocks may take together, within
+/// one request's budget; a read cut here counts as one that failed.
+const TX_SOURCE_TOTAL: std::time::Duration = std::time::Duration::from_secs(30);
 /// Candidates verified for one hash, each a block read: a fingerprint of 8 bytes names
 /// a wrong block about never, so more than a few are not an index's honest answer.
 const TX_SOURCE_CANDIDATES: usize = 4;
@@ -11193,14 +11196,14 @@ impl ElReader {
         let finalized = self.finalized_block_number();
         let too_new = self.sent_tx_watch.lock().unwrap().broadcast_head(&tx_hash).is_some_and(|at| at >= finalized);
         if st.found.is_none() && !too_new && self.tx_source().is_some() && st.source_next.is_none_or(|at| std::time::Instant::now() >= at) {
-            let wait = match self.sourced_location(&tx_hash).await {
-                Ok(found) => {
-                    st.found = found.map(Arc::new);
-                    TX_SOURCE_AGAIN
-                }
-                Err(()) => TX_SOURCE_RETRY,
-            };
-            st.source_next = Some(std::time::Instant::now() + wait);
+            // Stamped before the read: a request dropped in the middle of it (its
+            // budget, a caller that left) must not make every later poll start it anew.
+            st.source_next = Some(std::time::Instant::now() + TX_SOURCE_RETRY);
+            let read = tokio::time::timeout(TX_SOURCE_TOTAL, self.sourced_location(&tx_hash)).await;
+            if let Ok(Ok(found)) = read {
+                st.found = found.map(Arc::new);
+                st.source_next = Some(std::time::Instant::now() + TX_SOURCE_AGAIN);
+            }
         }
 
         // The cursor is settled; the lock releases at return, BEFORE any

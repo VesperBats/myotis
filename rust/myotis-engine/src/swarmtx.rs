@@ -52,14 +52,20 @@ const MAX_PAGES: u64 = 16 << 20;
 const REMEMBERED: usize = 1024;
 
 /// One owner's index as far as it was read: its origin, and the newest head record
-/// found with its number and when it was looked for.
+/// found with its number.
 #[derive(Clone)]
 struct Index {
     origin: HeadRecord,
     head: (u64, HeadRecord),
+    /// Whether the search down from the clock's guess ran to its end: until it has,
+    /// `head` may be the origin only for want of time, and the guess is tried again.
+    started: bool,
     /// When the search for a newer head last ran to its end; `None` if none has.
     searched: Option<Instant>,
 }
+
+/// Lookups that run at once; one more is not started, and reads as not available.
+const AT_ONCE: usize = 4;
 
 /// The reader: the engine's catalogs and its node, through the state reader that holds
 /// them.
@@ -67,15 +73,16 @@ pub struct SwarmTx<S: RawChunks> {
     state: SwarmState<S>,
     indexes: Arc<Mutex<HashMap<Address, Index>>>,
     descriptors: Arc<Mutex<HashMap<(Address, SliceId), TxSliceRecord>>>,
+    permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl<S: RawChunks> SwarmTx<S> {
     pub(crate) fn new(state: SwarmState<S>) -> Self {
-        SwarmTx { state, indexes: Arc::default(), descriptors: Arc::default() }
+        SwarmTx { state, indexes: Arc::default(), descriptors: Arc::default(), permits: Arc::new(tokio::sync::Semaphore::new(AT_ONCE)) }
     }
 
     fn handle(&self) -> Self {
-        SwarmTx { state: self.state.clone(), indexes: Arc::clone(&self.indexes), descriptors: Arc::clone(&self.descriptors) }
+        SwarmTx { state: self.state.clone(), indexes: Arc::clone(&self.indexes), descriptors: Arc::clone(&self.descriptors), permits: Arc::clone(&self.permits) }
     }
 
     /// Head record `n` of `owner`'s index, checked against its origin; `None` if it was
@@ -99,23 +106,25 @@ impl<S: RawChunks> SwarmTx<S> {
                 let id = origin_id(self.state.chain());
                 let payload = self.state.fetcher().soc_until(&owner, &id, true, deadline).await?;
                 let origin = HeadRecord::decode(&payload).ok()?;
-                // The origin is head record 0. From it, a start near where the clock
-                // says the newest is: below the guess in doubling steps, the first
-                // that is there.
-                let guess = (self.state.now().saturating_sub(origin.last_block_timestamp) / UNIT_SECS).saturating_sub(HEAD_LAG_UNITS);
-                let mut start = (0, origin.clone());
-                let (mut n, mut back) = (guess, 1u64);
-                while n > 0 && Instant::now() < deadline {
-                    if let Some(head) = self.update(owner, &origin, n, deadline).await {
-                        start = (n, head);
-                        break;
-                    }
-                    n = n.saturating_sub(back);
-                    back = back.saturating_mul(2);
-                }
-                Index { origin, head: start, searched: None }
+                // The origin is head record 0.
+                Index { head: (0, origin.clone()), origin, started: false, searched: None }
             }
         };
+        if !index.started {
+            // A start near where the clock says the newest is: below the guess in
+            // doubling steps, the first that is there.
+            let guess = (self.state.now().saturating_sub(index.origin.last_block_timestamp) / UNIT_SECS).saturating_sub(HEAD_LAG_UNITS);
+            let (mut n, mut back) = (guess, 1u64);
+            while n > index.head.0 && Instant::now() < deadline {
+                if let Some(head) = self.update(owner, &index.origin, n, deadline).await {
+                    index.head = (n, head);
+                    break;
+                }
+                n = n.saturating_sub(back);
+                back = back.saturating_mul(2);
+            }
+            index.started = Instant::now() < deadline;
+        }
         // Up from there in doubling steps to the first that is missing, then between.
         let mut step = 1u64;
         let mut missing = None;
@@ -144,9 +153,16 @@ impl<S: RawChunks> SwarmTx<S> {
         if done {
             index.searched = Some(Instant::now());
         }
-        let head = index.head.1.clone();
-        self.indexes.lock().ok()?.insert(owner, index);
-        Some(head)
+        // Another lookup may have got further meanwhile: the newer head stays, and a
+        // search that ended is not forgotten for one that was cut.
+        let mut indexes = self.indexes.lock().ok()?;
+        let entry = indexes.entry(owner).or_insert_with(|| index.clone());
+        if index.head.0 >= entry.head.0 {
+            index.started |= entry.started;
+            index.searched = index.searched.max(entry.searched);
+            *entry = index;
+        }
+        Some(entry.head.1.clone())
     }
 
     /// The descriptor of slice `s` of `owner`'s index, which starts at unit `first_unit`.
@@ -210,16 +226,17 @@ impl<S: RawChunks> SwarmTx<S> {
         if self.state.fetcher().peers().is_some_and(|peers| peers < 4) {
             return None;
         }
-        let owners = self.state.tx_owners();
+        let (owners, unread) = self.state.tx_owners();
         if owners.is_empty() {
             return None;
         }
+        let _permit = self.permits.try_acquire().ok()?;
         let mut reads = tokio::task::JoinSet::new();
         for owner in owners {
             let this = self.handle();
             reads.spawn(async move { this.in_index(owner, B256::from(hash), deadline).await });
         }
-        let (mut found, mut whole) = (vec![], true);
+        let (mut found, mut whole) = (vec![], !unread);
         while let Some(read) = reads.join_next().await {
             let (candidates, read_whole) = read.unwrap_or((vec![], false));
             found.extend(candidates);

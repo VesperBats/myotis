@@ -131,6 +131,11 @@ as not seen, for `eth_getTransactionByHash` and `eth_getTransactionReceipt` alik
   broadcast itself while the finalized block is still below the head it was broadcast
   at (the index holds finalized blocks only). Never under Tor routing. A first poll for
   a hash nobody mined now waits for the lookup, up to 8 seconds, once.
+  The lookup and its candidates' block reads have 30 seconds together, and at most
+  four lookups run at once (one more reads as not available).
+- **Not asked when the scan itself fails** (no peer serves the header window): the
+  read fails as today. A candidate's block needs a verified header window, which only
+  the peers have.
 - **What makes a candidate true** (`sourced_location`, `located_at`): the block at the
   candidate's number is read as `eth_getBlockByNumber` reads it (the header from the
   node's anchored window or, deeper, the checkpoint table; the body from a peer or,

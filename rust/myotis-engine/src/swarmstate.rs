@@ -227,13 +227,17 @@ impl<S: RawChunks> SwarmState<S> {
     }
 
     /// The owners of the transaction index (tx1) the catalog in use names, each with
-    /// slice and bucket records, the one whose index starts last first.
-    pub(crate) fn tx_owners(&self) -> Vec<Address> {
-        let Ok(catalogs) = self.0.catalogs.lock() else { return vec![] };
-        let Some(current) = catalogs.current() else { return vec![] };
+    /// slice and bucket records, the one whose index starts last first; and whether
+    /// the catalog names more of the index than this reader can read (an entry with a
+    /// record kind it does not know), so that a miss in what it read says nothing.
+    pub(crate) fn tx_owners(&self) -> (Vec<Address>, bool) {
+        let Ok(catalogs) = self.0.catalogs.lock() else { return (vec![], true) };
+        let Some(current) = catalogs.current() else { return (vec![], true) };
         let view = View::new(current.catalog, self.0.slots.chain, (self.0.now)());
-        let mut owners: Vec<(u64, Address)> = view
-            .entries(myotis_swarm_reader::catalog::Dataset::Tx1)
+        let dataset = myotis_swarm_reader::catalog::Dataset::Tx1;
+        let entries = view.entries(dataset);
+        let listed = entries.len();
+        let mut owners: Vec<(u64, Address)> = entries
             .into_iter()
             .filter(|e| [6, 9, 10].iter().all(|kind| e.kinds.contains(kind)))
             .filter_map(|e| match e.coverage {
@@ -241,9 +245,10 @@ impl<S: RawChunks> SwarmState<S> {
                 _ => None,
             })
             .collect();
+        let unread = view.unread(dataset) || owners.len() < listed;
         owners.sort_unstable_by(|a, b| b.0.cmp(&a.0));
         let mut seen = HashSet::new();
-        owners.into_iter().filter_map(|(_, owner)| seen.insert(owner).then_some(owner)).collect()
+        (owners.into_iter().filter_map(|(_, owner)| seen.insert(owner).then_some(owner)).collect(), unread)
     }
 
     /// The reader's clock, unix seconds.
