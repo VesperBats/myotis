@@ -84,7 +84,8 @@ pub fn get() -> Settings {
 ///
 /// ```json
 /// {"state": true, "lightClient": true, "blocks": true, "transactions": false,
-///  "node": "ready", "peers": 24}
+///  "node": "ready", "peers": 24,
+///  "catalog": {"feed": "0x…", "update": 12, "readAt": 1798550000}}
 /// ```
 ///
 /// `node` is the Swarm-mainnet node as the dataset readers see it: `"off"` (every
@@ -113,7 +114,33 @@ pub fn status(network: &str) -> serde_json::Value {
         "transactions": settings.transactions,
         "node": node,
         "peers": peers.unwrap_or(0),
+        "catalog": catalog(),
     })
+}
+
+/// The status's `catalog`: which list of datasets the readers go by. `feed` is the
+/// owner of the catalog feed it was read from and `update` that update's index, both
+/// `null` for the copy shipped with the build; `readAt` is when the feed was last read
+/// (unix seconds), `null` if never. The whole value is `null` before a mainnet chain
+/// was started. Where the catalog names no dataset for what is asked, a dataset that is
+/// on reads nothing from Swarm although the node is ready: a host that shows the row
+/// can tell an old catalog by this.
+fn catalog() -> serde_json::Value {
+    #[cfg(feature = "swarm")]
+    {
+        match crate::swarmstate::catalog_in_use() {
+            Some((feed, at)) => serde_json::json!({
+                "feed": feed.as_ref().map(|(owner, _)| owner.clone()),
+                "update": feed.map(|(_, index)| index),
+                "readAt": at,
+            }),
+            None => serde_json::Value::Null,
+        }
+    }
+    #[cfg(not(feature = "swarm"))]
+    {
+        serde_json::Value::Null
+    }
 }
 
 /// The peers a node needs before the readers ask it (`swarmcatalog`, `swarmstate`,
@@ -127,7 +154,8 @@ fn node_peers() -> Option<u32> {
     #[cfg(feature = "swarm")]
     {
         match crate::swarmnode::current() {
-            Some((crate::swarmnode::Network::Mainnet, node)) => Some(node.connected_peers()),
+            // A node whose task has ended is not one that can be asked.
+            Some((crate::swarmnode::Network::Mainnet, node)) if node.is_running() => Some(node.connected_peers()),
             _ => None,
         }
     }
@@ -272,6 +300,8 @@ mod tests {
             store(Settings::default());
             let off = super::status("mainnet");
             assert_eq!((off["node"].as_str(), off["peers"].as_u64()), (Some("off"), Some(0)));
+            // The catalog in use: an object once a mainnet chain was started, null before.
+            assert!(off["catalog"].is_null() || off["catalog"].is_object());
         } else {
             assert!(status("mainnet").is_null());
         }

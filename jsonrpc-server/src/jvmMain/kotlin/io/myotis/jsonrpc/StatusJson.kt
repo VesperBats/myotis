@@ -96,6 +96,13 @@ internal object StatusJson {
             put("transactions", swarm.transactions())
             put("node", swarm.node())
             put("peers", swarm.peers())
+            // The catalog in use, in the engine's shape; null fields for the shipped copy.
+            put("catalog", buildJsonObject {
+                val feed = swarm.catalogFeed()
+                if (feed == null) put("feed", JsonNull) else put("feed", feed)
+                if (feed == null) put("update", JsonNull) else put("update", swarm.catalogUpdate())
+                if (swarm.catalogReadAt() == 0L) put("readAt", JsonNull) else put("readAt", swarm.catalogReadAt())
+            })
         })
     }
 

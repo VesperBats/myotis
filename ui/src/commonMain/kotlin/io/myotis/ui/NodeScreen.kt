@@ -2279,7 +2279,8 @@ private fun groupDigits(s: String): String {
 
 /**
  * The API's SwarmStatus as the Status "Swarm" row shows it: which data is read from
- * Swarm before the peers, and whether the Swarm node can be asked yet.
+ * Swarm before the chain's peers, and whether the Swarm node can be asked yet. The
+ * node's own peers are named "Swarm peers", to keep them apart from the chain's.
  */
 fun swarmLabel(state: Boolean, lightClient: Boolean, blocks: Boolean, transactions: Boolean, node: String, peers: Int): String {
     val on = listOfNotNull(
@@ -2289,12 +2290,12 @@ fun swarmLabel(state: Boolean, lightClient: Boolean, blocks: Boolean, transactio
         "transactions".takeIf { transactions },
     )
     if (on.isEmpty()) return "off"
-    val count = if (peers == 1) "1 peer" else "$peers peers"
+    val count = if (peers == 1) "1 Swarm peer" else "$peers Swarm peers"
     val nodeText = when (node) {
-        "ready" -> "node ready, $count"
-        "starting" -> "node starting, $count: peers are asked meanwhile"
-        "tor" -> "not under Tor: peers are asked"
-        "off" -> "node not running: peers are asked"
+        "ready" -> "node ready ($count)"
+        "starting" -> "node starting ($count); the chain's peers are asked meanwhile"
+        "tor" -> "not under Tor; the chain's peers are asked"
+        "off" -> "node not running; the chain's peers are asked"
         else -> "node $node"
     }
     return on.joinToString(", ") + " first; " + nodeText
