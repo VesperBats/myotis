@@ -72,6 +72,13 @@ entry 0 against the genesis hash, and the top. A table that does not match is re
   **26,726,488** (`0xb1c2c3e1…3c60`), the source node's finalized block. The old 828,064 bytes
   are kept byte for byte (`cmp -n`). Now 26,101 entries, 835,232 bytes, keccak256
   `0x98afa51c…c751`.
+- **Extended for v0.1.27** (2026-12-29, release step 6) the same way: the same `ethswarm`
+  0.1.0 binary, the nuc's Erigon 3.8.1, cross-checked against Geth 1.17.7 on zbox (203
+  entries and the top block equal). The walk started at the old last entry (block
+  26,726,400), passed through the old top (block 26,726,488) and went up to the new top: block
+  **26,737,486** (`0xc4f96630…3d3d`), the source node's finalized block. The old 835,232 bytes
+  are kept byte for byte (`cmp -n`). Now 26,111 entries, 835,552 bytes, keccak256
+  `0xb040c6ea…fad3`.
 
 ## The Gnosis Chain table
 
