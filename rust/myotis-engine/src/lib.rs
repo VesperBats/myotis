@@ -28,6 +28,8 @@ mod swarmstate;
 mod swarmblocks;
 #[cfg(feature = "swarm")]
 mod swarmlc;
+#[cfg(feature = "swarm")]
+mod swarmtx;
 pub mod capi;
 pub mod catalog;
 mod eljson;
