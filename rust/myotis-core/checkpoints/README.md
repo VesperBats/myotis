@@ -145,6 +145,10 @@ the owner's own Gnosis archive node, pinned like mainnet's.
   - No 200-entry cross-check against a second client, as before: one Gnosis execution node
     was at hand. The 561 new entries rest on the hash chain from the attested top down to
     the old last entry.
+  - **Checked by a running node.** On 2026-12-29 a `myotis-rpcd --network gnosis` built
+    from this release's branch (`8601da69`), on its embedded checkpoint, served the new top
+    (block 50,043,324), a block in the newly covered range (49,913,856) and one below the old
+    top (49,468,120), each with the hash zbox's Geth gives.
   - Now 48,871 entries, 1,563,872 bytes, keccak256 `0xa408c450…fcb7`.
 
 ## Changing a table
