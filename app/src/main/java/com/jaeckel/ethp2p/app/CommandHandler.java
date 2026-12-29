@@ -386,7 +386,10 @@ public class CommandHandler {
         if (w == null) return "null";
         return "{\"state\":" + w.state() + ",\"lightClient\":" + w.lightClient()
                 + ",\"blocks\":" + w.blocks() + ",\"transactions\":" + w.transactions()
-                + ",\"node\":\"" + escapeJson(w.node()) + "\",\"peers\":" + w.peers() + "}";
+                + ",\"node\":\"" + escapeJson(w.node()) + "\",\"peers\":" + w.peers()
+                + ",\"catalog\":{\"feed\":" + (w.catalogFeed() == null ? "null" : "\"" + escapeJson(w.catalogFeed()) + "\"")
+                + ",\"update\":" + (w.catalogFeed() == null ? "null" : Long.toString(w.catalogUpdate()))
+                + ",\"readAt\":" + (w.catalogReadAt() == 0L ? "null" : Long.toString(w.catalogReadAt())) + "}}";
     }
 
     /**

@@ -65,8 +65,19 @@ Swarm node is. In the engine's status JSON:
 
 ```json
 "swarm": {"state": true, "lightClient": true, "blocks": true, "transactions": false,
-          "node": "ready", "peers": 24}
+          "node": "ready", "peers": 24,
+          "catalog": {"feed": "0x…", "update": 12, "readAt": 1798550000}}
 ```
+
+`catalog` is the list of datasets the readers go by (the owner's decision of
+2026-12-28: "a status field with the active catalog and settings"): the owner of the
+catalog feed it was read from and that update's index, both `null` for the copy
+shipped with the build, and when the feed was last read (`null` if never); the whole
+value is `null` before a mainnet chain was started. It matters because the catalog
+decides whether a dataset that is on has anything to read: where it names no entry for
+what is asked, every read goes to the peers although the node is ready. Not in it yet:
+which datasets the catalog covers for the chain's head (that needs each reader's own
+answer, and comes with the source on results).
 
 `null` where nothing can be read from Swarm on that chain: any chain but Ethereum
 mainnet, a build without the Swarm reader, and (absent) the Java and Go engines.
@@ -86,11 +97,12 @@ on results (PR 3).
 | Contract | `StatusSnapshot.swarm()`, a `SwarmStatus` record or null |
 | Rust wrapper | `RustChainHandle` (`swarmOf`); Java and Go engines: null |
 | JSON-RPC, daemon | `myotis_status` and the daemon's `status` carry the same object |
-| Apps | Status screen row "Swarm" on desktop and Android (`swarmLabel`), e.g. "state, blocks first; node ready, 24 peers" |
+| Apps | Status screen row "Swarm" on desktop and Android (`swarmLabel`), e.g. "state, blocks first; node ready (24 Swarm peers)" |
 
 Same ABI 65 as the settings (neither is in a release). Not yet: the row on iOS (its
-engine links no reader and reports null), and a control to change the settings from
-the apps (PR 3 of the apps, with the persisted choice).
+engine links no reader and reports null), the catalog in the apps' row (the status
+and the RPC carry it), and a control to change the settings from the apps (its own
+PR, with the persisted choice).
 
 ## Decisions made here, for the owner
 
@@ -101,5 +113,7 @@ the apps (PR 3 of the apps, with the persisted choice).
   parser, and a host only sets what a user chose.
 - The environment switches are removed without a fallback, and a variable still set
   is not warned about (they were never in a release).
-- No changelog entry yet: nothing a released build does changes until part 9 turns a
-  dataset on by default or an app shows the setting.
+- No changelog entry yet, although from the status part on a build shows something
+  new: a "Swarm" row reading "off" on mainnet (desktop, Android, Rust engine) and a
+  `swarm` key in `myotis_status` and the daemon's `status`. The entry is written with
+  the final PR into `main`, for everything the feature branch brings.
