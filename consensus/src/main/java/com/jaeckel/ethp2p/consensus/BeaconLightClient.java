@@ -2557,13 +2557,13 @@ public class BeaconLightClient implements AutoCloseable {
                                     // every Lighthouse light-client server stopped at the fork and
                                     // kept answering first). Rust twin: FinalityOutcome::Stale.
                                     long finalizedBefore = store.getFinalizedSlot();
-                                    long optimisticBefore = store.getOptimisticSlot();
+                                    long optimisticBefore = store.getOptimisticAttestedSlot();
                                     boolean verified = store.isInitialized()
                                             && processor.processFinalityUpdate(update);
                                     if (verified) verifiedAny.set(true);
                                     finalityApplied = verified
                                             && (store.getFinalizedSlot() > finalizedBefore
-                                                || store.getOptimisticSlot() > optimisticBefore);
+                                                || store.getOptimisticAttestedSlot() > optimisticBefore);
                                 }
                                 if (finalityApplied) {
                                     winner.complete(new FinalityPollWin(

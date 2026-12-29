@@ -109,6 +109,16 @@ public class LightClientProcessor {
     }
 
     /**
+     * The order the spec's {@code validate_light_client_update} asks of an update's slots:
+     * signed after the slot it attests, which is not before the slot it finalizes
+     * ({@code signature_slot > attested.slot >= finalized.slot}). An update without finality
+     * carries an empty finalized header, at slot 0. Rust twin: {@code slots_in_order}.
+     */
+    static boolean slotsInOrder(long signatureSlot, long attestedSlot, long finalizedSlot) {
+        return signatureSlot > attestedSlot && attestedSlot >= finalizedSlot;
+    }
+
+    /**
      * Process a {@link LightClientFinalityUpdate}.
      *
      * <ol>
@@ -131,6 +141,13 @@ public class LightClientProcessor {
         long attestedSlot = update.attestedHeader().beacon().slot();
         long finalizedSlot = update.finalizedHeader().beacon().slot();
         int participation = update.syncAggregate().countParticipants();
+
+        if (!slotsInOrder(update.signatureSlot(), attestedSlot, finalizedSlot)) {
+            log.debug("[lc-processor] Finality update rejected: its slots are not in order "
+                    + "(signatureSlot={}, attestedSlot={}, finalizedSlot={})",
+                    update.signatureSlot(), attestedSlot, finalizedSlot);
+            return false;
+        }
 
         // Same period rule as processUpdate, and BEFORE the duplicate memo, so a memo hit
         // can never be a verdict that re-verification would not reach. This path had no
@@ -259,6 +276,13 @@ public class LightClientProcessor {
         if (committee == null) {
             log.info("[lc-processor] Update rejected (attestedSlot={}): no current sync committee",
                     attestedSlot);
+            return false;
+        }
+
+        if (!slotsInOrder(update.signatureSlot(), attestedSlot, finalizedSlot)) {
+            log.debug("[lc-processor] Update rejected: its slots are not in order "
+                    + "(signatureSlot={}, attestedSlot={}, finalizedSlot={})",
+                    update.signatureSlot(), attestedSlot, finalizedSlot);
             return false;
         }
 

@@ -369,7 +369,8 @@ class LightClientProcessorTest {
     /** {@link #buildUpdate(long, long, long, SyncCommittee, byte[])} attested at its signature slot,
      *  carrying the current committee. */
     private LightClientUpdate buildUpdate(long finalizedSlot, long signatureSlot, byte[] forkVersion) {
-        return buildUpdate(signatureSlot, signatureSlot, finalizedSlot, syncCommittee, forkVersion);
+        // Attested at the slot before the signature, as an honest update is.
+        return buildUpdate(signatureSlot - 1, signatureSlot, finalizedSlot, syncCommittee, forkVersion);
     }
 
     /**
@@ -432,7 +433,7 @@ class LightClientProcessorTest {
         // The attested header's stateRoot is the Merkle root for the finality tree
         byte[] attestedStateRoot = finalityTree[1];
         LightClientHeader attestedHeader = TestUtil.consistentLightClientHeader(
-                signatureSlot, 0L, new byte[32], attestedStateRoot);
+                signatureSlot - 1, 0L, new byte[32], attestedStateRoot);
 
         SyncAggregate agg = buildSyncAggregate(attestedHeader.beacon(), 512, FORK_VERSION);
 
@@ -535,7 +536,7 @@ class LightClientProcessorTest {
         // The attested header's stateRoot must be the Merkle root
         byte[] attestedStateRoot = tree[1];
         LightClientHeader attestedHeader = TestUtil.consistentLightClientHeader(
-                signatureSlot, 0L, new byte[32], attestedStateRoot);
+                signatureSlot - 1, 0L, new byte[32], attestedStateRoot);
 
         SyncAggregate agg = buildSyncAggregate(attestedHeader.beacon(), participantCount, keys, forkVersion);
 
