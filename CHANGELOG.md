@@ -39,7 +39,7 @@ its trust anchors and release checks.
   head moves only to a header that attests a later slot than the one held, as
   the consensus specification has it, and an update whose slots are out of
   order (`signature_slot > attested slot >= finalized slot`) is refused
-  (#774).
+  (#1009, #774).
 
 ## [0.1.26] - 2026-12-28
 
