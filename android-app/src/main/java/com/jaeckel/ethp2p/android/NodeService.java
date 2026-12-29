@@ -780,7 +780,7 @@ public final class NodeService extends Service {
      *  through, and this runs at every network boot. A refusal of the datasets (a build
      *  without the Swarm reader, the Java engine) switches the stored preference off, so
      *  that it does not come back unseen. Returns what was applied, for the boot log line. */
-    static String applySwarmSettings(android.content.Context c) {
+    public static String applySwarmSettings(android.content.Context c) {
         synchronized (SWARM_APPLY_LOCK) {
             boolean on = swarmFirst(c);
             String answer = pushSwarm(on ? SWARM_FIRST_JSON : "{}");
