@@ -2,7 +2,7 @@
 // part 1b): the handle table, lifecycle, and JSON plumbing that
 // cmd/myotis-capi exports as a c-shared library for JVM JNA consumers.
 //
-// The contract is rust/include/myotis_engine.h (ABI 64). The Go engine
+// The contract is rust/include/myotis_engine.h (ABI 65). The Go engine
 // is the READ engine of that contract: the lifecycle functions, the
 // account/storage verified reads, status, and the log drain are
 // FUNCTIONAL; every other exported symbol exists (so the host's
@@ -59,7 +59,9 @@ import (
 // (58 = myotis_refresh_anchor_from_checkpointz) is honestly refused (no
 // fetch), the remembered stale-anchor policy (59 =
 // myotis_set_stale_anchor_policy) is APPLIED for ASK and CONTINUE and
-// refused only for its fetch-backed CHECKPOINT code.
+// refused only for its fetch-backed CHECKPOINT code. The ABI-65 addition
+// (myotis_set_swarm_settings_json) is exported and refused: this engine
+// reads nothing from Swarm.
 const MyotisABIVersion = 65
 
 // ReadBudget is the wall-clock cap on one blocking verified read — the

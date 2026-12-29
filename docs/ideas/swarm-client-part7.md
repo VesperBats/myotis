@@ -29,12 +29,14 @@ and leaves what was set before. All off until a host sets them: nothing is read 
 Swarm by default before part 9. The address history keeps its own settings, because
 it needs an importer key.
 
-**Engine-wide, and at once.** The readers are installed on every mainnet chain that
-starts and ask the settings each time they are asked (`BlockSource::on`,
-`TxSource::on`, `LcSource::ready`, the state reader's own switch), so a change holds
-from the next read. With every dataset off the reader's paths are the code without a
-source, and the Swarm node is not wanted (it stops within the keeper's 30 seconds,
-unless the address history wants it).
+**Engine-wide, and from the call on.** The readers are installed on every mainnet
+chain that starts and ask the settings each time they are asked (`BlockSource::on`,
+`TxSource::on`, `LcSource::on`, the state reader's own switch, set under the settings'
+lock). A dataset turned off is not read from the next read on; with every dataset off
+the reader's paths are the code without a source, the sync loop waits for no source,
+and the Swarm node is no longer wanted (it stops, unless the address history wants
+it). A dataset turned on is read once the node runs, which the keeper of a running
+chain starts within its 30 seconds.
 
 **Mainnet only.** The datasets are Ethereum mainnet's. On another chain a dataset that
 is on reads nothing from Swarm and its reads go to the peers, as the rule's "lacks the
@@ -63,4 +65,7 @@ iOS links no Swarm reader and will refuse a dataset turned on), and the Node add
   `lightClient`, its tip records with `blocks`).
 - The Java and Go engines refuse every value, also all-off: the contract has no JSON
   parser, and a host only sets what a user chose.
-- The environment switches are removed without a fallback.
+- The environment switches are removed without a fallback, and a variable still set
+  is not warned about (they were never in a release).
+- No changelog entry yet: nothing a released build does changes until part 9 turns a
+  dataset on by default or an app shows the setting.

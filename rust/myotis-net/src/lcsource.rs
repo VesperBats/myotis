@@ -20,6 +20,12 @@ use std::pin::Pin;
 pub type Answer = Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send>>;
 
 pub trait LcSource: Send + Sync + 'static {
+    /// Whether the source is to be asked at all: a host's switch lives in the source.
+    /// While it is not, the loop runs as without a source, and waits for nothing.
+    fn on(&self) -> bool {
+        true
+    }
+
     /// Whether the source can be asked now. `false` while it is still coming up (a node
     /// that has not found its peers): its `None` then says nothing about what it holds,
     /// and the loop neither asks it nor counts that against it.

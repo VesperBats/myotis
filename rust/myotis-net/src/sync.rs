@@ -4118,7 +4118,7 @@ fn lc_source(config: &ChainConfig) -> Option<&Arc<dyn crate::lcsource::LcSource>
     if crate::el::tor::is_enabled() {
         return None;
     }
-    config.lc_source.get()
+    config.lc_source.get().filter(|source| source.on())
 }
 
 /// Sync-committee updates from the config's [`LcSource`](crate::lcsource::LcSource) for

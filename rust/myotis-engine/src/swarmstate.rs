@@ -814,11 +814,16 @@ const KEEPER_TICK: Duration = Duration::from_secs(30);
 /// twice, and every read ends on one.
 const CATALOG_READ: Duration = Duration::from_secs(150);
 
-/// The host changed the settings: the state reader's own switch follows at once (the
-/// other readers ask the settings when they are asked, and the keeper sees to the node).
+/// The host changed the settings (called while they cannot change again): the state
+/// reader's own switch follows at once, and with every dataset off the node is no
+/// longer wanted. The other readers ask the settings when they are asked; a node that
+/// is wanted again is the keeper's to start.
 pub fn settings_changed(settings: crate::swarmsettings::Settings) {
     if let Some(state) = STATE.get() {
         state.set_on(settings.state);
+    }
+    if !settings.any() {
+        crate::swarmnode::set_wanted(crate::swarmnode::Reader::State, false);
     }
 }
 
@@ -850,8 +855,8 @@ pub fn install(
         SwarmState::new(Fetcher::new(Arc::new(EngineNode)), Slots::MAINNET, catalogs)
     });
     let install = state.0.installs.fetch_add(1, Ordering::SeqCst) + 1;
+    crate::swarmsettings::with(|settings| state.set_on(settings.state));
     let settings = crate::swarmsettings::get();
-    state.set_on(settings.state);
     reader.set_state_source(Arc::new(state.clone()));
     reader.set_block_source(Arc::new(crate::swarmblocks::SwarmBlocks::new(state.clone())));
     let tx = TX.get_or_init(|| crate::swarmtx::SwarmTx::new(state.clone()));
@@ -869,7 +874,6 @@ pub fn install(
         while running() {
             // The settings as they are now: a host may change them while the chain runs.
             let settings = crate::swarmsettings::get();
-            state.set_on(settings.state);
             crate::swarmnode::set_wanted(crate::swarmnode::Reader::State, settings.any());
             if settings.any() && !crate::swarmnode::tor_on() {
                 state.keep(dir.as_deref(), &running).await;

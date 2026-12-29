@@ -10,8 +10,10 @@
 //! key left out turns its dataset off. Anything else (an unknown key, a value that is
 //! not a boolean, a key given twice, a dataset turned on in a build without the Swarm
 //! reader) refuses the whole settings with the permanent `-32602`, and what was set
-//! before stays. A change takes effect at the next read: the readers look here each
-//! time they are asked.
+//! before stays. A dataset turned off is not read from the next read on, and with every
+//! dataset off the Swarm node is no longer wanted at once. A dataset turned on is read
+//! once the node runs, which the keeper of a running mainnet chain starts within its 30
+//! seconds (`swarmstate`).
 //!
 //! The datasets exist for Ethereum mainnet only; on another chain a dataset that is on
 //! reads nothing from Swarm, and its reads go to the peers as without the setting. The
@@ -41,6 +43,15 @@ impl Settings {
 }
 
 static SETTINGS: Mutex<Settings> = Mutex::new(Settings { state: false, light_client: false, blocks: false, transactions: false });
+
+/// Runs `apply` on the settings in force while no change can come between: for the
+/// readers that keep a switch of their own.
+#[cfg(feature = "swarm")]
+pub fn with(apply: impl FnOnce(Settings)) {
+    if let Ok(current) = SETTINGS.lock() {
+        apply(*current);
+    }
+}
 
 /// The settings in force.
 pub fn get() -> Settings {
@@ -109,20 +120,13 @@ pub fn set_json(json: &str) -> String {
                 tracing::info!(?settings, "Swarm settings changed");
             }
             *current = settings;
-            drop(current);
-            // The state reader keeps its own switch, for a read that is under way.
+            // Under the lock, so that of two changes the later one's switches stand.
             #[cfg(feature = "swarm")]
             crate::swarmstate::settings_changed(settings);
             "{}".to_string()
         }
         Err(why) => eljson::invalid_params_json(&why),
     }
-}
-
-/// Sets the settings in a test, and gives back what was set.
-#[cfg(test)]
-pub(crate) fn set_for_test(settings: Settings) -> Settings {
-    std::mem::replace(&mut *SETTINGS.lock().unwrap(), settings)
 }
 
 #[cfg(test)]
@@ -150,5 +154,34 @@ mod tests {
         let answer = set_json(r#"{"nope": true}"#);
         assert!(answer.contains("-32602") && answer.contains("nope"), "{answer}");
         assert_eq!(get(), before);
+        readers_follow_the_settings();
     }
+
+    /// Each reader is asked only while its dataset is on, from the call that changed the
+    /// settings. In the one test that changes them: they are the process's.
+    #[cfg(feature = "swarm")]
+    fn readers_follow_the_settings() {
+        use crate::swarmfetch::tests::Store;
+        use crate::swarmfetch::Fetcher;
+        use crate::swarmstate::{Slots, SwarmState};
+        use myotis_net::el::blocksource::BlockSource;
+        use myotis_net::el::txsource::TxSource;
+        use myotis_net::lcsource::LcSource;
+        use myotis_swarm_reader::catalog::{Catalogs, Source};
+        use std::sync::Arc;
+        let source = Source::parse(r#"{"catalog": {"schema": 1, "updated": "2026-12-28T00:00:00Z", "movedTo": null, "datasets": []}}"#).unwrap();
+        let state = SwarmState::new(Fetcher::new(Arc::new(Store::default())), Slots::MAINNET, Catalogs::new(source, []));
+        let (blocks, tx, lc) = (crate::swarmblocks::SwarmBlocks::new(state.clone()), crate::swarmtx::SwarmTx::new(state.clone()), crate::swarmlc::SwarmLc(state));
+        let on = || (blocks.on(), tx.on(), lc.on());
+        assert_eq!(set_json("{}"), "{}");
+        assert_eq!(on(), (false, false, false));
+        assert_eq!(set_json(r#"{"blocks": true, "lightClient": true}"#), "{}");
+        assert_eq!(on(), (true, false, true));
+        assert_eq!(set_json(r#"{"transactions": true}"#), "{}");
+        assert_eq!(on(), (false, true, false), "applied whole: what is left out is off");
+        assert_eq!(set_json("{}"), "{}");
+    }
+
+    #[cfg(not(feature = "swarm"))]
+    fn readers_follow_the_settings() {}
 }
