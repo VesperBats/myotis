@@ -13,7 +13,7 @@ use myotis_consensus::spec::SYNC_COMMITTEE_SIZE;
 use myotis_consensus::store::{FinalityOutcome, LightClientProcessor, LightClientStore};
 use myotis_consensus::types::{
     BeaconBlockHeader, HeaderExecution, LightClientBootstrap, LightClientFinalityUpdate,
-    LightClientHeader, LightClientOptimisticUpdate, LightClientUpdate, SszError, SyncAggregate,
+    LightClientOptimisticUpdate, LightClientUpdate, SszError,
 };
 
 use super::postage::{ProvenStorage, StorageProof};
