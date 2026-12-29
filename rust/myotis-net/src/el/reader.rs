@@ -736,6 +736,18 @@ const RECEIPT_INITIAL_LOOKBACK_BLOCKS: u64 = 8;
 /// poll can't trigger a huge fetch.
 const RECEIPT_MAX_SCAN_BLOCKS_PER_POLL: u64 = 128;
 
+/// What the transaction source may take to name its candidates for a hash. It is asked
+/// only for a hash the scan did not find, which would otherwise read as not seen.
+const TX_SOURCE_BUDGET: std::time::Duration = std::time::Duration::from_secs(8);
+/// How long until the source is asked again for a hash it had nothing verifiable for:
+/// the index grows by one unit of 64 finalized blocks, about 13 minutes.
+const TX_SOURCE_AGAIN: std::time::Duration = std::time::Duration::from_secs(300);
+/// The same after a try that could not read the source, or a candidate's block.
+const TX_SOURCE_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+/// Candidates verified for one hash, each a block read: a fingerprint of 8 bytes names
+/// a wrong block about never, so more than a few are not an index's honest answer.
+const TX_SOURCE_CANDIDATES: usize = 4;
+
 /// Idle TTL for a per-tx receipt scan cursor (the Java `RECEIPT_SCAN_TTL_MS`):
 /// an entry untouched this long is dropped by the next sweep.
 const RECEIPT_SCAN_TTL: std::time::Duration = std::time::Duration::from_secs(600);
@@ -1167,6 +1179,31 @@ struct TxLocation {
     tx_count: usize,
 }
 
+/// The candidates of a transaction source that are looked at: those at or below the
+/// `finalized` block, newest first, each once, at most [`TX_SOURCE_CANDIDATES`].
+fn sourced_candidates(mut candidates: Vec<(u64, u32)>, finalized: u64) -> Vec<(u64, u32)> {
+    candidates.retain(|(number, _)| *number <= finalized);
+    candidates.sort_unstable_by(|a, b| b.cmp(a));
+    candidates.dedup();
+    candidates.truncate(TX_SOURCE_CANDIDATES);
+    candidates
+}
+
+/// The location of the transaction `want` in the verified `block`, if it is the one at
+/// `position` there: the hash of that transaction's bytes, which the block's
+/// `transactionsRoot` commits to, is `want`.
+fn located_at(block: &VerifiedBlock, position: u32, want: &[u8; 32]) -> Option<TxLocation> {
+    let index = usize::try_from(position).ok()?;
+    let raw = block.raw_transactions.iter().nth(index)?;
+    (&keccak256(raw) == want).then(|| TxLocation {
+        header: block.header.clone(),
+        block_hash: block.hash,
+        index,
+        raw_tx: raw.to_vec(),
+        tx_count: block.raw_transactions.len(),
+    })
+}
+
 /// Per-tx incremental scan cursor (the Java `TxScanState`): coverage grows
 /// forward from the first poll's small lookback, so per-poll cost is roughly the
 /// number of NEW blocks.
@@ -1177,6 +1214,9 @@ struct TxScanState {
     /// header + raw-tx bytes aren't re-copied on every wallet confirm poll.
     found: Option<Arc<TxLocation>>,
     last_touched: std::time::Instant,
+    /// From when the transaction source may be asked for this hash again
+    /// ([`TX_SOURCE_AGAIN`], [`TX_SOURCE_RETRY`]); `None`: it was not asked yet.
+    source_next: Option<std::time::Instant>,
 }
 
 /// Recent blocks sampled for the `eth_maxPriorityFeePerGas` tip suggestion
@@ -2402,6 +2442,9 @@ pub struct ElReader {
     /// A source of bodies and receipts asked where no peer served them
     /// ([`Self::set_block_source`]); none unless a host installs one.
     block_source: std::sync::OnceLock<Arc<dyn crate::el::blocksource::BlockSource>>,
+    /// A source of where a transaction was mined, asked for a hash the scan of the
+    /// newest blocks did not find ([`Self::set_tx_source`]); none unless a host installs one.
+    tx_source: std::sync::OnceLock<Arc<dyn crate::el::txsource::TxSource>>,
     /// Permits for the fee computes a read left running ([`FEE_COMPUTES_MAX`]).
     fee_compute_permits: Arc<tokio::sync::Semaphore>,
     /// The pre-broadcast check's detached account reads in flight (#531;
@@ -2666,6 +2709,7 @@ impl ElReader {
             activity_bal_stats: std::sync::Mutex::new(ActivityBalStats::default()),
             state_source: std::sync::OnceLock::new(),
             block_source: std::sync::OnceLock::new(),
+            tx_source: std::sync::OnceLock::new(),
             fee_compute_permits: Arc::new(tokio::sync::Semaphore::new(FEE_COMPUTES_MAX)),
             send_check_permits: Arc::new(tokio::sync::Semaphore::new(send_check::DETACHED_READS_MAX)),
             fee_stored: tokio::sync::Notify::new(),
@@ -6319,6 +6363,53 @@ impl ElReader {
     async fn sourced_receipts(&self, header: &BlockHeader, hash: [u8; 32], tx_count: usize) -> Option<crate::el::eth::messages::RawList> {
         let item = self.block_source()?.receipts(header.number, hash).await?;
         checked_source_receipts(header, &item, tx_count)
+    }
+
+    /// Install a source of where a transaction was mined
+    /// ([`TxSource`](crate::el::txsource::TxSource)), asked for a hash the scan of the
+    /// newest blocks did not find: once per reader, a second call changes nothing.
+    pub fn set_tx_source(&self, source: Arc<dyn crate::el::txsource::TxSource>) {
+        let _ = self.tx_source.set(source);
+    }
+
+    /// The installed transaction source, unless it is not to be asked: none installed,
+    /// or Tor routing, which it does not route through.
+    fn tx_source(&self) -> Option<&Arc<dyn crate::el::txsource::TxSource>> {
+        #[cfg(feature = "tor")]
+        if crate::el::tor::is_enabled() {
+            return None;
+        }
+        self.tx_source.get()
+    }
+
+    /// Where the installed source says the transaction `tx_hash` was mined, if one of
+    /// its candidates holds: the block at the candidate's number, read and verified as
+    /// [`Self::get_block_by_number`] serves it, has that transaction at the candidate's
+    /// position ([`located_at`]). Only candidates at or below the finalized block are
+    /// looked at (the index holds no others, and a location there is never rechecked),
+    /// the newest [`TX_SOURCE_CANDIDATES`] of them. `Err`: the source, or a candidate's
+    /// block, could not be read now, which says nothing of the hash.
+    async fn sourced_location(&self, tx_hash: &[u8; 32]) -> Result<Option<TxLocation>, ()> {
+        let Some(source) = self.tx_source() else { return Ok(None) };
+        let finalized = self.finalized_block_number();
+        if finalized == 0 {
+            return Err(());
+        }
+        let candidates = tokio::time::timeout(TX_SOURCE_BUDGET, source.candidates(*tx_hash)).await.ok().flatten().ok_or(())?;
+        let mut unread = false;
+        for (number, position) in sourced_candidates(candidates, finalized) {
+            let depth = BlockDepth::Body { full_transactions: false };
+            match self.block_by_number(Some(number), depth).await {
+                Ok(Some(block)) => {
+                    if let Some(loc) = located_at(&block, position, tx_hash) {
+                        tracing::info!(number, "transaction located through the transaction source: the scan did not reach it");
+                        return Ok(Some(loc));
+                    }
+                }
+                _ => unread = true,
+            }
+        }
+        if unread { Err(()) } else { Ok(None) }
     }
 
     /// A block no peer served with its body, from the installed source: the header
@@ -11093,6 +11184,25 @@ impl ElReader {
             }
         }
 
+        // Not in what was scanned: the transaction source, if one is installed, at
+        // most once in TX_SOURCE_AGAIN for a hash it answered, and in TX_SOURCE_RETRY for
+        // one it could not be read for (a wallet polls every few seconds).
+        // Under the hash's lock, so that polls of one hash ask once.
+        // Not for a transaction this node broadcast at a head the finalized block has
+        // not passed: the index holds finalized blocks only, so it cannot be in it.
+        let finalized = self.finalized_block_number();
+        let too_new = self.sent_tx_watch.lock().unwrap().broadcast_head(&tx_hash).is_some_and(|at| at >= finalized);
+        if st.found.is_none() && !too_new && self.tx_source().is_some() && st.source_next.is_none_or(|at| std::time::Instant::now() >= at) {
+            let wait = match self.sourced_location(&tx_hash).await {
+                Ok(found) => {
+                    st.found = found.map(Arc::new);
+                    TX_SOURCE_AGAIN
+                }
+                Err(()) => TX_SOURCE_RETRY,
+            };
+            st.source_next = Some(std::time::Instant::now() + wait);
+        }
+
         // The cursor is settled; the lock releases at return, BEFORE any
         // follow-up round-trips (the Java twin's synchronized block also ends
         // at locateMinedTx).
@@ -11175,6 +11285,7 @@ impl ElReader {
                 high_scanned: None,
                 found: None,
                 last_touched: now,
+                source_next: None,
             }))
         })))
     }
@@ -20649,6 +20760,37 @@ mod pre_broadcast_tests {
             let answer = self.receipts.clone();
             Box::pin(async move { answer })
         }
+    }
+
+    #[test]
+    fn a_transaction_sources_candidate_holds_only_if_the_block_has_that_hash_at_that_position() {
+        // Candidates above the finalized block are not looked at; the rest newest
+        // first, each once, a few.
+        let named = vec![(90, 1), (120, 0), (100, 2), (90, 1), (80, 0), (70, 0), (60, 0)];
+        assert_eq!(sourced_candidates(named, 100), vec![(100, 2), (90, 1), (80, 0), (70, 0)]);
+        assert!(sourced_candidates(vec![(5, 0)], 4).is_empty());
+
+        let txs: Vec<Vec<u8>> = vec![vec![0x01, 0xaa], vec![0x02, 0xbb], vec![0x02, 0xcc]];
+        let mut raw = crate::el::eth::messages::RawList::new();
+        for tx in &txs {
+            raw.push(tx);
+        }
+        let block = VerifiedBlock {
+            hash: [7; 32],
+            header: BlockHeader { number: 90, ..Default::default() },
+            tx_hashes: txs.iter().map(|t| keccak256(t)).collect(),
+            full_transactions: None,
+            raw_transactions: raw,
+            withdrawals: None,
+            ommers: crate::el::eth::messages::RawList::new(),
+        };
+        let want = keccak256(&txs[1]);
+        let loc = located_at(&block, 1, &want).expect("the transaction at that position");
+        assert_eq!((loc.header.number, loc.block_hash, loc.index, loc.raw_tx.clone(), loc.tx_count), (90, [7; 32], 1, txs[1].clone(), 3));
+        // The hash is in the block, but not where the candidate says; and past its end.
+        assert!(located_at(&block, 2, &want).is_none());
+        assert!(located_at(&block, 3, &want).is_none());
+        assert!(located_at(&block, 0, &[9; 32]).is_none());
     }
 
     #[tokio::test]
