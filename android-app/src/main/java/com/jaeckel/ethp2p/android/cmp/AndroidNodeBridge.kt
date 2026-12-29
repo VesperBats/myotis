@@ -201,20 +201,28 @@ class AndroidNodeController(
         return true
     }
     override fun applyBlsBackend() { NodeService.applyBlsBackend(appContext) }
-    override fun applyEngineChoice() { NodeService.applyEngineChoice(appContext) }
+    override fun applyEngineChoice() {
+        // After a turn back from Java the stored Swarm preference is pushed again at once
+        // (the Rust engine was told to read nothing when the choice turned to Java), so
+        // that the switch and the engine agree before the next network boot.
+        if (NodeService.applyEngineChoice(appContext) != "java") applySwarmSettings {}
+    }
     override fun applyTorMode() { NodeService.applyTorMode(appContext) }
     // Off the UI thread: the push takes the lock a network boot may hold, and turning
-    // everything off stops the Swarm node inside the call.
-    override fun applySwarmSettings() {
-        Thread({ NodeService.applySwarmSettings(appContext) }, "swarm-settings").apply { isDaemon = true }.start()
+    // everything off stops the Swarm node inside the call. `applied` is told the stored
+    // preference as it stands after the push, on that thread.
+    override fun applySwarmSettings(applied: (Boolean) -> Unit) {
+        Thread({
+            NodeService.applySwarmSettings(appContext)
+            applied(NodeService.swarmFirst(appContext))
+        }, "swarm-settings").apply { isDaemon = true }.start()
     }
 
-    // The Android engine library ships the Swarm reader, and the Rust engine is the
-    // default: the row is shown unless the Java engine is preferred (where the screen
-    // disables it anyway). Answered without loading the engine library on this thread.
-    // A from-source build without the reader (-PswarmEngine=false) refuses the push, which
-    // switches the stored preference off again (NodeService.applySwarmSettings).
-    override val supportsSwarm: Boolean get() = !NodeService.preferJavaEngine(appContext)
+    // Whether this APK's engine library carries the Rust engine with the Swarm reader
+    // (BuildConfig.SWARM_ENGINE), answered without loading it: the row is not offered
+    // in an APK whose engine would refuse it. While the Java engine is preferred the
+    // row is shown disabled, as the Tor row is.
+    override val supportsSwarm: Boolean get() = NodeService.swarmSupported()
 
     // Only a -PtorEngine APK links Arti into libmyotis_engine.so (docs/how-it-works/privacy-and-tor.md).
     // Every other APK answers from BuildConfig and never loads the engine library on this

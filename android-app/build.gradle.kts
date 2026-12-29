@@ -123,6 +123,14 @@ android {
         // -PtorEngine (root build.gradle.kts): whether these jniLibs were built with
         // Arti. Lets a Tor-less APK answer "no Tor" without loading the engine library.
         buildConfigField("boolean", "TOR_ENGINE", (rootProject.extra["torEngine"] as Boolean).toString())
+        // Whether these jniLibs carry the Rust engine with its Swarm reader (-PswarmEngine,
+        // on by default; not under -PskipRustEngine). Lets an APK without it answer "no
+        // Swarm" without loading the engine library, as TOR_ENGINE does for Tor.
+        buildConfigField(
+            "boolean",
+            "SWARM_ENGINE",
+            ((rootProject.extra["swarmEngine"] as Boolean) && !(rootProject.extra["myotis.skipRustEngine"] as Boolean)).toString(),
+        )
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

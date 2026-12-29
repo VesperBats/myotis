@@ -724,14 +724,16 @@ public final class NodeService extends Service {
         // The Swarm settings are the engine's, and a running network keeps its engine:
         // before the choice turns to Java, the engine that serves now is told to read
         // nothing from Swarm (the Settings row is disabled while Java is preferred, so the
-        // user could not stop it). A boot pushes the preference again (applySwarmSettings).
-        if ("java".equals(choice) && !"java".equals(io.myotis.engines.Engines.choice())) {
-            synchronized (SWARM_APPLY_LOCK) {
+        // user could not stop it). The stored preference is kept for the turn back, which
+        // the caller pushes (applySwarmSettings). The choice changes under the lock of
+        // the pushes, so that none of them lands on the Rust engine after the all-off.
+        synchronized (SWARM_APPLY_LOCK) {
+            if ("java".equals(choice) && !"java".equals(io.myotis.engines.Engines.choice())) {
                 pushSwarm("{}");
             }
+            System.setProperty(io.myotis.engines.Engines.PROP, choice);
+            io.myotis.engines.Engines.select(choice);
         }
-        System.setProperty(io.myotis.engines.Engines.PROP, choice);
-        io.myotis.engines.Engines.select(choice);
         return choice;
     }
     /** Settings toggle: route account (balance/nonce) reads and the broadcast of the wallet's
@@ -774,24 +776,42 @@ public final class NodeService extends Service {
         }
     }
 
+    /** Whether this APK can read from Swarm at all: its jniLibs carry the Rust engine with
+     *  the Swarm reader ({@link BuildConfig#SWARM_ENGINE}). Answered without touching the
+     *  native library. Constant for the process. */
+    public static boolean swarmSupported() {
+        return BuildConfig.SWARM_ENGINE;
+    }
+
     /** Push the "read from Swarm first" preference to the engine. Engine-wide and live:
      *  the readers ask the settings at every read. What is wanted is pushed as it is, never
      *  all-off first: in the engine all-off stops the Swarm node a running chain reads
-     *  through, and this runs at every network boot. A refusal of the datasets (a build
-     *  without the Swarm reader, the Java engine) switches the stored preference off, so
-     *  that it does not come back unseen. Returns what was applied, for the boot log line. */
+     *  through, and this runs at every network boot.
+     *  <p>Nothing is pushed, and the stored preference is left as it is, while the engine
+     *  choice is Java or this APK has no Swarm reader: the Java engine refuses every
+     *  value, and its refusal says nothing about what the user chose (the engine that
+     *  served before was told to read nothing when the choice turned,
+     *  {@link #applyEngineChoice}). Only the Rust engine's own refusal of the datasets
+     *  switches the stored preference off, so that it does not come back unseen.
+     *  Returns what was applied, for the boot log line. */
     public static String applySwarmSettings(android.content.Context c) {
         synchronized (SWARM_APPLY_LOCK) {
+            if (!swarmSupported()) {
+                return "n/a (this build has no Swarm reader)";
+            }
+            if ("java".equals(io.myotis.engines.Engines.choice())) {
+                return "n/a (the Java engine reads nothing from Swarm)";
+            }
             boolean on = swarmFirst(c);
             String answer = pushSwarm(on ? SWARM_FIRST_JSON : "{}");
             if ("{}".equals(answer)) {
                 return on ? "on" : "off";
             }
-            if (on) {
+            if (on && answer != null) {
                 setSwarmFirst(c, false);
                 return "refused, switched off (" + answer + ")";
             }
-            return "n/a (this engine reads nothing from Swarm)";
+            return on ? "not pushed (the engine could not be asked)" : "n/a (this engine reads nothing from Swarm)";
         }
     }
     /** Whether this build can route over Tor at all: an APK built with {@code -PtorEngine}

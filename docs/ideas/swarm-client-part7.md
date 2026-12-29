@@ -223,17 +223,25 @@ limit. Off: none.
   chain reads through. One push at a time, under a lock. A push that cannot be made (no
   engine for the launch's choice, a library that does not load) is logged and never a
   reason not to start.
-- **A refusal** of the datasets (a Rust build without the reader; the Java or Go
-  engine) switches the stored preference off again and is logged, so that it does not
-  come back unseen in a build that has the reader.
-- **Where the row is shown:** on desktop, where the engine took the last push; on
-  Android, unless the Java engine is preferred (its engine library ships the reader,
-  and this is answered without loading the library on the UI thread).
+- **A refusal** of the datasets by the Rust engine (a build without the reader)
+  switches the stored preference off again and is logged, so that it does not come
+  back unseen in a build that has the reader. The switch shows what was applied:
+  `applySwarmSettings` tells the row the stored preference after the push.
+- **Under the Java or Go engine nothing is pushed** and the stored preference is left
+  as it is (the Settings toggle, or a launch with `-Dmyotis.engine`): those engines
+  refuse every value, and their refusal says nothing about what the user chose. A
+  look at the Java engine does not cost the preference.
+- **Where the row is shown:** on desktop, where the Rust engine took the last push of
+  this run; on Android, in an APK whose engine library carries the Rust engine with
+  the reader (`BuildConfig.SWARM_ENGINE`, from `-PswarmEngine` and `-PskipRustEngine`,
+  answered without loading the library). While the Java engine is preferred the row
+  is shown disabled, as the Tor row is.
 - **The engine choice.** The settings are the engine's, and a running network keeps its
   engine. Before the choice turns to Java, the engine that serves now is told to read
   nothing from Swarm (the row is disabled while Java is preferred, so the user could
-  not stop it otherwise); after a turn back, the preference is pushed again (desktop: at
-  once; Android: at the next network boot).
+  not stop it otherwise); after a turn back, the kept preference is pushed again at
+  once, on desktop and on Android. The choice changes under the lock of the pushes, so
+  that none of them lands on the Rust engine after the all-off.
 - **Not on iOS:** its engine links no Swarm reader.
 
 One switch and not four: a user decides whether the node talks to Swarm at all (its

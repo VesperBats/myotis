@@ -331,10 +331,14 @@ class DesktopNodeController(
         // The Swarm settings are the engine's, and a running network keeps its engine:
         // before the choice turns to Java, the engine that serves now is told to read
         // nothing from Swarm (the row is disabled while Java is preferred, so the user
-        // could not stop it), and after a turn back the preference is pushed again.
-        if (settings.preferJavaEngine()) synchronized(swarmApplyLock) { pushSwarm("{}") }
-        Engines.select(if (settings.preferJavaEngine()) "java" else "auto")
-        applySwarmSettings()
+        // could not stop it). The stored preference is kept, and after a turn back it
+        // is pushed again. All under the lock of the pushes, so that none of them
+        // lands on the Rust engine after the all-off.
+        synchronized(swarmApplyLock) {
+            if (settings.preferJavaEngine() && Engines.choice() != "java") pushSwarm("{}")
+            Engines.select(if (settings.preferJavaEngine()) "java" else "auto")
+            applySwarmSettings()
+        }
     }
 
     override fun applyLogIndex(network: String) {
@@ -530,28 +534,39 @@ class DesktopNodeController(
         null
     }
 
-    override fun applySwarmSettings() {
+    override fun applySwarmSettings(applied: (Boolean) -> Unit) {
         // Push the persisted "read from Swarm first" preference to the engine
         // (docs/ideas/swarm-client-part7.md). Engine-wide and live: the readers ask the
         // settings at every read. What is wanted is pushed as it is, never all-off
         // first: in the engine all-off stops the Swarm node a running chain reads through.
         synchronized(swarmApplyLock) {
+            // Not while the choice is the Java or the Go engine (the Settings toggle, or
+            // a `-Dmyotis.engine` launch): they refuse every value, and their refusal
+            // says nothing about what the user chose. The stored preference stays for
+            // the turn back, or for a launch without the flag; the row keeps what the
+            // Rust engine answered last in this run.
+            if (Engines.choice() == "java" || Engines.choice() == "go") {
+                applied(settings.swarmFirst())
+                return
+            }
             val on = settings.swarmFirst()
             val answer = pushSwarm(if (on) SWARM_FIRST_JSON else "{}")
             if (answer == "{}") {
                 swarmSupported = true
                 if (on) log.info("[desktop] reading from Swarm first is on")
+                applied(on)
                 return
             }
-            // Refused. All-off refused: an engine that reads nothing from Swarm (Java, Go);
-            // the row is not shown. The datasets refused: a Rust build without the Swarm
-            // reader, which cannot be switched on either. The stored preference goes off
-            // with it, so that it does not come back unseen in a build that has the reader.
+            // Refused by the Rust engine: a build without the Swarm reader, which cannot
+            // be switched on. The row is not shown, and the stored preference goes off
+            // with it, so that it does not come back unseen in a build that has the
+            // reader. An engine that could not be asked at all changes nothing stored.
             swarmSupported = false
-            if (on) {
+            if (on && answer != null) {
                 log.warn("[desktop] reading from Swarm first was refused by the engine and is switched off: {}", answer)
                 settings.setSwarmFirst(false)
             }
+            applied(settings.swarmFirst())
         }
     }
 
