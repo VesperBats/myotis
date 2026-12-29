@@ -740,6 +740,8 @@ const RECEIPT_MAX_SCAN_BLOCKS_PER_POLL: u64 = 128;
 /// a body with its receipts. Past it the peers are asked: a warm node reads a block's
 /// files in about a second, and a read must not wait long for a source that has none.
 const SOURCE_FIRST_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+/// What it may take where it is asked once more, after no peer served the read.
+const SOURCE_LAST_BUDGET: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// What the transaction source may take to name its candidates for a hash. It is asked
 /// only for a hash the scan did not find, which would otherwise read as not seen.
@@ -6429,65 +6431,34 @@ impl ElReader {
         if unread { Err(()) } else { Ok(None) }
     }
 
-    /// The block from the installed source before the peers are asked for its body
-    /// (the rule: Swarm first, then p2p): the header from the peers' verified window,
-    /// as every read's is, the body from the source within [`SOURCE_FIRST_BUDGET`],
-    /// verified against that header. `None`: no source, no window, or the source did
-    /// not hand over a body that verifies in time; the peers are asked as without one.
-    async fn block_source_first(&self, target_num: u64, top: WindowTop, full_transactions: bool) -> Option<VerifiedBlock> {
-        self.block_source()?;
-        let window = self.anchored_header_window(target_num, top).await.ok()?;
-        let vh = window.first()?;
-        let body = tokio::time::timeout(SOURCE_FIRST_BUDGET, self.sourced_body(&vh.header, vh.hash)).await.ok()??;
-        let block = self.block_with_body(vh, body, full_transactions).ok()?;
-        tracing::debug!(number = vh.header.number, "block body served by the block source");
-        Some(block)
+    /// The verified header of block `target_num`, and its body if the installed source
+    /// hands one over first (the rule: Swarm first, then p2p). The header is the
+    /// peers', from their verified window, fetched once for the source and for the
+    /// peers' own body read after it; the source has [`SOURCE_FIRST_BUDGET`]. An
+    /// error is the window's: without a verified header neither can be asked.
+    async fn header_then_sourced_body(
+        &self,
+        target_num: u64,
+        top: WindowTop,
+    ) -> Result<(crate::el::eth::messages::VerifiedHeader, Option<crate::el::eth::messages::BlockBody>), PoolReadError> {
+        let window = self.anchored_header_window(target_num, top).await?;
+        let vh = window.into_iter().next().ok_or_else(|| PoolReadError::Fatal("empty header window".to_string()))?;
+        let body = tokio::time::timeout(SOURCE_FIRST_BUDGET, self.sourced_body(&vh.header, vh.hash)).await.ok().flatten();
+        Ok((vh, body))
     }
 
-    /// The same for a block's receipts: the body and the receipts from the source,
-    /// within one [`SOURCE_FIRST_BUDGET`] together.
-    async fn receipts_source_first(&self, target_num: u64, top: WindowTop) -> Option<([u8; 32], Vec<VerifiedReceipt>)> {
-        self.block_source()?;
-        let window = self.anchored_header_window(target_num, top).await.ok()?;
-        let vh = window.first()?;
-        let (body, receipts) = tokio::time::timeout(SOURCE_FIRST_BUDGET, async {
-            let body = self.sourced_body(&vh.header, vh.hash).await?;
-            let receipts = self.sourced_receipts(&vh.header, vh.hash, body.transactions.len()).await?;
-            Some((body, receipts))
-        })
-        .await
-        .ok()??;
+    /// The receipts of the block with verified header `vh` and verified `body` from the
+    /// installed source, built as a peer's are, within `budget`.
+    async fn sourced_block_receipts(
+        &self,
+        vh: &crate::el::eth::messages::VerifiedHeader,
+        body: &crate::el::eth::messages::BlockBody,
+        budget: std::time::Duration,
+    ) -> Option<([u8; 32], Vec<VerifiedReceipt>)> {
+        let receipts = tokio::time::timeout(budget, self.sourced_receipts(&vh.header, vh.hash, body.transactions.len())).await.ok()??;
         self.remember_block_number(vh.hash, vh.header.number);
-        let built = build_block_receipts(&vh.header, vh.hash, &body, &receipts).ok()?;
+        let built = build_block_receipts(&vh.header, vh.hash, body, &receipts).ok()?;
         tracing::debug!(number = vh.header.number, "block receipts served by the block source");
-        Some((vh.hash, built))
-    }
-
-    /// A block no peer served with its body, from the installed source: the header
-    /// still from the peers' verified window (a peer that prunes or withholds bodies
-    /// serves headers all the same), the body from the source, verified against it.
-    /// `None` leaves the read failed as the peers left it.
-    async fn rescued_block(&self, target_num: u64, top: WindowTop, full_transactions: bool) -> Option<VerifiedBlock> {
-        self.block_source()?;
-        let window = self.anchored_header_window(target_num, top).await.ok()?;
-        let vh = window.first()?;
-        let body = self.sourced_body(&vh.header, vh.hash).await?;
-        let block = self.block_with_body(vh, body, full_transactions).ok()?;
-        tracing::info!(number = vh.header.number, "block body served by the block source: no peer served it");
-        Some(block)
-    }
-
-    /// The same for a block's receipts: the header from the peers' window, the body
-    /// and the receipts from the source, each verified against that header.
-    async fn rescued_receipts(&self, target_num: u64, top: WindowTop) -> Option<([u8; 32], Vec<VerifiedReceipt>)> {
-        self.block_source()?;
-        let window = self.anchored_header_window(target_num, top).await.ok()?;
-        let vh = window.first()?;
-        let body = self.sourced_body(&vh.header, vh.hash).await?;
-        let receipts = self.sourced_receipts(&vh.header, vh.hash, body.transactions.len()).await?;
-        self.remember_block_number(vh.hash, vh.header.number);
-        let built = build_block_receipts(&vh.header, vh.hash, &body, &receipts).ok()?;
-        tracing::info!(number = vh.header.number, "block receipts served by the block source: no peer served them");
         Some((vh.hash, built))
     }
 
@@ -9111,14 +9082,24 @@ impl ElReader {
         // serve is eth-only (headers + bodies), so this is a superset of what's
         // needed. If eth peers exist but none negotiated snap, this fails closed
         // (Err → -32000), never a false "null". Reputation reuses the snap sinks.
-        // A block source is asked first for the body, of a header the peers' window
-        // verified. Where it has none in time, the peers are asked exactly as
-        // without one, and judged by their own answers.
+        // With a block source, the body is asked of it first: the header window is
+        // fetched once (the peers', as ever), the source gets a short budget, and
+        // where it hands over nothing the peers are asked for the body alone, each
+        // judged by its own answer.
+        let mut known = None;
         if let BlockDepth::Body { full_transactions } = depth {
-            if let Some(block) = self.block_source_first(target_num, top, full_transactions).await {
-                return Ok(Some(block));
+            if self.block_source().is_some() {
+                let (vh, body) = self.header_then_sourced_body(target_num, top).await?;
+                if let Some(body) = body {
+                    tracing::debug!(number = vh.header.number, "block body served by the block source");
+                    return self.block_with_body(&vh, body, full_transactions).map(Some).map_err(|e| match e {
+                        BlockFromError::Undecodable(e) | BlockFromError::Peer(e) => PoolReadError::Fatal(e),
+                    });
+                }
+                known = Some(vh);
             }
         }
+        let known = known.as_ref();
         let peers = self
             .read_peers_for(target_num, top, matches!(depth, BlockDepth::Body { .. }))
             .await?;
@@ -9137,7 +9118,7 @@ impl ElReader {
             &peers,
             block_hedge_delay(span),
             |peer: std::sync::Arc<ManagedPeer>| async move {
-                match self.get_block_from(&peer, target_num, top, depth).await {
+                match self.get_block_from(&peer, target_num, top, depth, known).await {
                     Ok(block) => Ok(BlockAttempt::Block(Box::new(block))),
                     Err(BlockFromError::Undecodable(e)) => Ok(BlockAttempt::Undecodable(e)),
                     Err(BlockFromError::Peer(e)) => Err(e),
@@ -9163,14 +9144,21 @@ impl ElReader {
             // The peer served CORRECT data every peer would serve identically,
             // so this is our rendering failure — the settle credited the peer.
             Ok(BlockAttempt::Undecodable(e)) => Err(PoolReadError::Fatal(e)),
-            // No peer served the block, and each was judged by its own answer. A
-            // block source may still have the body (tip-lag is the retry loop's).
-            Err(PoolReadError::Fatal(e)) => match depth {
-                BlockDepth::Body { full_transactions } => match self.rescued_block(target_num, top, full_transactions).await {
-                    Some(block) => Ok(Some(block)),
-                    None => Err(PoolReadError::Fatal(e)),
-                },
-                BlockDepth::HeaderOnly => Err(PoolReadError::Fatal(e)),
+            // No peer served the body, and each was judged by its own answer: the
+            // block source once more, which may have needed longer than its first
+            // budget (tip-lag is the retry loop's).
+            Err(PoolReadError::Fatal(e)) => match (depth, known) {
+                (BlockDepth::Body { full_transactions }, Some(vh)) => {
+                    let body = tokio::time::timeout(SOURCE_LAST_BUDGET, self.sourced_body(&vh.header, vh.hash)).await.ok().flatten();
+                    match body.and_then(|body| self.block_with_body(vh, body, full_transactions).ok()) {
+                        Some(block) => {
+                            tracing::info!(number = vh.header.number, "block body served by the block source: no peer served it");
+                            Ok(Some(block))
+                        }
+                        None => Err(PoolReadError::Fatal(e)),
+                    }
+                }
+                _ => Err(PoolReadError::Fatal(e)),
             },
             Err(other) => Err(other),
         }
@@ -9192,6 +9180,7 @@ impl ElReader {
         target_num: u64,
         top: WindowTop,
         depth: BlockDepth,
+        known: Option<&crate::el::eth::messages::VerifiedHeader>,
     ) -> Result<VerifiedBlock, BlockFromError> {
         // The contiguous forward window [target .. top]. Anchored at the head or
         // the finalized block it is one request, bounded by the caller's
@@ -9201,9 +9190,16 @@ impl ElReader {
         // deep anchor (el::deep) it is up to 1024 headers (~0.66 MB), and
         // fetch_anchored_window asks the same peer again past a response cap.
         // The common case (latest / a few blocks back) is one small response.
-        let window =
-            fetch_anchored_window(peer, target_num, top).await.map_err(BlockFromError::Peer)?;
-        let vh = &window[0];
+        // `known`: the header was verified already (a block source was asked for the
+        // body first), and only the body is this peer's to serve.
+        let window = match known {
+            Some(_) => Vec::new(),
+            None => fetch_anchored_window(peer, target_num, top).await.map_err(BlockFromError::Peer)?,
+        };
+        let vh = match known {
+            Some(vh) => vh,
+            None => &window[0],
+        };
         let full_transactions = match depth {
             BlockDepth::HeaderOnly => {
                 // The window verified the header (and its hash↔number) against
@@ -11018,10 +11014,19 @@ impl ElReader {
             return Ok(None); // above the head, not final: future/unknown → eth null
         };
         let (top, span) = self.deep_window_top(target_num, top).await?;
-        // The block source first, as for a block's body.
-        if let Some(served) = self.receipts_source_first(target_num, top).await {
-            return Ok(Some(served));
+        // With a block source: the header window once, then the body and the
+        // receipts from the source first, as for a block's body.
+        let mut known = None;
+        if self.block_source().is_some() {
+            let (vh, body) = self.header_then_sourced_body(target_num, top).await?;
+            if let Some(body) = &body {
+                if let Some(served) = self.sourced_block_receipts(&vh, body, SOURCE_FIRST_BUDGET).await {
+                    return Ok(Some(served));
+                }
+            }
+            known = Some((vh, body));
         }
+        let known_header = known.as_ref().map(|(vh, _)| vh);
         let peers = self.read_peers_for(target_num, top, true).await?;
         let coverage: Vec<Coverage> = peers.iter().map(|p| p.coverage()).collect();
         // Hedged like get_block_by_number_inner, on the same span-scaled delay
@@ -11033,7 +11038,7 @@ impl ElReader {
             &peers,
             block_hedge_delay(span),
             |peer: std::sync::Arc<ManagedPeer>| async move {
-                self.block_receipts_from(&peer, target_num, top).await
+                self.block_receipts_from(&peer, target_num, top, known_header).await
             },
             |_: &([u8; 32], Vec<VerifiedReceipt>)| true,
         )
@@ -11052,12 +11057,26 @@ impl ElReader {
             .await;
         match settled {
             Ok(served) => Ok(Some(served)),
-            // No peer served them, and each was judged by its own answer: a block
-            // source may (tip-lag is the caller's retry).
-            Err(PoolReadError::Fatal(e)) => match self.rescued_receipts(target_num, top).await {
-                Some(served) => Ok(Some(served)),
-                None => Err(PoolReadError::Fatal(e)),
-            },
+            // No peer served them, and each was judged by its own answer: the block
+            // source once more, with more time (tip-lag is the caller's retry).
+            Err(PoolReadError::Fatal(e)) => {
+                let Some((vh, body)) = &known else { return Err(PoolReadError::Fatal(e)) };
+                let body = match body {
+                    Some(body) => Some(body.clone()),
+                    None => tokio::time::timeout(SOURCE_LAST_BUDGET, self.sourced_body(&vh.header, vh.hash)).await.ok().flatten(),
+                };
+                let served = match &body {
+                    Some(body) => self.sourced_block_receipts(vh, body, SOURCE_LAST_BUDGET).await,
+                    None => None,
+                };
+                match served {
+                    Some(served) => {
+                        tracing::info!(number = vh.header.number, "block receipts served by the block source: no peer served them");
+                        Ok(Some(served))
+                    }
+                    None => Err(PoolReadError::Fatal(e)),
+                }
+            }
             Err(other) => Err(other),
         }
     }
@@ -11069,9 +11088,17 @@ impl ElReader {
         peer: &ManagedPeer,
         target_num: u64,
         top: WindowTop,
+        known: Option<&crate::el::eth::messages::VerifiedHeader>,
     ) -> Result<([u8; 32], Vec<VerifiedReceipt>), String> {
-        let window = fetch_anchored_window(peer, target_num, top).await?;
-        let vh = &window[0];
+        // `known`: as in `get_block_from`.
+        let window = match known {
+            Some(_) => Vec::new(),
+            None => fetch_anchored_window(peer, target_num, top).await?,
+        };
+        let vh = match known {
+            Some(vh) => vh,
+            None => &window[0],
+        };
         let (bodies, receipt_blocks) = futures::future::join(
             peer.get_block_bodies(&[vh.hash]),
             peer.get_receipts(&[vh.hash]),
