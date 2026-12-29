@@ -748,8 +748,8 @@ impl ExecAnchor {
     pub fn optimistic_head_state(&self) -> Option<HeadState> {
         let mut inner = self.inner.lock().expect("anchor mutex");
         if let Some(served) = served_below_head(&mut inner, unix_now()) {
-            // Its own state, as it was the head: a send is judged at the block it is
-            // read at, by when that block was learned.
+            // Its own state, as it was the head. A send is not judged here but at the
+            // light client's own head (`light_client_head_state`).
             return Some(HeadState { number: served.number, state_root: served.state_root, timestamp: served.timestamp, adopted: served.adopted });
         }
         match inner.optimistic_state_root {
@@ -761,6 +761,39 @@ impl ExecAnchor {
             }),
             _ => None,
         }
+    }
+
+    /// The light client's own optimistic head as a send is judged by (#531),
+    /// whatever block `latest` is served at ([`Self::serve_latest_at`]): the check's
+    /// bound on a head's age was sized for this head, and a block served below it is
+    /// a slot or more older, so a send judged there would mostly go unjudged.
+    pub fn light_client_head_state(&self) -> Option<HeadState> {
+        let inner = self.inner.lock().expect("anchor mutex");
+        match inner.optimistic_state_root {
+            Some(state_root) if inner.optimistic_timestamp > 0 => Some(HeadState {
+                number: inner.optimistic_block_number,
+                state_root,
+                timestamp: inner.optimistic_timestamp,
+                adopted: inner.optimistic_adopted,
+            }),
+            _ => None,
+        }
+    }
+
+    /// The beacon slot of the light client's own optimistic head, whatever block
+    /// `latest` is served at: the upper end of the bracket a read's
+    /// `matchedBeaconSlot` is reported in, since a header walk ends at this head
+    /// ([`Self::optimistic_anchor`]).
+    pub fn light_client_head_slot(&self) -> u64 {
+        self.inner.lock().expect("anchor mutex").optimistic_slot
+    }
+
+    /// How many blocks `latest` is served below the light client's own head now
+    /// ([`Self::serve_latest_at`]); 0 when it is served at that head.
+    pub fn latest_below_head(&self) -> u64 {
+        let mut inner = self.inner.lock().expect("anchor mutex");
+        let head = inner.optimistic_block_number;
+        served_below_head(&mut inner, unix_now()).map_or(0, |served| head.saturating_sub(served.number))
     }
 
     /// The `stateRootMatch` fast-path lookup: is `state_root` a root the beacon
@@ -1006,6 +1039,7 @@ mod tests {
 
         // No pin: the head. And it is the first block served.
         assert_eq!(all(&anchor), at(20));
+        assert_eq!(anchor.latest_below_head(), 0);
         // A pin below what was served does not take `latest` back: the head stays.
         anchor.set_latest_max_age(60);
         anchor.serve_latest_at(pin(18));
@@ -1014,6 +1048,12 @@ mod tests {
         // peers answer for, until the source reaches it.
         feed(&anchor, 21, 22, t0);
         assert_eq!(all(&anchor), at(20));
+        // What follows the chain itself stays at the light client's head: the state a
+        // send is judged at, the upper slot of a read's bracket, and how far below it
+        // `latest` is served.
+        assert_eq!(anchor.light_client_head_state().map(|h| (h.number, h.state_root)), Some((22, [122; 32])));
+        assert_eq!(anchor.light_client_head_slot(), 1_022);
+        assert_eq!(anchor.latest_below_head(), 2);
         anchor.set_latest_max_age(60);
         anchor.serve_latest_at(pin(19));
         assert_eq!(all(&anchor), at(20));

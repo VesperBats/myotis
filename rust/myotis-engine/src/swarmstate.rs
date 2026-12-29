@@ -71,6 +71,17 @@ const FAILURE_KEPT: Duration = Duration::from_secs(1);
 /// The `ready` record is looked for at the current slot and this many before it.
 const READY_BACK: u64 = 8;
 
+/// How long the `ready` record of a slot that was not found is not asked for again: the
+/// slot of the clock and the one before it, whose record may still be written (some
+/// seconds into its slot, or a little late); and an older one, which is found only when
+/// its publisher catches up.
+const READY_MISS_NEW: Duration = Duration::from_secs(4);
+const READY_MISS_OLD: Duration = Duration::from_secs(30);
+
+/// What one lookup of a `ready` record may take: a miss can take the node half a minute,
+/// and its own bound is a minute.
+const READY_LOOKUP: Duration = Duration::from_secs(40);
+
 /// Clock and chain: what the `ready` probe needs to name the current slot.
 #[derive(Debug, Clone, Copy)]
 pub struct Slots {
@@ -110,10 +121,13 @@ enum Miss {
 struct Reach {
     /// The newest `ready` record found.
     ready: Option<Ready>,
-    /// A probe runs now.
-    probing: bool,
-    /// The slot the last probe ran at.
-    probed: Option<u64>,
+    /// The newest slot a `ready` record was found at: no older slot is asked for.
+    at: Option<u64>,
+    /// The slots whose record is being looked for now. Each lookup is its own: one
+    /// that takes long holds back no other slot.
+    flying: HashSet<u64>,
+    /// The slots whose record was not found, and until when each is not asked for again.
+    missed: HashMap<u64, Instant>,
 }
 
 struct Inner<S: RawChunks> {
@@ -278,37 +292,24 @@ impl<S: RawChunks> SwarmState<S> {
     }
 
     /// Whether the dataset is known to hold the version of block `n` with state root
-    /// `root`. When it is not known to, a probe for a newer `ready` record starts, at most
-    /// once a slot, and the answer is no: the read does not wait for it.
+    /// `root`. When it is not known to, the newer `ready` records are looked for beside
+    /// this call ([`Self::look`]), and the answer is no: the read does not wait for them.
     fn reaches(&self, owner: Address, n: u64, root: &B256) -> bool {
-        let slot = self.0.slots.at((self.0.now)());
-        let probe = {
-            let Ok(mut reach) = self.0.reach.lock() else { return false };
+        {
+            let Ok(reach) = self.0.reach.lock() else { return false };
             match &reach.ready {
                 Some(ready) if n < ready.block => return true,
                 Some(ready) if n == ready.block => return ready.state_root == *root,
                 _ => {}
             }
-            // One probe a slot, and one at a time: a miss can take the node half a minute.
-            let due = reach.probed != Some(slot) && !reach.probing;
-            if due {
-                reach.probed = Some(slot);
-                reach.probing = true;
-            }
-            due
-        };
-        if probe {
-            let this = self.clone();
-            tokio::spawn(async move { this.probe(owner, slot, READY_BACK).await });
         }
+        self.look(owner);
         false
     }
 
     /// The newest block the dataset is known to hold, by its `ready` records, as far as
-    /// it is known now; and unless a probe runs, one is started beside this call: for
-    /// the last slots when none is known yet, else for the slot of the clock and the one
-    /// before it (a record is written some seconds into its slot, and a miss can take
-    /// the node half a minute: nothing waits for it). `None` while the catalog names no
+    /// it is known now; the newer records are looked for beside this call
+    /// ([`Self::look`]): nothing waits for them. `None` while the catalog names no
     /// dataset for block `head` or no record was found yet.
     ///
     /// This is what `latest` may be served at (`follow_latest`): the publisher's word for
@@ -316,44 +317,61 @@ impl<S: RawChunks> SwarmState<S> {
     /// itself.
     pub(crate) fn newest(&self, head: u64) -> Option<Ready> {
         let owner = self.place(head, Part::Accounts)?;
-        let slot = self.0.slots.at((self.0.now)());
-        let (known, start) = {
-            let mut reach = self.0.reach.lock().ok()?;
-            let start = !reach.probing;
-            if start {
-                reach.probed = Some(slot);
-                reach.probing = true;
-            }
-            (reach.ready.clone(), start)
-        };
-        if start {
-            let (this, back) = (self.clone(), if known.is_some() { 1 } else { READY_BACK });
-            tokio::spawn(async move { this.probe(owner, slot, back).await });
-        }
-        known
+        self.look(owner);
+        self.0.reach.lock().ok()?.ready.clone()
     }
 
-    /// Looks for the newest `ready` record at `slot` and the `back` slots before it, all
-    /// at once, and notes each one found as it comes.
+    /// Starts a lookup of the `ready` record of every slot that may hold a newer one
+    /// than is known: from the slot after the newest one found (at most [`READY_BACK`]
+    /// before the clock's) up to the clock's, leaving out a slot that is being looked
+    /// for or was missed a moment ago. Each lookup is a task of its own and notes what
+    /// it finds when it ends: a record that is not written yet, whose miss can take the
+    /// node half a minute, holds back neither the slots after it nor an older record
+    /// that appears late.
     /// The record is its publisher's word for how far the dataset reaches, which only
     /// decides whether a read is tried: what a read answers is proved by the read.
-    async fn probe(&self, owner: Address, slot: u64, back: u64) {
-        let mut reads = tokio::task::JoinSet::new();
-        for s in slot.saturating_sub(back)..=slot {
-            let fetch = self.0.fetch.clone();
-            let id = versions::id::ready(self.0.slots.chain, s);
-            reads.spawn(async move { fetch.soc(&owner, &id, true).await });
-        }
-        while let Some(read) = reads.join_next().await {
-            let Ok(Ok(payload)) = read else { continue };
-            let Ok(found) = Ready::decode(&payload) else { continue };
-            let Ok(mut reach) = self.0.reach.lock() else { continue };
-            if reach.ready.as_ref().is_none_or(|r| found.block > r.block) {
-                reach.ready = Some(found);
-            }
-        }
-        if let Ok(mut reach) = self.0.reach.lock() {
-            reach.probing = false;
+    fn look(&self, owner: Address) {
+        let slot = self.0.slots.at((self.0.now)());
+        let now = Instant::now();
+        let due: Vec<u64> = {
+            let Ok(mut reach) = self.0.reach.lock() else { return };
+            let from = reach.at.map_or(0, |at| at.saturating_add(1)).max(slot.saturating_sub(READY_BACK));
+            reach.missed.retain(|s, until| *s >= from && now < *until);
+            let due: Vec<u64> = (from..=slot).filter(|s| !reach.flying.contains(s) && !reach.missed.contains_key(s)).collect();
+            reach.flying.extend(due.iter().copied());
+            due
+        };
+        for s in due {
+            let this = self.clone();
+            tokio::spawn(async move {
+                let id = versions::id::ready(this.0.slots.chain, s);
+                let read = tokio::time::timeout(READY_LOOKUP, this.0.fetch.soc(&owner, &id, true)).await;
+                // A lookup that failed says nothing about the record: asked again soon.
+                let failed = matches!(read, Ok(Err(crate::swarmfetch::FetchError::Failed(_))));
+                let found = match read {
+                    Ok(Ok(payload)) => Ready::decode(&payload).ok(),
+                    _ => None,
+                };
+                let Ok(mut reach) = this.0.reach.lock() else { return };
+                reach.flying.remove(&s);
+                match found {
+                    Some(found) => {
+                        reach.at = Some(reach.at.map_or(s, |at| at.max(s)));
+                        if reach.ready.as_ref().is_none_or(|r| found.block > r.block) {
+                            reach.ready = Some(found);
+                        }
+                    }
+                    None => {
+                        let newest = this.0.slots.at((this.0.now)());
+                        let kept = match () {
+                            () if failed => FAILURE_KEPT,
+                            () if s.saturating_add(1) >= newest => READY_MISS_NEW,
+                            () => READY_MISS_OLD,
+                        };
+                        reach.missed.insert(s, Instant::now() + kept);
+                    }
+                }
+            });
         }
     }
 
@@ -1213,6 +1231,117 @@ mod tests {
         let state = SwarmState::with_clock(Fetcher::new(Arc::clone(&w.store)), Slots::MAINNET, Catalogs::new(source, []), Box::new(|| NOW));
         state.set_on(true);
         state
+    }
+
+    /// A store whose lookups of some addresses never return, and a clock a test moves.
+    struct Stuck {
+        store: Store,
+        never: Mutex<HashSet<[u8; 32]>>,
+    }
+
+    impl RawChunks for Stuck {
+        fn raw(&self, address: [u8; 32], expect_missing: bool) -> impl std::future::Future<Output = Result<Option<Vec<u8>>, myotis_swarm::SwarmError>> + Send {
+            let stuck = self.never.lock().unwrap().contains(&address);
+            let read = self.store.raw(address, expect_missing);
+            async move {
+                if stuck {
+                    std::future::pending::<()>().await;
+                }
+                read.await
+            }
+        }
+    }
+
+    /// A reader of `w`'s dataset over a store that can get stuck, with a clock in `now`.
+    fn stuck_reader(w: &World, now: &Arc<std::sync::atomic::AtomicU64>) -> (SwarmState<Stuck>, Arc<Stuck>) {
+        let stuck = Arc::new(Stuck { store: Store::default(), never: Mutex::default() });
+        *stuck.store.chunks.lock().unwrap() = w.store.chunks.lock().unwrap().clone();
+        let source = reader(w).catalogs().lock().unwrap().clone();
+        let clock = Arc::clone(now);
+        let state = SwarmState::with_clock(Fetcher::new(Arc::clone(&stuck)), Slots::MAINNET, source, Box::new(move || clock.load(Ordering::Relaxed)));
+        state.set_on(true);
+        (state, stuck)
+    }
+
+    fn ready_at(w: &World, block: u64) -> Ready {
+        Ready { block, block_hash: block_hash(block), state_root: w.roots[(block - S) as usize] }
+    }
+
+    fn paused() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread().enable_time().start_paused(true).build().unwrap()
+    }
+
+    #[test]
+    fn a_ready_lookup_that_never_returns_holds_back_no_later_slot() {
+        let w = world(3);
+        let slot = Slots::MAINNET.at(NOW);
+        let now = Arc::new(std::sync::atomic::AtomicU64::new(NOW));
+        let (state, stuck) = stuck_reader(&w, &now);
+        // The world's record names block S + 3 at the clock's slot. The next slot's is
+        // not written yet and its lookup never returns; the one after names S + 3 again
+        // (an empty block is no new version), and a later one S + 2: never taken.
+        let next = myotis_swarm_reader::soc::soc_address(&versions::id::ready(CHAIN, slot + 1), &w.owner).0;
+        stuck.never.lock().unwrap().insert(next);
+        paused().block_on(async {
+            assert_eq!(state.newest(S + 3), None, "nothing waits for the lookups");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(state.newest(S + 3), Some(ready_at(&w, S + 3)));
+            // One slot on: its lookup hangs.
+            now.store(NOW + 12, Ordering::Relaxed);
+            assert_eq!(state.newest(S + 3), Some(ready_at(&w, S + 3)));
+            // Two slots on, a record is there: found although the lookup before it
+            // still runs.
+            let mut later = ready_at(&w, S + 3);
+            later.block = S + 4;
+            stuck.store.add_soc(&w.key, &versions::id::ready(CHAIN, slot + 2), &later.encode().unwrap());
+            now.store(NOW + 24, Ordering::Relaxed);
+            state.newest(S + 3);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(state.newest(S + 3).map(|r| r.block), Some(S + 4));
+            assert!(state.0.reach.lock().unwrap().flying.contains(&(slot + 1)), "the stuck lookup is still its own");
+            // It is given up at its bound, and the slot is behind the newest found: not
+            // asked for again.
+            tokio::time::sleep(READY_LOOKUP).await;
+            state.newest(S + 3);
+            let reach = state.0.reach.lock().unwrap();
+            assert!(reach.flying.is_empty() || reach.flying.iter().all(|s| *s > slot + 2));
+            assert_eq!(reach.at, Some(slot + 2));
+        });
+    }
+
+    #[test]
+    fn a_missed_ready_record_is_asked_for_again_and_a_late_one_is_found() {
+        let w = world(2);
+        let slot = Slots::MAINNET.at(NOW);
+        let now = Arc::new(std::sync::atomic::AtomicU64::new(NOW));
+        let (state, stuck) = stuck_reader(&w, &now);
+        let asked = |s: u64| {
+            let address = myotis_swarm_reader::soc::soc_address(&versions::id::ready(CHAIN, s), &w.owner).0;
+            stuck.store.asked.lock().unwrap().iter().filter(|a| **a == address).count()
+        };
+        paused().block_on(async {
+            state.newest(S + 2);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(state.newest(S + 2).map(|r| r.block), Some(S + 2));
+            // Three slots on, nothing new is written: the two newest slots are asked for
+            // every few seconds, the older one not again for half a minute.
+            now.store(NOW + 36, Ordering::Relaxed);
+            for _ in 0..4 {
+                state.newest(S + 2);
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            assert_eq!(asked(slot + 1), 1, "an older slot is not asked for at every tick");
+            assert!((2..=4).contains(&asked(slot + 3)), "the clock's slot is asked for again: {}", asked(slot + 3));
+            assert_eq!(asked(slot), 1, "no slot at or below the newest record found is asked for again");
+            // The publisher catches up: the older slot's record appears late, and is found.
+            let mut late = ready_at(&w, S + 2);
+            late.block = S + 3;
+            stuck.store.add_soc(&w.key, &versions::id::ready(CHAIN, slot + 1), &late.encode().unwrap());
+            tokio::time::sleep(READY_MISS_OLD).await;
+            state.newest(S + 2);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(state.newest(S + 2).map(|r| r.block), Some(S + 3));
+        });
     }
 
     /// Reads until the background probe has found the `ready` record (the first read never
