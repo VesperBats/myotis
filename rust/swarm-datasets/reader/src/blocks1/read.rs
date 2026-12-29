@@ -423,11 +423,10 @@ impl Trusted {
         let (lo, hi) = (headers[0].0.number, last.number);
         let top = self.finalized.0;
         while self.verified.len() > self.limit {
-            let above = self
-                .verified
-                .range(hi + 1..top)
-                .next_back()
-                .map(|(k, _)| *k);
+            // A range whose start is past its end would panic: none then.
+            let above = (hi < top)
+                .then(|| self.verified.range(hi + 1..top).next_back().map(|(k, _)| *k))
+                .flatten();
             let k = match above {
                 Some(k) => k,
                 None => match self.verified.range(..lo).next().map(|(k, _)| *k) {

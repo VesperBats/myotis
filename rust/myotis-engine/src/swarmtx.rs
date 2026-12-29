@@ -46,8 +46,10 @@ const UNIT_SECS: u64 = 64 * 12;
 /// Units the guess stays behind the clock: a unit is written once it is finalized.
 const HEAD_LAG_UNITS: u64 = 2;
 
-/// The longest pages file read for one bucket.
-const MAX_PAGES: u64 = 16 << 20;
+/// The longest pages file read for one bucket: 256 pages, tens of thousands of
+/// records, where an honest bucket that does not fit a chunk has a few pages. The
+/// publisher's word names the size, and a file of one repeated chunk costs it nothing.
+const MAX_PAGES: u64 = 1 << 20;
 
 /// Slice descriptors remembered. They never change.
 const REMEMBERED: usize = 1024;
@@ -88,6 +90,8 @@ pub struct SwarmTx<S: RawChunks> {
     permits: Arc<tokio::sync::Semaphore>,
     /// The owners whose index a search beside the lookups is running for.
     refreshing: Arc<Mutex<std::collections::HashSet<Address>>>,
+    /// What lets one pages file be read at a time.
+    paged: Arc<tokio::sync::Semaphore>,
 }
 
 impl<S: RawChunks> SwarmTx<S> {
@@ -97,11 +101,11 @@ impl<S: RawChunks> SwarmTx<S> {
     }
 
     pub(crate) fn new(state: SwarmState<S>) -> Self {
-        SwarmTx { state, indexes: Arc::default(), descriptors: Arc::default(), permits: Arc::new(tokio::sync::Semaphore::new(AT_ONCE)), refreshing: Arc::default() }
+        SwarmTx { state, indexes: Arc::default(), descriptors: Arc::default(), permits: Arc::new(tokio::sync::Semaphore::new(AT_ONCE)), refreshing: Arc::default(), paged: Arc::new(tokio::sync::Semaphore::new(1)) }
     }
 
     fn handle(&self) -> Self {
-        SwarmTx { state: self.state.clone(), indexes: Arc::clone(&self.indexes), descriptors: Arc::clone(&self.descriptors), permits: Arc::clone(&self.permits), refreshing: Arc::clone(&self.refreshing) }
+        SwarmTx { state: self.state.clone(), indexes: Arc::clone(&self.indexes), descriptors: Arc::clone(&self.descriptors), permits: Arc::clone(&self.permits), refreshing: Arc::clone(&self.refreshing), paged: Arc::clone(&self.paged) }
     }
 
     /// Head record `n` of `owner`'s index, checked against its origin. `Ok(None)`: no
@@ -133,9 +137,9 @@ impl<S: RawChunks> SwarmTx<S> {
         let (mut step, mut back, mut hit) = (1u64, 1u64, false);
         loop {
             let n = match index.missing {
-                Some(missing) if missing <= index.head.0 + 1 => return true,
-                Some(missing) if hit => index.head.0 + (missing - index.head.0) / 2,
-                Some(missing) => missing.saturating_sub(back).max(index.head.0 + 1),
+                Some(missing) if missing <= index.head.0.saturating_add(1) => return true,
+                Some(missing) if hit => index.head.0.saturating_add(missing.saturating_sub(index.head.0) / 2),
+                Some(missing) => missing.saturating_sub(back).max(index.head.0.saturating_add(1)),
                 None if !index.started => {
                     let guess = (self.state.now().saturating_sub(index.origin.last_block_timestamp) / UNIT_SECS).saturating_sub(HEAD_LAG_UNITS);
                     if guess <= index.head.0 {
@@ -265,6 +269,9 @@ impl<S: RawChunks> SwarmTx<S> {
                 if max > MAX_PAGES {
                     return None;
                 }
+                // One pages file at a time, whatever lookups and slices run: each is
+                // held whole, and checked whole, before a candidate comes of it.
+                let _one = tokio::time::timeout_at(deadline, self.paged.acquire()).await.ok()?.ok()?;
                 let file = self.state.fetcher().file(&pages_ref, max, deadline).await.ok()?;
                 paged_candidates(&slice, count, pages, &pages_ref, &file, &hash).ok()
             }

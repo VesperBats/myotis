@@ -50,6 +50,11 @@ const MISS_KEPT: Duration = Duration::from_secs(10);
 /// asks again.
 const KEPT: usize = 8;
 
+/// The most bytes of files that are kept after their reads ended, whatever their number:
+/// a file is its publisher's until the reader has checked it, and may be as large as
+/// [`MAX_FILE`].
+const KEPT_BYTES: usize = 32 << 20;
+
 /// Reads that run at once. A read goes on when its reader stops waiting (after 3
 /// seconds, for the peers), and takes up to 16 of the node's lookups at a time
 /// (`swarmfetch`): unbounded, the abandoned ones of a slow node pile up beside the new
@@ -126,6 +131,18 @@ impl<S: RawChunks> SwarmBlocks<S> {
                             .map(|(_, _, key)| key);
                         match oldest {
                             Some(oldest) => reads.remove(&oldest),
+                            None => break,
+                        };
+                    }
+                    // And no more bytes kept than the bound: the file whose read ended
+                    // longest ago goes first.
+                    loop {
+                        let ended: Vec<_> = reads.iter().filter_map(|(key, read)| read.ended().and_then(|(file, at)| file.map(|f| (at, f.len(), *key)))).collect();
+                        if ended.iter().map(|(_, len, _)| *len).sum::<usize>() <= KEPT_BYTES {
+                            break;
+                        }
+                        match ended.iter().min_by_key(|(at, _, _)| *at) {
+                            Some((_, _, oldest)) => reads.remove(oldest),
                             None => break,
                         };
                     }

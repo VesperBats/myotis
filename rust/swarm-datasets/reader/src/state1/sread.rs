@@ -29,7 +29,7 @@ use super::storage::{
 };
 use super::trie::{Node, NodeRef, nibbles, subtree_rlp};
 use crate::alloy_primitives::{B256, U256, keccak256};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 
 /// A large contract's records do not fit together: its bucket or path record fails a check
 /// at the bits the companion gives, or the two do not rebuild its storage root. The
@@ -211,6 +211,10 @@ impl Below {
     /// The depth of the child on the key's way, if the split's mask names it.
     pub(super) fn next(&mut self, k: &[u8; 64], mask: u16) -> Option<usize> {
         let depth = self.depth;
+        // A key has 64 nibbles: a split served past them names no child.
+        if depth == 0 || depth > k.len() {
+            return None;
+        }
         let child = if self.at_bucket && self.cut == Cut::Mainnet {
             k[5] & 1
         } else {
@@ -512,6 +516,7 @@ impl Base {
         );
         match rec.body {
             SBody::Slots(slots) => {
+                ensure!(!slots.is_empty(), "state1: a storage node record without a slot");
                 // Below an extension the node is a branch: the keys part at the path.
                 ensure!(
                     !below_extension
@@ -520,7 +525,7 @@ impl Base {
                     "state1: an extension to a storage node that is not a branch"
                 );
                 let node = subtree_rlp(&leaves(&slots)?, path.len())?;
-                let node = node.expect("a node record holds a slot");
+                let node = node.context("state1: a storage node record's slots build no node")?;
                 ensure!(
                     node.len() >= 32 && keccak256(&node) == expect,
                     "state1: storage node record's slots do not rebuild the node its parent \

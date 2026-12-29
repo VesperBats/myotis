@@ -357,10 +357,17 @@ impl SwarmNode {
     /// Stops the node: shuts its runtime down, which ends every task ant spawned (its swarm
     /// loop, listener and connections), waiting up to `timeout` for them. Blocking: call it
     /// from a thread that may block (not from inside an async task).
+    ///
+    /// Called from inside an async task all the same, it does not wait (a runtime must
+    /// not be dropped blocking there, which would panic): it stops as [`Self::stop`] does.
     pub fn shutdown(self, timeout: Duration) {
         let rt = self.runtime.lock().ok().and_then(|mut r| r.take());
         if let Some(rt) = rt {
-            rt.shutdown_timeout(timeout);
+            if tokio::runtime::Handle::try_current().is_ok() {
+                rt.shutdown_background();
+            } else {
+                rt.shutdown_timeout(timeout);
+            }
         }
     }
 

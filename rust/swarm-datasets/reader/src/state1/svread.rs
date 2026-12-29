@@ -577,6 +577,12 @@ impl OpenVersion {
         match rep {
             Rep::Slots(slots) => Ok(slots.get(sk).copied().unwrap_or_default()),
             Rep::Nodes(sources) => {
+                // The decoders read as many top nodes as the bucket spreads over;
+                // checked here before one is taken out by its index.
+                ensure!(
+                    !sources.is_empty() && sources.iter().all(|(_, tops)| mine < tops.len()),
+                    "state1: a storage bucket without the top node of its key"
+                );
                 let cands: Vec<(Src, Held)> = sources
                     .into_iter()
                     .map(|(src, mut tops)| (src, tops.swap_remove(mine)))
