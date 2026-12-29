@@ -98,7 +98,8 @@ public interface MyotisEngine {
      *
      * <p>Anything else is refused whole with the permanent {@code {"error","code":-32602}}, and
      * what was set before stays: an unknown key, a value that is not a boolean, a key given
-     * twice, a dataset turned on in a build without the Swarm reader (mobile). Default: refused,
+     * twice, a dataset turned on in a build without the Swarm reader (iOS; the desktop and
+     * Android builds ship it). Default: refused,
      * this engine reads nothing from Swarm.
      */
     default String setSwarmSettingsJson(String settingsJson) {

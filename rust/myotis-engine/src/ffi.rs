@@ -616,8 +616,8 @@ pub fn set_address_history_config_json(config_json: String) -> String {
 /// Which datasets the engine reads from Swarm before the peers, engine-wide:
 /// `{"state": bool, "lightClient": bool, "blocks": bool, "transactions": bool}`, each
 /// `false` when left out, applied whole. `{}`, or the permanent
-/// `{"error","code":-32602}` (an unknown key, a value that is not a boolean, a dataset
-/// turned on in a build without the Swarm reader). Mainnet only: on another chain a
+/// `{"error","code":-32602}` (an unknown key, a value that is not a boolean, a key
+/// given twice, a dataset turned on in a build without the Swarm reader or on iOS). Mainnet only: on another chain a
 /// dataset that is on reads nothing from Swarm. ABI >= 65.
 #[uniffi::export]
 pub fn set_swarm_settings_json(settings_json: String) -> String {

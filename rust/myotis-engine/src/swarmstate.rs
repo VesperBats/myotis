@@ -751,6 +751,10 @@ fn values(account: Option<Account>) -> AccountValues {
 }
 
 impl<S: RawChunks> StateSource for SwarmState<S> {
+    fn on(&self) -> bool {
+        self.0.on.load(Ordering::Relaxed)
+    }
+
     fn account(&self, state_root: [u8; 32], block: u64, address: [u8; 20]) -> Answer<AccountValues> {
         let this = self.clone();
         Box::pin(async move { Some(values(this.account_at(B256::from(state_root), block, keccak256(address)).await?)) })
@@ -873,9 +877,14 @@ pub fn install(
         let running = || alive.upgrade().is_some_and(|reader| !reader.is_stopping());
         while running() {
             // The settings as they are now: a host may change them while the chain runs.
-            let settings = crate::swarmsettings::get();
-            crate::swarmnode::set_wanted(crate::swarmnode::Reader::State, settings.any());
-            if settings.any() && !crate::swarmnode::tor_on() {
+            // Under the settings' lock, as `set_json` writes it: of a change by the
+            // host and this tick, the later one's answer stands.
+            let mut wanted = false;
+            crate::swarmsettings::with(|settings| {
+                wanted = settings.any();
+                crate::swarmnode::set_wanted(crate::swarmnode::Reader::State, wanted);
+            });
+            if wanted && !crate::swarmnode::tor_on() {
                 state.keep(dir.as_deref(), &running).await;
             }
             tokio::time::sleep(KEEPER_TICK).await;
@@ -919,6 +928,14 @@ impl SwarmState<EngineNode> {
             // The chain was paused while the node started: no node outlives it.
             if !running() {
                 crate::swarmnode::stop();
+            } else {
+                // The host turned every dataset off while it started: the readers no
+                // longer want it (under the settings' lock, as the keeper's tick).
+                crate::swarmsettings::with(|settings| {
+                    if !settings.any() {
+                        crate::swarmnode::set_wanted(crate::swarmnode::Reader::State, false);
+                    }
+                });
             }
             return;
         }

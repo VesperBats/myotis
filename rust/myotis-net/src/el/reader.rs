@@ -6684,7 +6684,7 @@ impl ElReader {
     /// does not route through it), an anchor that does not follow the network, or a head
     /// too old to be the latest data.
     fn source_point(&self, anchor: ReadAnchor) -> Option<(&Arc<dyn crate::el::statesource::StateSource>, SourcePoint)> {
-        let source = self.state_source.get()?;
+        let source = self.state_source.get().filter(|source| source.on())?;
         #[cfg(feature = "tor")]
         if crate::el::tor::is_enabled() {
             return None;
@@ -6815,7 +6815,7 @@ impl ElReader {
         if account.verify_method != Some(crate::el::statesource::VERIFY_SWARM_STATE) {
             return None;
         }
-        let source = self.state_source.get()?;
+        let source = self.state_source.get().filter(|source| source.on())?;
         #[cfg(feature = "tor")]
         if crate::el::tor::is_enabled() {
             return None;

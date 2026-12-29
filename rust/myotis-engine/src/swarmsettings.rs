@@ -54,13 +54,15 @@ pub fn with(apply: impl FnOnce(Settings)) {
 }
 
 /// The settings in force.
+#[cfg_attr(not(any(feature = "swarm", test)), allow(dead_code))]
 pub fn get() -> Settings {
     SETTINGS.lock().map(|s| *s).unwrap_or_default()
 }
 
-/// Whether this build links the readers.
+/// Whether this build reads from Swarm: the readers are linked, and it is not an iOS
+/// build (the reader ships on desktop and Android, whatever features an iOS build has).
 const fn reader_linked() -> bool {
-    cfg!(feature = "swarm")
+    cfg!(feature = "swarm") && !cfg!(target_os = "ios")
 }
 
 /// An object of booleans whose keys are all distinct, in the order given.
@@ -133,6 +135,12 @@ pub fn set_json(json: &str) -> String {
 mod tests {
     use super::*;
 
+    /// Stores `settings` as [`set_json`] does, without what follows from a change for
+    /// the engine's one Swarm node: other tests of this binary start and stop it.
+    fn store(settings: Settings) {
+        *SETTINGS.lock().unwrap() = settings;
+    }
+
     #[test]
     fn settings_are_applied_whole_or_refused() {
         let all = Settings { state: true, light_client: true, blocks: true, transactions: true };
@@ -173,13 +181,13 @@ mod tests {
         let state = SwarmState::new(Fetcher::new(Arc::new(Store::default())), Slots::MAINNET, Catalogs::new(source, []));
         let (blocks, tx, lc) = (crate::swarmblocks::SwarmBlocks::new(state.clone()), crate::swarmtx::SwarmTx::new(state.clone()), crate::swarmlc::SwarmLc(state));
         let on = || (blocks.on(), tx.on(), lc.on());
-        assert_eq!(set_json("{}"), "{}");
+        store(Settings::default());
         assert_eq!(on(), (false, false, false));
-        assert_eq!(set_json(r#"{"blocks": true, "lightClient": true}"#), "{}");
+        store(parse(r#"{"blocks": true, "lightClient": true}"#).unwrap());
         assert_eq!(on(), (true, false, true));
-        assert_eq!(set_json(r#"{"transactions": true}"#), "{}");
+        store(parse(r#"{"transactions": true}"#).unwrap());
         assert_eq!(on(), (false, true, false), "applied whole: what is left out is off");
-        assert_eq!(set_json("{}"), "{}");
+        store(Settings::default());
     }
 
     #[cfg(not(feature = "swarm"))]
