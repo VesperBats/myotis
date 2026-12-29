@@ -527,7 +527,7 @@ impl<S: RawChunks> SwarmState<S> {
         }
         // A node in its first seconds, or with a peer or two, misses records that exist:
         // not asked. (The probe above runs all the same: its miss costs nothing.)
-        if self.0.fetch.peers().is_some_and(|peers| peers < 4) {
+        if self.0.fetch.peers().is_some_and(|peers| peers < crate::swarmsettings::READY_PEERS) {
             return None;
         }
         // A read that came out is the same for good: the root names the state.

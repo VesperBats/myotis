@@ -490,7 +490,11 @@ uniffi::setup_scaffolding!();
 ///      switches of the builds before it (`MYOTIS_SWARM_STATE`, `_LC`, `_BLOCKS`,
 ///      `_TX`), which are no longer read. All off until a host sets it. An additive
 ///      function, bumped so a host that sets it is never paired with an engine that
-///      lacks it. The Java and Go engines refuse it.
+///      lacks it. The Java and Go engines refuse it. The status JSON gained `swarm`:
+///      which datasets the chain reads from Swarm first and how the Swarm node is
+///      (`off`, `tor`, `starting`, `ready`, its peers), or null on a chain or in a build that
+///      reads nothing from Swarm. `RustChainHandle` reads the key into
+///      `StatusSnapshot.swarm`.
 pub const ABI_VERSION: i32 = 65;
 
 // Keep the workspace edge alive so `cargo build -p myotis-engine` type-checks the

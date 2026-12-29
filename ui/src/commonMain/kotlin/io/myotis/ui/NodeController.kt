@@ -804,6 +804,11 @@ data class NodeSnapshot(
     // there is none) — the engine's text (the API's StatusSnapshot.dnsDiscoveryWarning).
     // Engine-wide, never a reason to stop: Status shows it as a note. null = none.
     val dnsDiscoveryWarning: String? = null,
+    // What this chain reads from Swarm before its peers and how the engine's Swarm node
+    // is, as the Status row shows it ([swarmLabel], from the API's StatusSnapshot.swarm).
+    // null = nothing can be read from Swarm here (another chain than mainnet, a build
+    // without the Swarm reader): no row.
+    val swarm: String? = null,
 )
 
 /** One network's data usage, as the hosts map it from the engine API's `DataUsage`. */

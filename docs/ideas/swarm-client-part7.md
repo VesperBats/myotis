@@ -1,8 +1,8 @@
 # The Swarm client, part 7: the API
 
-Status: 2026-12-29. Built: the settings (PR 1 below). Not built: the status field
-(PR 2), the source on results (PR 3), the 60-second rule with the single `latest`
-(PR 4). Part of [swarm-client-plan.md](swarm-client-plan.md).
+Status: 2026-12-29. Built: the settings (PR 1 below) and the status field (PR 2).
+Not built: a control in the apps, the source on results (PR 3), the 60-second rule
+with the single `latest` (PR 4). Part of [swarm-client-plan.md](swarm-client-plan.md).
 
 ## The settings (PR 1)
 
@@ -57,6 +57,40 @@ data" says; the status field of PR 2 will say so per chain.
 
 Not yet: a control in the desktop, Android and iOS apps (with the status field, PR 2;
 iOS links no Swarm reader and will refuse a dataset turned on), and the Node addon.
+
+## The status (PR 2)
+
+A chain's status says what it reads from Swarm before its peers and how the engine's
+Swarm node is. In the engine's status JSON:
+
+```json
+"swarm": {"state": true, "lightClient": true, "blocks": true, "transactions": false,
+          "node": "ready", "peers": 24}
+```
+
+`null` where nothing can be read from Swarm on that chain: any chain but Ethereum
+mainnet, a build without the Swarm reader, and (absent) the Java and Go engines.
+`node` is the Swarm-mainnet node as the dataset readers see it: `off` (every dataset
+is off, or none runs: not started yet, the chain is paused, or it did not start),
+`tor` (Tor routing is on), `starting` (it runs and has fewer than the 4 peers the
+readers ask it from) or `ready`. A node that runs for the address history alone, or
+for a local Swarm network, is not the readers' and reads as `off`. While it is not ready every read goes to the peers, which is what a host
+should say rather than "reading from Swarm".
+
+It says where reads are tried first, not what an answer rested on: that is the source
+on results (PR 3).
+
+| Layer | Name |
+|---|---|
+| Rust engine | `swarmsettings::status(network)`, key `swarm` of `status_json` |
+| Contract | `StatusSnapshot.swarm()`, a `SwarmStatus` record or null |
+| Rust wrapper | `RustChainHandle` (`swarmOf`); Java and Go engines: null |
+| JSON-RPC, daemon | `myotis_status` and the daemon's `status` carry the same object |
+| Apps | Status screen row "Swarm" on desktop and Android (`swarmLabel`), e.g. "state, blocks first; node ready, 24 peers" |
+
+Same ABI 65 as the settings (neither is in a release). Not yet: the row on iOS (its
+engine links no reader and reports null), and a control to change the settings from
+the apps (PR 3 of the apps, with the persisted choice).
 
 ## Decisions made here, for the owner
 

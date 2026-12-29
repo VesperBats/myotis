@@ -543,7 +543,10 @@ bool myotis_address_history_supported(void);
  * {"error","code":-32602} (an unknown key, a value that is not a boolean, a key given
  * twice, a dataset turned on in a build without the Swarm reader). All off until set.
  * The datasets are Ethereum mainnet's: on another chain a dataset that is on reads
- * nothing from Swarm. The returned string is freed with myotis_string_free. */
+ * nothing from Swarm. The returned string is freed with myotis_string_free.
+ * The status JSON gained "swarm": {"state","lightClient","blocks","transactions"
+ * (booleans), "node": "off"|"tor"|"starting"|"ready", "peers": N} for a chain that can read
+ * from Swarm, else null. */
 char *myotis_set_swarm_settings_json(const char *settings_json);
 
 /* v28: the read-fetch shadow-cache counters (docs/how-it-works/read-stats.md): how much of

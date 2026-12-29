@@ -968,6 +968,7 @@ class DesktopNodeController(
             networkMetering = s.networkMetering().name,
             checkpointAlarm = s.checkpointAlarm(),
             dnsDiscoveryWarning = s.dnsDiscoveryWarning(),
+            swarm = s.swarm()?.let { io.myotis.ui.swarmLabel(it.state(), it.lightClient(), it.blocks(), it.transactions(), it.node(), it.peers()) },
         )
     }
 

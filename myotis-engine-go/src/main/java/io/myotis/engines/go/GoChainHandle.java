@@ -601,7 +601,8 @@ final class GoChainHandle implements ChainHandle, NodeStatusReads, io.myotis.api
                 s.dataUsage(),
                 s.networkMetering(),
                 null,  // no checkpoint table on this engine
-                null); // nor a host TXT lookup: the Go walk has no port yet
+                null,  // nor a host TXT lookup: the Go walk has no port yet
+                null); // swarm: this engine reads nothing from Swarm
     }
 
     /** A verified read can be served NOW on this engine: SYNCED, a published

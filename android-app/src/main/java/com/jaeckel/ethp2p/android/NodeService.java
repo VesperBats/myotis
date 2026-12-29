@@ -2147,7 +2147,10 @@ public final class NodeService extends Service {
             String checkpointAlarm,
             // Why EIP-1459 DNS discovery cannot run (the resolver answers no TXT),
             // or null; engine-wide. Never a reason to stop.
-            String dnsDiscoveryWarning) {}
+            String dnsDiscoveryWarning,
+            // What is read from Swarm before the peers and how the Swarm node is, or
+            // null where nothing can be read from Swarm.
+            io.myotis.api.SwarmStatus swarm) {}
 
     /** Result of a get-account query. Mirrors the JVM daemon's JSON response shape. */
     public record AccountQueryResult(
@@ -3093,7 +3096,7 @@ public final class NodeService extends Service {
                     s.peerBodyRequests(), s.peerBodyRequestsServed(),
                     s.lcHunting(), s.elHunting(), s.rpcPort(), s.rpcServing(), s.wsBoundPeriods(),
                     s.upgradeAdvisory(), s.dataUsage(), s.networkMetering(), s.checkpointAlarm(),
-                    s.dnsDiscoveryWarning());
+                    s.dnsDiscoveryWarning(), s.swarm());
         }
         return new Snapshot(true, lifecycle, chainStartMs,
                 s.discoveredPeers(), s.connectedPeers(), s.readyPeers(),
@@ -3111,7 +3114,7 @@ public final class NodeService extends Service {
                 s.peerBodyRequests(), s.peerBodyRequestsServed(),
                 s.lcHunting(), s.elHunting(), s.rpcPort(), s.rpcServing(), s.wsBoundPeriods(),
                 s.upgradeAdvisory(), s.dataUsage(), s.networkMetering(), s.checkpointAlarm(),
-                s.dnsDiscoveryWarning());
+                s.dnsDiscoveryWarning(), s.swarm());
     }
 
     // ---- Failure forensics (see ProcessHealthDiag) ----

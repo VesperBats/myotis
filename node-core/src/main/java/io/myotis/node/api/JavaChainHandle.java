@@ -215,7 +215,8 @@ public final class JavaChainHandle implements ChainHandle, NodeStatusReads {
                 stack.dataUsage(false),
                 io.myotis.engines.common.DataUsageLedger.metering(),
                 null,   // checkpointAlarm: no checkpoint table on this engine
-                stack.dnsDiscoveryWarning());
+                stack.dnsDiscoveryWarning(),
+                null);  // swarm: this engine reads nothing from Swarm
     }
 
     /** The fork watches' current advisory as the API shape — the EL and CL detectors'

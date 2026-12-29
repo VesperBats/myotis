@@ -203,6 +203,8 @@ public class CommandHandler {
                         : "\"" + escapeJson(s.checkpointAlarm()) + "\"")
                 + ",\"dnsDiscovery\":" + (s.dnsDiscoveryWarning() == null ? "null"
                         : "\"" + escapeJson(s.dnsDiscoveryWarning()) + "\"")
+                // What is read from Swarm first and how its node is, or null.
+                + ",\"swarm\":" + swarmJson(s.swarm())
                 + ",\"upgradeAdvisory\":" + buildUpgradeAdvisoryJson(s.upgradeAdvisory()) + "}";
     }
 
@@ -377,6 +379,14 @@ public class CommandHandler {
                 + ",\"todayBytesOut\":" + u.todayBytesOut()
                 + ",\"todayMeteredBytesIn\":" + u.todayMeteredBytesIn()
                 + ",\"todayMeteredBytesOut\":" + u.todayMeteredBytesOut() + "}";
+    }
+
+    /** The status's {@code swarm} value, in the engine's own shape. */
+    static String swarmJson(io.myotis.api.SwarmStatus w) {
+        if (w == null) return "null";
+        return "{\"state\":" + w.state() + ",\"lightClient\":" + w.lightClient()
+                + ",\"blocks\":" + w.blocks() + ",\"transactions\":" + w.transactions()
+                + ",\"node\":\"" + escapeJson(w.node()) + "\",\"peers\":" + w.peers() + "}";
     }
 
     /**

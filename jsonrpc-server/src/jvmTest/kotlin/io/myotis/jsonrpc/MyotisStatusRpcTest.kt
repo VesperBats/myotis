@@ -85,6 +85,7 @@ class MyotisStatusRpcTest {
         /* networkMetering */ NetworkMetering.METERED,
         /* checkpointAlarm */ "checkpoint table alarm: \"x\"",
         /* dnsDiscoveryWarning */ "the DNS resolver answers no TXT query",
+        /* swarm */ io.myotis.api.SwarmStatus(true, false, true, false, "starting", 2),
     )
 
     private fun beaconStatus(
@@ -127,7 +128,8 @@ class MyotisStatusRpcTest {
                 """"clBytesOut":4,"day":"2026-10-20","todayBytesIn":400,"todayBytesOut":60,""" +
                 """"todayMeteredBytesIn":100,"todayMeteredBytesOut":9},"networkMetering":"METERED",""" +
                 """"checkpointAlarm":"checkpoint table alarm: \"x\"",""" +
-                """"dnsDiscovery":"the DNS resolver answers no TXT query"}""",
+                """"dnsDiscovery":"the DNS resolver answers no TXT query",""" +
+                """"swarm":{"state":true,"lightClient":false,"blocks":true,"transactions":false,"node":"starting","peers":2}}""",
             encode(StatusJson.status(statusSnapshot(), 42L)),
         )
     }

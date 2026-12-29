@@ -449,6 +449,7 @@ private fun NodeService.Snapshot.toModel(): NodeSnapshot = NodeSnapshot(
     networkMetering = networkMetering().name,
     checkpointAlarm = checkpointAlarm(),
     dnsDiscoveryWarning = dnsDiscoveryWarning(),
+    swarm = swarm()?.let { io.myotis.ui.swarmLabel(it.state(), it.lightClient(), it.blocks(), it.transactions(), it.node(), it.peers()) },
 )
 
 /** The API's [io.myotis.api.DataUsage] as the Status rows' [DataUsageRow]. */

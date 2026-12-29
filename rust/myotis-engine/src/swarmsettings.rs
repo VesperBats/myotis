@@ -59,9 +59,69 @@ pub fn get() -> Settings {
     SETTINGS.lock().map(|s| *s).unwrap_or_default()
 }
 
+/// The status's `swarm` value for a chain of network `network` (the engine's canonical
+/// name): `null` where nothing can be read from Swarm on that chain by this build (no
+/// reader linked, or a chain without datasets), else which datasets are on and how the
+/// node is:
+///
+/// ```json
+/// {"state": true, "lightClient": true, "blocks": true, "transactions": false,
+///  "node": "ready", "peers": 24}
+/// ```
+///
+/// `node` is the Swarm-mainnet node as the dataset readers see it: `"off"` (every
+/// dataset is off, so they want none; or none runs yet, the chain is paused, or it did
+/// not start), `"tor"` (Tor routing is on, under which nothing is read from Swarm),
+/// `"starting"` (it runs and has too few peers to be asked yet) or `"ready"`. `peers`:
+/// its connected peers, 0 unless it is starting or ready. While it is not ready, every
+/// read goes to the peers. A node that runs for the address history alone, or for a
+/// local Swarm network, is not the readers': `"off"`.
+pub fn status(network: &str) -> serde_json::Value {
+    if !reader_linked() || network != "mainnet" {
+        return serde_json::Value::Null;
+    }
+    let settings = get();
+    let peers = if settings.any() { node_peers() } else { None };
+    let node = match peers {
+        None if settings.any() && crate::swarmnode::tor_on() => "tor",
+        None => "off",
+        Some(peers) if peers < READY_PEERS => "starting",
+        Some(_) => "ready",
+    };
+    serde_json::json!({
+        "state": settings.state,
+        "lightClient": settings.light_client,
+        "blocks": settings.blocks,
+        "transactions": settings.transactions,
+        "node": node,
+        "peers": peers.unwrap_or(0),
+    })
+}
+
+/// The peers a node needs before the readers ask it (`swarmcatalog`, `swarmstate`,
+/// `swarmlc`, `swarmblocks`, `swarmtx`: a node in its first seconds misses records that
+/// exist). The one number for all of them and for the status.
+pub const READY_PEERS: u32 = 4;
+
+/// The connected peers of the Swarm-mainnet node that runs, if one does: the node the
+/// dataset readers read through (a local network holds none of the datasets).
+fn node_peers() -> Option<u32> {
+    #[cfg(feature = "swarm")]
+    {
+        match crate::swarmnode::current() {
+            Some((crate::swarmnode::Network::Mainnet, node)) => Some(node.connected_peers()),
+            _ => None,
+        }
+    }
+    #[cfg(not(feature = "swarm"))]
+    {
+        None
+    }
+}
+
 /// Whether this build reads from Swarm: the readers are linked, and it is not an iOS
 /// build (the reader ships on desktop and Android, whatever features an iOS build has).
-const fn reader_linked() -> bool {
+pub(crate) const fn reader_linked() -> bool {
     cfg!(feature = "swarm") && !cfg!(target_os = "ios")
 }
 
@@ -163,6 +223,26 @@ mod tests {
         assert!(answer.contains("-32602") && answer.contains("nope"), "{answer}");
         assert_eq!(get(), before);
         readers_follow_the_settings();
+        // The status: nothing for a chain without datasets or a build without the
+        // reader; else the settings and the node (none runs in a test).
+        assert!(status("gnosis").is_null() && status("sepolia").is_null());
+        if reader_linked() {
+            store(Settings { state: true, ..Settings::default() });
+            let status = status("mainnet");
+            for (key, on) in [("state", true), ("lightClient", false), ("blocks", false), ("transactions", false)] {
+                assert_eq!(status[key], on, "{key}");
+            }
+            // The node is the process's, and other tests start and stop it: whatever
+            // it is now, it is one of the three and has a peer count.
+            assert!(["off", "tor", "starting", "ready"].contains(&status["node"].as_str().unwrap()));
+            assert!(status["peers"].is_u64());
+            // With every dataset off the readers want no node, whatever runs.
+            store(Settings::default());
+            let off = super::status("mainnet");
+            assert_eq!((off["node"].as_str(), off["peers"].as_u64()), (Some("off"), Some(0)));
+        } else {
+            assert!(status("mainnet").is_null());
+        }
     }
 
     /// Each reader is asked only while its dataset is on, from the call that changed the

@@ -48,7 +48,7 @@ impl<S: RawChunks> SwarmLc<S> {
         };
         let fetch = self.0.fetcher();
         // A node in its first seconds misses records that exist: not asked.
-        if fetch.peers().is_some_and(|peers| peers < 4) {
+        if fetch.peers().is_some_and(|peers| peers < crate::swarmsettings::READY_PEERS) {
             return None;
         }
         let deadline = Instant::now() + budget;
@@ -73,7 +73,7 @@ impl<S: RawChunks> LcSource for SwarmLc<S> {
 
     /// A node that runs and has found peers.
     fn ready(&self) -> bool {
-        !self.0.fetcher().peers().is_some_and(|peers| peers < 4)
+        !self.0.fetcher().peers().is_some_and(|peers| peers < crate::swarmsettings::READY_PEERS)
     }
 
     fn update(&self, period: u64) -> Answer {

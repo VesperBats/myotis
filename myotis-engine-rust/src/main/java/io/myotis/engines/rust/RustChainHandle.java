@@ -480,7 +480,8 @@ final class RustChainHandle implements ChainHandle, NodeStatusReads, io.myotis.a
             DataUsage dataUsage,
             NetworkMetering networkMetering,
             String checkpointAlarm,
-            String dnsDiscoveryWarning) {
+            String dnsDiscoveryWarning,
+            io.myotis.api.SwarmStatus swarm) {
 
         /** {@code beaconState} tolerant of a NEWER .so than this wrapper: an
          *  unrecognized value maps to STARTING (not-ready, fail closed) instead of
@@ -547,7 +548,10 @@ final class RustChainHandle implements ChainHandle, NodeStatusReads, io.myotis.a
                         alarmOf(o.get("checkpointAlarm")),
                         // ABI >= 64: why DNS discovery cannot run, or null. Any
                         // non-string is "no warning" — display-only either way.
-                        alarmOf(o.get("dnsDiscovery")));
+                        alarmOf(o.get("dnsDiscovery")),
+                        // ABI >= 65: what is read from Swarm first and how its node is,
+                        // an object or null. Anything else is "nothing read from Swarm".
+                        swarmOf(o.get("swarm")));
             } catch (RuntimeException e) {
                 throw new EngineException(
                         "malformed status JSON from the Rust engine: " + e.getMessage(), e);
@@ -557,7 +561,37 @@ final class RustChainHandle implements ChainHandle, NodeStatusReads, io.myotis.a
         static ParsedStatus notRunning() {
             return new ParsedStatus(false, false, false, BeaconState.STARTING, false, 0L, 0L, 0L,
                     0L, 0L, 0, 0, -1L, 0, 0, 0, 0, 0, 0, 0, 0L, 0L, 0L, 0L, 0L, 0L, false, false, 0L, null,
-                    DataUsage.NONE, NetworkMetering.UNKNOWN, null, null);
+                    DataUsage.NONE, NetworkMetering.UNKNOWN, null, null, null);
+        }
+
+        /** The status JSON's {@code swarm}: the API record, or null when absent, null or
+         *  not an object. A member it lacks, or one of another type than expected, reads
+         *  as off (0 peers): the row is display-only, and must never fail the status. An
+         *  unknown node state is kept. */
+        static io.myotis.api.SwarmStatus swarmOf(JsonValue v) {
+            if (v == null || !v.isObject()) return null;
+            JsonObject o = v.asObject();
+            JsonValue node = o.get("node");
+            JsonValue peers = o.get("peers");
+            int count = 0;
+            if (peers != null && peers.isNumber()) {
+                try {
+                    count = Math.max(0, peers.asInt());
+                } catch (NumberFormatException notAnInt) {
+                    count = 0;
+                }
+            }
+            return new io.myotis.api.SwarmStatus(
+                    flag(o.get("state")),
+                    flag(o.get("lightClient")),
+                    flag(o.get("blocks")),
+                    flag(o.get("transactions")),
+                    node != null && node.isString() ? node.asString() : io.myotis.api.SwarmStatus.NODE_OFF,
+                    count);
+        }
+
+        private static boolean flag(JsonValue v) {
+            return v != null && v.isBoolean() && v.asBoolean();
         }
 
         /** The status JSON's {@code checkpointAlarm}: its text, or null when absent, null
@@ -731,7 +765,8 @@ final class RustChainHandle implements ChainHandle, NodeStatusReads, io.myotis.a
                 s.dataUsage(),
                 s.networkMetering(),
                 s.checkpointAlarm(),
-                s.dnsDiscoveryWarning());
+                s.dnsDiscoveryWarning(),
+                s.swarm());
     }
 
     @Override
