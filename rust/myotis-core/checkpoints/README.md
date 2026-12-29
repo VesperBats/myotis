@@ -118,7 +118,7 @@ the owner's own Gnosis archive node, pinned like mainnet's.
     were hashed from the node's raw headers by a keccak apart from the tool, and the test
     `gnosis_known_entries` pins them. They come from the same node, so this checks the tool,
     not the source.
-- **Size:** 48,310 entries, 1,545,920 bytes (about 1.55 MB in every app
+- **Size, as first built:** 48,310 entries, 1,545,920 bytes (about 1.55 MB in every app
   that embeds the Rust engine). keccak256 `0xaf23cdad…45eb`.
 - **What it serves:** blocks after the merge only (`first_served(100)`, block 25,349,537 up).
   The engine's header decoder does not read AuRa headers, so a deep read of an earlier block
@@ -127,6 +127,25 @@ the owner's own Gnosis archive node, pinned like mainnet's.
 - **Above the top** the running node walks the gap down from its attested finalized block,
   as on mainnet. Gnosis Chain makes a block every 5 s, so the gap grows by about 17,000 blocks
   (17 walks of 1024 headers) a day until the next release extends the table.
+- **Extended for v0.1.27** (2026-12-29, on the owner's request of that day) by `ethswarm`
+  0.1.0 `checkpoint-table --extend`, run on the nuc against **Geth 1.17.5 on zbox**
+  (chain 100; the nuc's Gnosis Erigon is gone). The walk started at the old last entry
+  (block 49,468,416), which it reproduced, passed through the old top (block 49,469,393,
+  `0x432535a0…90e0`) and went up to the new top. So the old table's end, built from Erigon,
+  is now also confirmed by a second client. The old 1,545,920 bytes are kept byte for byte
+  (`cmp -n`).
+  - **New top:** block **50,043,324** (`0x1e14944b…51e7`), passed as `--top`/`--top-hash`.
+    It was the finalized block of Myotis's own Gnosis light client on 2026-12-29 at 20:13
+    UTC: `myotis-rpcd --network gnosis` (a release build from this worktree), anchored with
+    `--checkpoint-root 0x9950f489…a700 --checkpoint-slot 31914144`, the checkpoint this
+    release embeds (two operators agreed on it in `refreshCheckpoint`). Its sync-committee-
+    signed finalized header was slot **31,916,336**, and `eth_getBlockByNumber("finalized")`
+    gave this block and hash. zbox's Geth has the same hash at that number (the tool checks
+    the top against the node before it writes).
+  - No 200-entry cross-check against a second client, as before: one Gnosis execution node
+    was at hand. The 561 new entries rest on the hash chain from the attested top down to
+    the old last entry.
+  - Now 48,871 entries, 1,563,872 bytes, keccak256 `0xa408c450…fcb7`.
 
 ## Changing a table
 

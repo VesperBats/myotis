@@ -204,16 +204,24 @@ pub fn mainnet() -> Result<CheckpointTable<'static>, CoreError> {
 /// No second Gnosis execution client was at hand for the 200-entry cross-check mainnet's
 /// builds ran. `checkpoints/README.md` records the evidence; the sidecar names only
 /// `--top-hash`.
+/// Extended for v0.1.27 (2026-12-29, the owner's request) by `--extend` from Geth 1.17.5 on
+/// zbox, another client than the first build's: from the old last entry (block 49,468,416)
+/// through the old top (49,469,393) up to block 50,043,324, again the finalized block of
+/// Myotis's Gnosis light client (the execution payload the finalized header of slot
+/// 31,916,336 commits to), passed as `--top-hash`.
 pub const GNOSIS_PIN: TablePin = TablePin {
-    keccak256: hex32("af23cdadb52bd536eccc8fc73c5af7a50c26d5c7152ddf4833f3db0d22de45eb"),
-    entries: 48_310,
+    keccak256: hex32("a408c45025cdff82786a014733dbf47046f52f1bd289c195909e66a603e9fcb7"),
+    entries: 48_871,
     genesis_hash: hex32("4f1dd23188aab3a76b463e4af801b52b1248ef073c648cbdc4c9333d3da79756"),
-    top_number: 49_469_393,
-    top_hash: hex32("432535a00c6b7659aec02ce7ff34b693a9e4b36a04110b66e7d5f87e0f1f90e0"),
+    top_number: 50_043_324,
+    top_hash: hex32("1e14944b3781be8f1053d7048a918dd09a2b0074d587dcbc14ecbef86a3451e7"),
 };
 
 /// Every Gnosis Chain table shipped so far, as [`MAINNET_SHIPPED`] is for mainnet.
-pub const GNOSIS_SHIPPED: &[(u64, [u8; 32])] = &[(48_310, hex32("af23cdadb52bd536eccc8fc73c5af7a50c26d5c7152ddf4833f3db0d22de45eb"))];
+pub const GNOSIS_SHIPPED: &[(u64, [u8; 32])] = &[
+    (48_310, hex32("af23cdadb52bd536eccc8fc73c5af7a50c26d5c7152ddf4833f3db0d22de45eb")),
+    (48_871, hex32("a408c45025cdff82786a014733dbf47046f52f1bd289c195909e66a603e9fcb7")),
+];
 
 /// The embedded Gnosis Chain table's bytes, as committed.
 pub static GNOSIS_BYTES: &[u8] = include_bytes!("../checkpoints/gnosis-1024.hashes");

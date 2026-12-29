@@ -50,8 +50,9 @@ nothing changes; the engine ABI stays 64.
 ### Changed
 
 - The trust checkpoints are of 2026-12-29 on all four networks (mainnet,
-  Gnosis Chain, Sepolia, Chiado), and the mainnet checkpoint table reaches
-  block 26,737,486.
+  Gnosis Chain, Sepolia, Chiado). The mainnet checkpoint table reaches block
+  26,737,486, and Gnosis Chain's block 50,043,324 (it ended at 49,469,393,
+  of 2026-11-26).
 
 ## [0.1.26] - 2026-12-28
 
