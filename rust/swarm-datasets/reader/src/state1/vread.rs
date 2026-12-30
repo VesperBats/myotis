@@ -16,7 +16,7 @@ use super::versions::{
     group_bits,
 };
 use crate::alloy_primitives::{B256, keccak256};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 use std::collections::{BTreeMap, HashMap};
 
 /// Where a record below the cut lives: the base, or a slice of the cover.
@@ -335,7 +335,13 @@ impl OpenVersion {
             };
             if let Some(g) = gs.into_iter().find(|g| g.parent == parent) {
                 for (n, h) in g.children {
-                    groups[*t as usize - 3][n as usize] = h;
+                    // The section and the nibble are the record's: checked here too.
+                    *groups
+                        .get_mut((*t as usize).wrapping_sub(3))
+                        .and_then(|g| g.get_mut(n as usize))
+                        .ok_or_else(|| {
+                            anyhow!("state1: a hash group outside the bucket's path")
+                        })? = h;
                 }
             }
         }
@@ -517,6 +523,12 @@ impl OpenVersion {
             if child.len() > target.len() {
                 return Ok(None);
             }
+            // Every step goes down: an extension with an empty path, which the decoder
+            // refuses, would keep this loop at one node for good.
+            ensure!(
+                child.len() > path.len(),
+                "state1: a node that does not go down"
+            );
             if let std::collections::hash_map::Entry::Vacant(e) = held.entry((i, child.clone())) {
                 e.insert(self.record(&cands[i].0, &child, fetch)?);
             }

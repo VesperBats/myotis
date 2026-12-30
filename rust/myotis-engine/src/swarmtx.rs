@@ -46,8 +46,15 @@ const UNIT_SECS: u64 = 64 * 12;
 /// Units the guess stays behind the clock: a unit is written once it is finalized.
 const HEAD_LAG_UNITS: u64 = 2;
 
-/// The longest pages file read for one bucket.
-const MAX_PAGES: u64 = 16 << 20;
+/// The most candidates one slice may give for a hash. The reader tries four
+/// (`TX_SOURCE_CANDIDATES`); a slice that names more than this for one fingerprint is
+/// not an index worth reading.
+const SLICE_CANDIDATES: usize = 64;
+
+/// The longest pages file read for one bucket: 256 pages, tens of thousands of
+/// records, where an honest bucket that does not fit a chunk has a few pages. The
+/// publisher's word names the size, and a file of one repeated chunk costs it nothing.
+const MAX_PAGES: u64 = 1 << 20;
 
 /// Slice descriptors remembered. They never change.
 const REMEMBERED: usize = 1024;
@@ -88,6 +95,8 @@ pub struct SwarmTx<S: RawChunks> {
     permits: Arc<tokio::sync::Semaphore>,
     /// The owners whose index a search beside the lookups is running for.
     refreshing: Arc<Mutex<std::collections::HashSet<Address>>>,
+    /// What lets one pages file be read at a time.
+    paged: Arc<Mutex<HashMap<Address, Arc<tokio::sync::Semaphore>>>>,
 }
 
 impl<S: RawChunks> SwarmTx<S> {
@@ -97,11 +106,11 @@ impl<S: RawChunks> SwarmTx<S> {
     }
 
     pub(crate) fn new(state: SwarmState<S>) -> Self {
-        SwarmTx { state, indexes: Arc::default(), descriptors: Arc::default(), permits: Arc::new(tokio::sync::Semaphore::new(AT_ONCE)), refreshing: Arc::default() }
+        SwarmTx { state, indexes: Arc::default(), descriptors: Arc::default(), permits: Arc::new(tokio::sync::Semaphore::new(AT_ONCE)), refreshing: Arc::default(), paged: Arc::default() }
     }
 
     fn handle(&self) -> Self {
-        SwarmTx { state: self.state.clone(), indexes: Arc::clone(&self.indexes), descriptors: Arc::clone(&self.descriptors), permits: Arc::clone(&self.permits), refreshing: Arc::clone(&self.refreshing) }
+        SwarmTx { state: self.state.clone(), indexes: Arc::clone(&self.indexes), descriptors: Arc::clone(&self.descriptors), permits: Arc::clone(&self.permits), refreshing: Arc::clone(&self.refreshing), paged: Arc::clone(&self.paged) }
     }
 
     /// Head record `n` of `owner`'s index, checked against its origin. `Ok(None)`: no
@@ -133,9 +142,9 @@ impl<S: RawChunks> SwarmTx<S> {
         let (mut step, mut back, mut hit) = (1u64, 1u64, false);
         loop {
             let n = match index.missing {
-                Some(missing) if missing <= index.head.0 + 1 => return true,
-                Some(missing) if hit => index.head.0 + (missing - index.head.0) / 2,
-                Some(missing) => missing.saturating_sub(back).max(index.head.0 + 1),
+                Some(missing) if missing <= index.head.0.saturating_add(1) => return true,
+                Some(missing) if hit => index.head.0.saturating_add(missing.saturating_sub(index.head.0) / 2),
+                Some(missing) => missing.saturating_sub(back).max(index.head.0.saturating_add(1)),
                 None if !index.started => {
                     let guess = (self.state.now().saturating_sub(index.origin.last_block_timestamp) / UNIT_SECS).saturating_sub(HEAD_LAG_UNITS);
                     if guess <= index.head.0 {
@@ -258,17 +267,37 @@ impl<S: RawChunks> SwarmTx<S> {
         let slice = self.descriptor(owner, s, first_unit, deadline).await?;
         let id = bucket_id(self.state.chain(), slice.level, slice.index, bucket(&slice, &hash));
         let payload = self.state.fetcher().soc_until(&owner, &id, true, deadline).await?;
-        match bucket_candidates(&slice, &payload, &hash).ok()? {
-            BucketHit::Candidates(found) => Some(found),
+        let found = match bucket_candidates(&slice, &payload, &hash).ok()? {
+            BucketHit::Candidates(found) => found,
             BucketHit::Paged { count, pages, pages_ref } => {
                 let max = u64::from(pages).saturating_mul(PAGE_SIZE as u64);
                 if max > MAX_PAGES {
                     return None;
                 }
+                // One pages file of an owner at a time, whatever lookups and slices
+                // run: each is held whole, and checked whole, before a candidate comes
+                // of it. Per owner, so that a pages file one publisher does not
+                // deliver holds up no other publisher's index.
+                let one = self.paged_permit(owner)?;
+                let _one = tokio::time::timeout_at(deadline, one.acquire()).await.ok()?.ok()?;
                 let file = self.state.fetcher().file(&pages_ref, max, deadline).await.ok()?;
-                paged_candidates(&slice, count, pages, &pages_ref, &file, &hash).ok()
+                paged_candidates(&slice, count, pages, &pages_ref, &file, &hash).ok()?
             }
+        };
+        // What a slice gives for one hash is a publisher's word too: a fingerprint is 8
+        // bytes of the hash, so honest candidates are one or two. More than the bound
+        // reads as a slice that could not be read, and the peers are asked.
+        (found.len() <= SLICE_CANDIDATES).then_some(found)
+    }
+
+    /// The semaphore that lets one pages file of `owner` be read at a time.
+    fn paged_permit(&self, owner: Address) -> Option<Arc<tokio::sync::Semaphore>> {
+        let mut paged = self.paged.lock().ok()?;
+        if paged.len() >= REMEMBERED && !paged.contains_key(&owner) {
+            // Owners come from the catalog, a handful: this is a bound, not a policy.
+            paged.retain(|_, one| Arc::strong_count(one) > 1);
         }
+        Some(Arc::clone(paged.entry(owner).or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(1)))))
     }
 
     /// The candidates `owner`'s index gives for `hash`, and whether every slice of its
@@ -437,6 +466,43 @@ mod tests {
         rt().block_on(async {
             assert_eq!(tx.candidates(hash(9).0).await, Some(vec![(33, 2)]));
         });
+    }
+
+    #[test]
+    fn a_slice_that_names_too_many_candidates_for_one_hash_is_not_read() {
+        let (store, key) = (Arc::new(Store::default()), NodeKey::from_secret_bytes(&[23; 32]).unwrap());
+        let tx = reader(&store, &key);
+        // One unit whose pages file carries one fingerprint in every record: a
+        // publisher that knows which hash will be asked for.
+        // (With 600 records of other hashes: a bucket that does not fit a page.)
+        let flood = |n: u32| -> Vec<TxRecord> {
+            let others = (0..600u32).map(|i| TxRecord { fp: [(i % 200) as u8 + 20; 8], block: 1 + u64::from(i % 60), position: i });
+            let same = (0..n).map(|i| TxRecord { fp: fingerprint(&hash(9)), block: 1 + u64::from(i % 60), position: 1_000 + i });
+            others.chain(same).collect()
+        };
+        publish(&store, &key, 1, 2, &flood(SLICE_CANDIDATES as u32 + 1), true);
+        rt().block_on(async {
+            assert_eq!(tx.candidates(hash(9).0).await, None, "not whole, and no candidate of the flood");
+        });
+        // At the bound it is still an index.
+        let (store, key) = (Arc::new(Store::default()), NodeKey::from_secret_bytes(&[24; 32]).unwrap());
+        let tx = reader(&store, &key);
+        publish(&store, &key, 1, 2, &flood(SLICE_CANDIDATES as u32), true);
+        rt().block_on(async {
+            assert_eq!(tx.candidates(hash(9).0).await.map(|found| found.len()), Some(SLICE_CANDIDATES));
+        });
+    }
+
+    #[test]
+    fn one_owners_pages_file_holds_up_no_other_owners() {
+        let (store, key) = (Arc::new(Store::default()), NodeKey::from_secret_bytes(&[25; 32]).unwrap());
+        let tx = reader(&store, &key);
+        let (a, b) = (Address::repeat_byte(1), Address::repeat_byte(2));
+        let (one_a, again_a, one_b) = (tx.paged_permit(a).unwrap(), tx.paged_permit(a).unwrap(), tx.paged_permit(b).unwrap());
+        assert!(Arc::ptr_eq(&one_a, &again_a), "one semaphore an owner");
+        let _held = one_a.try_acquire().expect("free");
+        assert!(again_a.try_acquire().is_err(), "one pages file of an owner at a time");
+        assert!(one_b.try_acquire().is_ok(), "another owner's is not held up");
     }
 
     #[test]

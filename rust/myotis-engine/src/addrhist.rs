@@ -497,7 +497,7 @@ fn page_json(
     // Every gap is clipped to the range asked; one that ends up empty is not named.
     let lo = opts.from_block;
     let head_gap = {
-        let from = (p.to_block + 1).max(lo);
+        let from = p.to_block.saturating_add(1).max(lo);
         match (opts.to_block, chain_head) {
             (Some(t), Some(h)) => {
                 let to = t.min(h);

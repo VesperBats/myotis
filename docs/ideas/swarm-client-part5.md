@@ -183,7 +183,8 @@ as not seen, for `eth_getTransactionByHash` and `eth_getTransactionReceipt` alik
 - **What a lookup reads** (`SwarmTx::lookup`): the origin, the newest head record,
   the descriptor of every slice of the head's cover (kept, they never change; at most
   64 slices) and in each the one bucket of the hash, all slices at once. A paged
-  bucket's pages file is read whole and checked whole (at most 16 MiB). 7 seconds for
+  bucket's pages file is read whole and checked whole (at most 1 MiB, one of an owner at a
+  time; a slice that gives more than 64 candidates reads as not read). 7 seconds for
   all of it.
 - **The head search** (`SwarmTx::search`): the clock's guess first, then below it in
   doubling steps to a record that is there, then by halves to the newest. Every clean

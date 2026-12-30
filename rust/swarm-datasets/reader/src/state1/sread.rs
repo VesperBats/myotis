@@ -29,7 +29,7 @@ use super::storage::{
 };
 use super::trie::{Node, NodeRef, nibbles, subtree_rlp};
 use crate::alloy_primitives::{B256, U256, keccak256};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 
 /// A large contract's records do not fit together: its bucket or path record fails a check
 /// at the bits the companion gives, or the two do not rebuild its storage root. The
@@ -211,6 +211,10 @@ impl Below {
     /// The depth of the child on the key's way, if the split's mask names it.
     pub(super) fn next(&mut self, k: &[u8; 64], mask: u16) -> Option<usize> {
         let depth = self.depth;
+        // A key has 64 nibbles: a split served past them names no child.
+        if depth == 0 || depth > k.len() {
+            return None;
+        }
         let child = if self.at_bucket && self.cut == Cut::Mainnet {
             k[5] & 1
         } else {
@@ -267,6 +271,13 @@ pub(super) fn check_large_root(
     storage_root: B256,
 ) -> Result<()> {
     let d = groups.len();
+    // The groups are the path record's and the tops the bucket's: their sizes are checked
+    // here, not only where they were decoded.
+    ensure!(d > 0, "state1: a large contract's path without a group");
+    ensure!(
+        first.checked_add(tops.len()).is_some_and(|end| end <= 16),
+        "state1: a bucket's top nodes past nibble 15"
+    );
     groups[d - 1][first..first + tops.len()].copy_from_slice(tops);
     let rebuilt = (|| -> Result<B256> {
         for l in (0..d - 1).rev() {
@@ -512,6 +523,10 @@ impl Base {
         );
         match rec.body {
             SBody::Slots(slots) => {
+                ensure!(
+                    !slots.is_empty(),
+                    "state1: a storage node record without a slot"
+                );
                 // Below an extension the node is a branch: the keys part at the path.
                 ensure!(
                     !below_extension
@@ -520,7 +535,7 @@ impl Base {
                     "state1: an extension to a storage node that is not a branch"
                 );
                 let node = subtree_rlp(&leaves(&slots)?, path.len())?;
-                let node = node.expect("a node record holds a slot");
+                let node = node.context("state1: a storage node record's slots build no node")?;
                 ensure!(
                     node.len() >= 32 && keccak256(&node) == expect,
                     "state1: storage node record's slots do not rebuild the node its parent \
@@ -550,6 +565,19 @@ mod tests {
     use crate::state1::step::{CodeRead, Need, SlotRead, read_over};
     use crate::state1::trie::{Node, root_hash};
     use std::collections::HashMap;
+
+    #[test]
+    fn a_large_root_check_refuses_sizes_it_cannot_index() {
+        let k = [0u8; 64];
+        // No group at all (a path record of depth 0 handed on by a new caller).
+        assert!(check_large_root(vec![], &[B256::ZERO], 0, &k, B256::ZERO).is_err());
+        // Top nodes that run past nibble 15.
+        let tops = [B256::ZERO; 4];
+        assert!(check_large_root(vec![[B256::ZERO; 16]], &tops, 13, &k, B256::ZERO).is_err());
+        assert!(
+            check_large_root(vec![[B256::ZERO; 16]], &tops, usize::MAX, &k, B256::ZERO).is_err()
+        );
+    }
 
     const CHAIN: u64 = 1;
     const S: u64 = 26_573_507;

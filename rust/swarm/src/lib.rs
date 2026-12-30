@@ -356,11 +356,20 @@ impl SwarmNode {
 
     /// Stops the node: shuts its runtime down, which ends every task ant spawned (its swarm
     /// loop, listener and connections), waiting up to `timeout` for them. Blocking: call it
-    /// from a thread that may block (not from inside an async task).
+    /// from a thread that has no runtime entered.
+    ///
+    /// On a thread with a runtime entered (`Handle::try_current()` answers: inside an
+    /// async task, where dropping a runtime blocking would panic, but also on a
+    /// `spawn_blocking` thread or under `Runtime::enter`, where it would not) it does
+    /// not wait: it stops as [`Self::stop`] does.
     pub fn shutdown(self, timeout: Duration) {
         let rt = self.runtime.lock().ok().and_then(|mut r| r.take());
         if let Some(rt) = rt {
-            rt.shutdown_timeout(timeout);
+            if tokio::runtime::Handle::try_current().is_ok() {
+                rt.shutdown_background();
+            } else {
+                rt.shutdown_timeout(timeout);
+            }
         }
     }
 
@@ -436,6 +445,31 @@ fn classify(ack: ControlAck) -> Miss {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A node that dials nothing it can reach: one loopback bootnode on a closed port.
+    fn idle_node() -> SwarmNode {
+        SwarmNode::start(SwarmConfig {
+            network_id: 1,
+            bootnodes: vec!["/ip4/127.0.0.1/tcp/1/p2p/16Uiu2HAm6Ac5r3Sq2eLxmNJFUGfEPF2d4BE1XpvDxuvxtVQFmvSs".parse().unwrap()],
+            allow_private_dials: false,
+            public_dials_only: true,
+            peerstore_path: None,
+            target_peers: 1,
+            chunk_timeout: Duration::from_secs(1),
+        })
+        .expect("the node starts")
+    }
+
+    #[test]
+    fn shutdown_inside_an_async_task_does_not_panic() {
+        // Dropping a runtime blocking inside another runtime's task panics; under
+        // `panic = "abort"` that is the host. Before the check in `shutdown` this did.
+        let node = idle_node();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move { node.shutdown(Duration::from_secs(1)) });
+        // And from a plain thread it waits, as before.
+        idle_node().shutdown(Duration::from_secs(1));
+    }
 
     #[test]
     fn misses_and_errors_are_classified() {
