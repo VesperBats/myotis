@@ -271,6 +271,13 @@ pub(super) fn check_large_root(
     storage_root: B256,
 ) -> Result<()> {
     let d = groups.len();
+    // The groups are the path record's and the tops the bucket's: their sizes are checked
+    // here, not only where they were decoded.
+    ensure!(d > 0, "state1: a large contract's path without a group");
+    ensure!(
+        first.checked_add(tops.len()).is_some_and(|end| end <= 16),
+        "state1: a bucket's top nodes past nibble 15"
+    );
     groups[d - 1][first..first + tops.len()].copy_from_slice(tops);
     let rebuilt = (|| -> Result<B256> {
         for l in (0..d - 1).rev() {
@@ -558,6 +565,19 @@ mod tests {
     use crate::state1::step::{CodeRead, Need, SlotRead, read_over};
     use crate::state1::trie::{Node, root_hash};
     use std::collections::HashMap;
+
+    #[test]
+    fn a_large_root_check_refuses_sizes_it_cannot_index() {
+        let k = [0u8; 64];
+        // No group at all (a path record of depth 0 handed on by a new caller).
+        assert!(check_large_root(vec![], &[B256::ZERO], 0, &k, B256::ZERO).is_err());
+        // Top nodes that run past nibble 15.
+        let tops = [B256::ZERO; 4];
+        assert!(check_large_root(vec![[B256::ZERO; 16]], &tops, 13, &k, B256::ZERO).is_err());
+        assert!(
+            check_large_root(vec![[B256::ZERO; 16]], &tops, usize::MAX, &k, B256::ZERO).is_err()
+        );
+    }
 
     const CHAIN: u64 = 1;
     const S: u64 = 26_573_507;

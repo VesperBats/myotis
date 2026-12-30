@@ -52,7 +52,9 @@ const KEPT: usize = 8;
 
 /// The most bytes of files that are kept after their reads ended, whatever their number:
 /// a file is its publisher's until the reader has checked it, and may be as large as
-/// [`MAX_FILE`].
+/// [`MAX_FILE`]. Held where a read ends and where one starts ([`trim_bytes`]); the one
+/// file a read just gave is kept even when it alone is larger. Reads that still run
+/// hold up to [`AT_ONCE`] files more, which are counted when they end.
 const KEPT_BYTES: usize = 32 << 20;
 
 /// Reads that run at once. A read goes on when its reader stops waiting (after 3
@@ -85,6 +87,25 @@ impl Read {
 
 /// The reads of the last files asked for, by block hash and file.
 type Reads = Arc<Mutex<HashMap<([u8; 32], Which), Read>>>;
+
+/// Drops kept files until no more than [`KEPT_BYTES`] are kept: the file whose read
+/// ended longest ago goes first, and `keep` (the read that just ended) last of all, so
+/// that one file larger than the bound is still handed to its readers.
+fn trim_bytes(reads: &mut HashMap<([u8; 32], Which), Read>, keep: Option<&([u8; 32], Which)>) {
+    loop {
+        let ended: Vec<_> = reads
+            .iter()
+            .filter_map(|(key, read)| read.ended().and_then(|(file, at)| file.map(|f| (at, f.len(), *key))))
+            .collect();
+        if ended.iter().map(|(_, len, _)| *len).sum::<usize>() <= KEPT_BYTES {
+            return;
+        }
+        match ended.iter().filter(|(_, _, key)| Some(key) != keep).min_by_key(|(at, _, _)| *at) {
+            Some((_, _, oldest)) => reads.remove(oldest),
+            None => return,
+        };
+    }
+}
 
 /// The reader: the engine's catalogs and its node, through the state reader that holds
 /// them.
@@ -134,18 +155,7 @@ impl<S: RawChunks> SwarmBlocks<S> {
                             None => break,
                         };
                     }
-                    // And no more bytes kept than the bound: the file whose read ended
-                    // longest ago goes first.
-                    loop {
-                        let ended: Vec<_> = reads.iter().filter_map(|(key, read)| read.ended().and_then(|(file, at)| file.map(|f| (at, f.len(), *key)))).collect();
-                        if ended.iter().map(|(_, len, _)| *len).sum::<usize>() <= KEPT_BYTES {
-                            break;
-                        }
-                        match ended.iter().min_by_key(|(at, _, _)| *at) {
-                            Some((_, _, oldest)) => reads.remove(oldest),
-                            None => break,
-                        };
-                    }
+                    trim_bytes(&mut reads, None);
                     let (done, result) = tokio::sync::watch::channel(None);
                     reads.insert(key, Read(result.clone()));
                     let this = self.handle();
@@ -156,8 +166,16 @@ impl<S: RawChunks> SwarmBlocks<S> {
                             this.file(if which == Which::Body { body } else { receipts }, deadline).await
                         }
                         .await;
+                        // The bound holds at rest: trimmed where a read ends, with this
+                        // read's own file kept (its readers may still be on their way).
+                        // All under the lock a new read takes before it asks for a
+                        // permit: it finds the permit free and this file counted.
+                        let mut reads = this.reads.lock().ok();
                         drop(permit);
                         let _ = done.send(Some((file.map(Arc::new), Instant::now())));
+                        if let Some(reads) = reads.as_mut() {
+                            trim_bytes(reads, Some(&key));
+                        }
                     });
                     result
                 }
@@ -271,6 +289,41 @@ mod tests {
 
     fn header(number: u64) -> Header {
         Header { number, gas_used: 21_000, ..Default::default() }
+    }
+
+    #[test]
+    fn kept_files_are_bounded_by_bytes_where_a_read_ends() {
+        // A read that ended `age` seconds ago with a file of `mib` MiB.
+        let ended = |mib: usize, age: u64| {
+            let at = Instant::now() - Duration::from_secs(age);
+            Read(tokio::sync::watch::channel(Some((Some(Arc::new(vec![0u8; mib << 20])), at))).1)
+        };
+        let key = |n: u8| ([n; 32], Which::Body);
+        let kept = |reads: &HashMap<([u8; 32], Which), Read>| {
+            let mut keys: Vec<u8> = reads.keys().map(|k| k.0[0]).collect();
+            keys.sort_unstable();
+            keys
+        };
+        rt().block_on(async {
+            // Three files of 12 MiB: 36 MiB, over the bound. The oldest goes.
+            let mut reads: HashMap<_, _> = [(key(1), ended(12, 30)), (key(2), ended(12, 20)), (key(3), ended(12, 10))].into();
+            trim_bytes(&mut reads, Some(&key(3)));
+            assert_eq!(kept(&reads), [2, 3]);
+            // The file a read just gave stays, even when it is the oldest by its clock
+            // and even when it alone is over the bound.
+            let mut reads: HashMap<_, _> = [(key(1), ended(12, 30)), (key(2), ended(12, 20)), (key(3), ended(12, 10))].into();
+            trim_bytes(&mut reads, Some(&key(1)));
+            assert_eq!(kept(&reads), [1, 3]);
+            let mut reads: HashMap<_, _> = [(key(1), ended(40, 5)), (key(2), ended(1, 1))].into();
+            trim_bytes(&mut reads, Some(&key(1)));
+            assert_eq!(kept(&reads), [1]);
+            // A read that still runs, and a miss, count as nothing and are not dropped.
+            let running = Read(tokio::sync::watch::channel(None).1);
+            let miss = Read(tokio::sync::watch::channel(Some((None, Instant::now()))).1);
+            let mut reads: HashMap<_, _> = [(key(1), ended(20, 30)), (key(2), ended(20, 20)), (key(4), running), (key(5), miss)].into();
+            trim_bytes(&mut reads, None);
+            assert_eq!(kept(&reads), [2, 4, 5]);
+        });
     }
 
     #[test]

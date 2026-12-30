@@ -509,14 +509,24 @@ impl OpenVersion {
                     }
                     for c in children {
                         let t = c.depth as usize + 1;
+                        // The depth and the nibble are the record's: checked here, not
+                        // only by its decoder.
+                        ensure!(t <= d, "state1: a child change below the bucket's top");
                         if c.position == parent(t)? {
                             for (n, h) in &c.children {
-                                groups[t - 1][*n as usize] = *h;
+                                *groups[t - 1]
+                                    .get_mut(*n as usize)
+                                    .ok_or_else(|| anyhow!("state1: a child nibble past 15"))? = *h;
                             }
                         }
                     }
                 }
                 Part::Sections(m) => {
+                    // One count per section, 0 to `d`: the list is the record's.
+                    ensure!(
+                        m.len() > d,
+                        "state1: a large contract's change without all its sections"
+                    );
                     self.merge_sections(e, account, b, m, q, &mut rep, fetch, joint)?;
                     for t in 1..=d {
                         let p = parent(t)?;
@@ -527,7 +537,9 @@ impl OpenVersion {
                         };
                         if let Some(g) = gs.into_iter().find(|g| g.parent == p) {
                             for (n, h) in g.children {
-                                groups[t - 1][n as usize] = h;
+                                *groups[t - 1]
+                                    .get_mut(n as usize)
+                                    .ok_or_else(|| anyhow!("state1: a child nibble past 15"))? = h;
                             }
                         }
                     }
@@ -633,8 +645,12 @@ impl OpenVersion {
         fetch: &mut Fetch,
         joint: &dyn Fn(anyhow::Error) -> anyhow::Error,
     ) -> Result<()> {
+        // Section 0's count: the list is the record's, and a caller may be new.
+        let Some(&m0) = m.first() else {
+            bail!("state1: a large contract's change without section 0")
+        };
         let StorageChunk::Buckets(groups) =
-            self.contract_chunk(e, account, b, 0, m[0], q, fetch, joint)?
+            self.contract_chunk(e, account, b, 0, m0, q, fetch, joint)?
         else {
             bail!("state1: a contract's section 0 without buckets")
         };
@@ -652,7 +668,7 @@ impl OpenVersion {
             }
             StorageBucketEntry::Complete(slots) => *rep = Rep::Slots(slots.into_iter().collect()),
             StorageBucketEntry::Nodes(tops) => {
-                let src = Src::Slice(e.level, e.hash, chunk_of(q, m[0], b.into()));
+                let src = Src::Slice(e.level, e.hash, chunk_of(q, m0, b.into()));
                 let held = tops.into_iter().map(|(n, m)| Held::Node(n, m)).collect();
                 match rep {
                     Rep::Nodes(sources) => sources.insert(0, (src, held)),
@@ -860,6 +876,9 @@ impl OpenVersion {
             if mask & (1 << bit) == 0 || at > target {
                 return Ok(None);
             }
+            // Every step goes down: an extension with an empty path, which the decoder
+            // refuses, would keep this loop at one node for good.
+            ensure!(at > d, "state1: a storage node that does not go down");
             if let std::collections::hash_map::Entry::Vacant(e) = held.entry((i, at)) {
                 e.insert(self.storage_node(account, src, &k[..at], fetch)?);
             }
