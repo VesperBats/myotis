@@ -101,6 +101,13 @@ node was ready within 75 seconds of the start. A transaction 1,000 and one 30,00
 back were found through the index in 15 to 16 seconds each; one 400,000 back was not found
 (the index does not reach it).
 
+**Bursts.** Four times 44 reads at once (25 balances and 15 `balanceOf` of accounts not seen
+before, 4 whole blocks), 2 to 15 seconds apart, on a node 75 seconds old: every read
+answered, no error, 2.4 to 7.9 seconds for all 44. Swarm answered 65 state reads and gave
+nothing for 130, and 10 block files against 6; the peers served the rest. The free allowance
+is what limits it: chunk reads waited for credit 675 times, and no peer refused. No gate
+closed (the misses of reads that ran together count once).
+
 Not tested yet: a phone, a metered or slow connection, the data used. Two things to look at
 there: the node is stopped at every pause and joins Swarm again from the pinned bootnodes at
 every resume (it keeps no list of peers), and what its 24 peers and the lookup in every slot
