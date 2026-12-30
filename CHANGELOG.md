@@ -44,7 +44,9 @@ its trust anchors and release checks.
   `-PswarmSettings='{}'` for the daemon,
   `myotis-rpcd --swarm-settings '{}'`, `setSwarmSettingsJson("{}")` for an
   embedder. Nothing is read from Swarm while Tor routing is on. Not on iOS, in the
-  Node.js addon, or in the Java and Go engines.
+  Node.js addon, or in the Java and Go engines (#976 to #979, #981, #984, #985,
+  #987, #990 to #992, #994 to #999, #1001, #1004 to #1006, #1008, #1010, #1011,
+  #1013, #1017 to #1019).
 - What that means for users: the node connects to Swarm peers from the user's IP,
   on mobile data too, and what it asks for narrows down which accounts the user
   looks at, as asking a peer does (`docs/how-it-works/privacy-and-tor.md`). Its
