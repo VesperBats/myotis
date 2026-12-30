@@ -652,11 +652,12 @@ impl LightClientProcessor {
     /// update that moved the optimistic header from one that verified and moved
     /// nothing ([`FinalityOutcome`], as for a finality update).
     pub fn apply_optimistic_update(&mut self, update: &LightClientOptimisticUpdate) -> FinalityOutcome {
-        let before = self.store.optimistic_slot();
+        // By the slots the headers attest: the signature slot is not signed.
+        let before = self.store.optimistic_attested_slot();
         if !self.process_optimistic_update(update) {
             return FinalityOutcome::Rejected;
         }
-        if self.store.optimistic_slot() > before {
+        if self.store.optimistic_attested_slot() > before {
             FinalityOutcome::Advanced
         } else {
             FinalityOutcome::Stale

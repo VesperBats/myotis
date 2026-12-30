@@ -731,6 +731,22 @@ fn a_mainnet_optimistic_update_decodes_from_its_wire_bytes() {
     assert!(LightClientOptimisticUpdate::decode_gloas(&ssz).is_err());
 }
 
+/// What an optimistic update did is told by the slots attested, whatever signature slot
+/// came with the header held before.
+#[test]
+fn an_optimistic_update_that_moves_the_head_is_told_as_one_after_a_raised_signature_slot() {
+    use myotis_consensus::store::FinalityOutcome;
+    let keys = keys();
+    let mut p = processor(&keys);
+    let mut ahead = electra_finality(&keys, 256, G - 8);
+    ahead.signature_slot = G - 1;
+    assert!(p.process_finality_update(&ahead));
+    let next = optimistic(&keys, payload_header(G - 7, [0; 32]));
+    assert_eq!(p.apply_optimistic_update(&next), FinalityOutcome::Advanced);
+    assert_eq!(p.store.optimistic_header().unwrap().beacon.slot, G - 7);
+    assert_eq!(p.apply_optimistic_update(&next), FinalityOutcome::Stale);
+}
+
 /// An update's signature slot is not covered by its signature. A genuine older update
 /// with that slot raised must neither take the optimistic header back nor keep a newer
 /// honest update out.
