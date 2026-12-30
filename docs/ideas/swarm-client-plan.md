@@ -1,7 +1,8 @@
 # The Swarm client: plan
 
-Status: plan, 2026-12-28. Parts 1 and 2 are built, and of part 3 the account read
-([swarm-client-part3.md](swarm-client-part3.md)), off unless the host's Swarm settings turn it on (part 7). The rule this implements is
+Status: 2026-12-30. Built for v0.1.28 and on by default: parts 1 to 5, 7 (all but the source
+on results), 8 and 9. After the release: part 6, the source on results, the full audit of
+the node and fuzzing (VesperBats/myotis#1015). The rule this implements is
 `.claude/agent/data-sources.md` (*Data from Swarm*); where the two differ, the rule
 holds. Branch: parts into `feature/swarm-datasets`.
 
@@ -59,8 +60,8 @@ shipped catalog names no other chain, so every other chain stays on p2p.
 
 ## Parts
 
-Each part is a PR into `feature/swarm-datasets`. Until the last one, Swarm reads other
-than addr1 stay off unless the host turns them on.
+Each part was one or more PRs into `feature/swarm-datasets`. Until part 9, Swarm reads other
+than addr1 were off unless the host turned them on.
 
 1. **The shared node and the fetch layer (built).** `swarmnode` (the node, moved out
    of `addrhist`; one change: a node replaced for another network is stopped at once)
@@ -84,14 +85,14 @@ than addr1 stay off unless the host turns them on.
 5. **The head, blocks1 and tx1 (built, [swarm-client-part5.md](swarm-client-part5.md)).** The newest block from the head's optimistic records
    and tip records; headers, bodies, receipts and transaction lookups from blocks1 and
    tx1, each checked against a verified header.
-6. **addr1 through the reader crate, with its tip index.** Retires the second copy of
+6. **addr1 through the reader crate, with its tip index (after v0.1.28).** Retires the second copy of
    the format in `rust/myotis-addr1`.
-7. **The API (settings built, [swarm-client-part7.md](swarm-client-part7.md)).** Settings, the status field, the source on results, the 60 s rule and
+7. **The API (built but for the source on results, [swarm-client-part7.md](swarm-client-part7.md)).** Settings, the status field, the source on results, the 60 s rule and
    the single `latest`, in `:myotis-api`, the C ABI, UniFFI, the JVM and iOS hosts;
    Java and Go engines refuse the setting by name. ABI bump.
 8. **The panic audit (read and hardened, accepted by the owner for v0.1.28; the full audit is VesperBats/myotis#1015; [swarm-client-part8.md](swarm-client-part8.md))** of the vendored ant, the reader, `ethswarm-format`, `ruzstd`
    and the alloy decoders on peer input, with patches.
-9. **On by default ([swarm-client-part9.md](swarm-client-part9.md)),** with live tests on desktop and Android: stale, unreachable and
+9. **On by default (built, [swarm-client-part9.md](swarm-client-part9.md)),** with live tests (done on a server; a phone is still to come): stale, unreachable and
    missing data, and `eth_call` speed over state1.
 
 ## Risks seen while mapping

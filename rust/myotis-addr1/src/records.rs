@@ -21,10 +21,16 @@ pub const SPILL_INLINE_MAX: usize = 256;
 pub const PAGE_SIZE: usize = 4096;
 /// Units the format allows (spill pages store block numbers as u32).
 pub const MAX_UNITS: u64 = (1 << 32) / UNIT_BLOCKS;
-/// Largest spill or pages file a client reads whole. A spill file above it (a busy address
-/// in a top-level slice) is read page by page ([`SpillPageCheck`]); a pages file never is
-/// that large (a bucket is bounded), and is refused.
+/// Largest spill file a client reads whole. One above it (a busy address in a top-level
+/// slice) is read page by page ([`SpillPageCheck`]).
 pub const MAX_FILE: usize = 256 << 20;
+/// Largest pages file of a bucket a client reads whole. Every record of it is decoded and
+/// kept until the file is checked, at an estimated eight times its size on the wire. A
+/// bucket is 2,816 bytes on average and few exceed a chunk, but neither the importer nor
+/// the format bounds one: an importer can sign any size, and anybody can put addresses on
+/// chain that hash into one bucket of an honest index. So a larger file is not refused: it
+/// is searched page by page for the one address asked for ([`bucket_page`]).
+pub const MAX_BUCKET_FILE: usize = 1 << 20;
 
 const MAGIC: &[u8; 3] = b"E2S";
 const VERSION: u8 = 1;
@@ -787,7 +793,7 @@ pub fn spill_entries(slice: &SliceRecord, file: &[u8], count: u64) -> Result<Vec
     Ok(entries)
 }
 
-fn bucket_pages_file(records: &[AddressRecord], base: u64) -> Vec<u8> {
+pub(crate) fn bucket_pages_file(records: &[AddressRecord], base: u64) -> Vec<u8> {
     let mut file = Vec::new();
     let mut body = Vec::new();
     let mut count = 0u16;
@@ -821,6 +827,13 @@ fn decode_bucket_page(page: &[u8], base: u64, last: u64) -> Result<Vec<AddressRe
     Ok(records)
 }
 
+/// The records of one page (leaf) of a paged bucket of the slice `slice` describes, checked
+/// on its own: it decodes, ascends, and ends in padding only. For a pages file too large to
+/// read whole ([`MAX_BUCKET_FILE`]); the order across pages is the caller's to check.
+pub(crate) fn bucket_page(slice: &SliceRecord, page: &[u8]) -> Result<Vec<AddressRecord>> {
+    decode_bucket_page(page, slice.first_block, slice.last_block())
+}
+
 /// The address records of a paged bucket of the slice `slice` describes, from its pages
 /// file, checked: the bucket's page and record counts, ascending across pages, and the
 /// canonical encoding.
@@ -830,7 +843,11 @@ pub fn bucket_pages_records(
     pages_count: u32,
     record_count: u32,
 ) -> Result<Vec<AddressRecord>> {
-    ensure!(file.len() <= MAX_FILE, "pages file of {} bytes", file.len());
+    ensure!(
+        file.len() <= MAX_BUCKET_FILE,
+        "pages file of {} bytes",
+        file.len()
+    );
     let split = pages(file)?;
     ensure!(
         split.len() as u64 == pages_count as u64,
@@ -1093,6 +1110,41 @@ mod tests {
             records
         );
         assert!(bucket_pages_records(&s, &file, pages_count + 1, 600).is_err());
+    }
+
+    #[test]
+    fn a_bucket_pages_file_above_the_bound_is_not_decoded_whole() {
+        let s = SliceRecord {
+            level: 12,
+            index: 0,
+            first_block: 0,
+            last_block_hash: [0; 32],
+            bucket_count: 1,
+            addresses: 1,
+            appearances: 1,
+            buckets_root: [0; 32],
+            roles: 1,
+        };
+        // Well-formed records, as an importer that means harm would sign them.
+        let records = |n: u64| -> Vec<AddressRecord> {
+            (0..n)
+                .map(|i| AddressRecord {
+                    fp: i.to_be_bytes(),
+                    entries: Entries::Inline(vec![e(1, 0, 1)]),
+                })
+                .collect()
+        };
+        let pages_of = |file: &[u8]| file.len().div_ceil(PAGE_SIZE) as u32;
+        let below = bucket_pages_file(&records(60_000), 0);
+        assert!(below.len() <= MAX_BUCKET_FILE, "{}", below.len());
+        assert_eq!(
+            bucket_pages_records(&s, &below, pages_of(&below), 60_000).unwrap().len(),
+            60_000
+        );
+        let above = bucket_pages_file(&records(100_000), 0);
+        assert!(above.len() > MAX_BUCKET_FILE, "{}", above.len());
+        let err = bucket_pages_records(&s, &above, pages_of(&above), 100_000).unwrap_err();
+        assert!(err.to_string().contains("pages file of"), "{err}");
     }
 
     #[test]
