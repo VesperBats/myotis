@@ -1,0 +1,80 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "eth.myotis",
+    "module": "myotis-api",
+    "version": "0.1.27",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "9.9.2"
+    }
+  },
+  "variants": [
+    {
+      "name": "apiElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.version": 17,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-api"
+      },
+      "files": [
+        {
+          "name": "myotis-api-0.1.27.jar",
+          "url": "myotis-api-0.1.27.jar",
+          "size": 72438,
+          "sha512": "001b52e522a20d41371fe74924089699f887d0ce886eed3f659cd0d55faacc1f50593db1b13c3441fcd43954b928b20d0cb2ed2710c94e776da39779b6ef7c34",
+          "sha256": "b8cef54836d70562a5d51e2de0ae052fdfb6058bf11377b03a207563e6c7948b",
+          "sha1": "bb544ff2d931e81a9455574d9af12a9c5474b3c9",
+          "md5": "2d1d75a2a23ff8f06ee762509835f15a"
+        }
+      ]
+    },
+    {
+      "name": "runtimeElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.version": 17,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-runtime"
+      },
+      "files": [
+        {
+          "name": "myotis-api-0.1.27.jar",
+          "url": "myotis-api-0.1.27.jar",
+          "size": 72438,
+          "sha512": "001b52e522a20d41371fe74924089699f887d0ce886eed3f659cd0d55faacc1f50593db1b13c3441fcd43954b928b20d0cb2ed2710c94e776da39779b6ef7c34",
+          "sha256": "b8cef54836d70562a5d51e2de0ae052fdfb6058bf11377b03a207563e6c7948b",
+          "sha1": "bb544ff2d931e81a9455574d9af12a9c5474b3c9",
+          "md5": "2d1d75a2a23ff8f06ee762509835f15a"
+        }
+      ]
+    },
+    {
+      "name": "sourcesElements",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.usage": "java-runtime"
+      },
+      "files": [
+        {
+          "name": "myotis-api-0.1.27-sources.jar",
+          "url": "myotis-api-0.1.27-sources.jar",
+          "size": 69519,
+          "sha512": "74df89f50eb019b4501b42aa65d8f410e248ec79704719336392003922555acbe3d21b55fe32d084f36b10315e8ad6edcb38e97330be05a049b473fe5503ad16",
+          "sha256": "f23a454be72dc34fb1e4f5b23fea2cde17adeded20ee8a16114b62d05449253b",
+          "sha1": "09d39d3ca0f826ca4baa411b6c469357b957e393",
+          "md5": "7677b21bfe195c9cf5437c47e7293c06"
+        }
+      ]
+    }
+  ]
+}
