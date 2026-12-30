@@ -204,8 +204,9 @@ fn child_cap(span: u64) -> u64 {
 impl FileChunk {
     /// Decodes the root chunk of a file (wire form `span ‖ payload`) fetched under
     /// `reference`, refusing a file above `max_span` bytes before any child is fetched:
-    /// [`MAX_FILE`](crate::records::MAX_FILE) for a file read whole, the size its record states
-    /// for a pages file (pages × 4096), [`MAX_SPAN`] for a spill file read page by page.
+    /// [`MAX_FILE`](crate::records::MAX_FILE) for a spill file read whole, at most
+    /// [`MAX_BUCKET_FILE`](crate::records::MAX_BUCKET_FILE) for a bucket's pages file read
+    /// whole, and [`MAX_SPAN`] or the size the record states for a file read page by page.
     pub fn decode_root(wire: &[u8], reference: &[u8; 32], max_span: u64) -> Result<Self> {
         let chunk = Self::decode(wire, reference, None)?;
         ensure!(
