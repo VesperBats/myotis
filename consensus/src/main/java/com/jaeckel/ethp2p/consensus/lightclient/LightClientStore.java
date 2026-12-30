@@ -57,16 +57,30 @@ public class LightClientStore {
     }
 
     /**
-     * Update the optimistic header and slot.
+     * Take {@code header}, attested by an update signed at {@code slot}, as the optimistic
+     * header if it attests a later slot than the header held (spec
+     * {@code process_light_client_update}: {@code attested_header.beacon.slot >
+     * optimistic_header.beacon.slot}). The order is the HEADER's own slot, which the sync
+     * committee signed, never {@code slot}: an update's signature slot is not covered by its
+     * signature, so ordering by it let a genuine older update, its signature slot raised,
+     * replace a newer header and then hold every honest update back until the clock passed
+     * that slot. Rust twin: {@code LightClientStore::update_optimistic}.
      *
-     * @param header the new optimistic header (attested header)
-     * @param slot   the slot associated with the new optimistic tip
+     * @param header the attested header of a verified update
+     * @param slot   that update's signature slot, kept beside the header
      */
     public synchronized void updateOptimistic(LightClientHeader header, long slot) {
-        if (slot > this.optimisticSlot) {
+        if (this.optimisticHeader == null || header.beacon().slot() > this.optimisticHeader.beacon().slot()) {
             this.optimisticHeader = header;
             this.optimisticSlot = slot;
         }
+    }
+
+    /** The slot the optimistic header itself attests (0 without one): what "newer" means
+     *  for it, where {@link #getOptimisticSlot} is the signature slot of the update that
+     *  brought it. */
+    public synchronized long getOptimisticAttestedSlot() {
+        return optimisticHeader == null ? 0L : optimisticHeader.beacon().slot();
     }
 
     /**
@@ -145,9 +159,10 @@ public class LightClientStore {
     /**
      * The SIGNATURE slot of the update that set the optimistic header — one or more above the
      * header's own {@code beacon().slot()}, the block it attests (until the first update, the
-     * bootstrap header's own slot). It orders updates (the advance checks) and is persisted as
-     * is; a slot to report or to label the head's block with is
-     * {@code getOptimisticHeader().beacon().slot()} (#658).
+     * bootstrap header's own slot). Kept beside the header and persisted as is. It is not
+     * covered by the update's signature and orders nothing: what is newer is decided by
+     * {@link #getOptimisticAttestedSlot} (#774). A slot to report or to label the head's block
+     * with is {@code getOptimisticHeader().beacon().slot()} (#658).
      */
     public synchronized long getOptimisticSlot() {
         return optimisticSlot;

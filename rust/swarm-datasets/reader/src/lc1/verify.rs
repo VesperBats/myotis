@@ -371,8 +371,8 @@ impl Verifier {
         if let Some(e) = epoch {
             self.finality_window(e, now, attested)?;
         }
-        // The store orders updates by it, so one moved ahead holds back the genuine ones
-        // before it: with this, until the clock's `now` at most.
+        // It is not signed, so it is bounded by the clock and by the slot attested; the
+        // store orders by the latter.
         signed_in_time(attested, u.signature_slot, now)?;
         // The outcomes that mean "verified" are named: one a later Myotis adds has to be
         // looked at here before its update's fields count as verified.

@@ -104,7 +104,7 @@ fn finality_update(
     let mut leaves = vec![[0u8; 32]; 1 << DEPTH];
     leaves[leaf] = finalized_header.beacon.hash_tree_root();
     let lv = levels(leaves);
-    let attested_header = header(signature_slot, lv.last().unwrap()[0]);
+    let attested_header = header(signature_slot - 1, lv.last().unwrap()[0]);
     let sync_aggregate = sign(keys, &attested_header, fork_version);
     LightClientFinalityUpdate {
         attested_header,
@@ -146,7 +146,7 @@ fn catch_up_update(
     finality_branch.extend(branch(&lv, 20));
     assert_eq!(finality_branch.len(), 6);
     let next_sync_committee_branch = branch(&lv, 23);
-    let attested_header = header(signature_slot, lv.last().unwrap()[0]);
+    let attested_header = header(signature_slot - 1, lv.last().unwrap()[0]);
     let sync_aggregate = sign(keys, &attested_header, fork_version);
     LightClientUpdate {
         attested_header,
@@ -193,9 +193,11 @@ fn catch_up_updates_verify_across_a_fork_boundary() {
     assert!(p.store.next_sync_committee().is_some(), "first update proves the next committee");
     assert!(p.process_update(&catch_up_update(&keys, 300, boundary_slot + 1, NEW)));
     assert_eq!(p.store.finalized_slot(), 300);
-    // Cross-signed: rejected on both sides.
-    assert!(!p.process_update(&catch_up_update(&keys, 400, boundary_slot, NEW)));
-    assert!(!p.process_update(&catch_up_update(&keys, 400, boundary_slot + 1, OLD)));
+    // Cross-signed: rejected on both sides. They finalize a slot below the one they
+    // attest (319 and 320), so that it is the signing domain that refuses them, not
+    // the order of their slots.
+    assert!(!p.process_update(&catch_up_update(&keys, 310, boundary_slot, NEW)));
+    assert!(!p.process_update(&catch_up_update(&keys, 310, boundary_slot + 1, OLD)));
     assert_eq!(p.store.finalized_slot(), 300);
 }
 

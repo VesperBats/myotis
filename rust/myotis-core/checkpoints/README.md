@@ -72,6 +72,13 @@ entry 0 against the genesis hash, and the top. A table that does not match is re
   **26,726,488** (`0xb1c2c3e1…3c60`), the source node's finalized block. The old 828,064 bytes
   are kept byte for byte (`cmp -n`). Now 26,101 entries, 835,232 bytes, keccak256
   `0x98afa51c…c751`.
+- **Extended for v0.1.27** (2026-12-29, release step 6) the same way: the same `ethswarm`
+  0.1.0 binary, the nuc's Erigon 3.8.1, cross-checked against Geth 1.17.7 on zbox (203
+  entries and the top block equal). The walk started at the old last entry (block
+  26,726,400), passed through the old top (block 26,726,488) and went up to the new top: block
+  **26,737,486** (`0xc4f96630…3d3d`), the source node's finalized block. The old 835,232 bytes
+  are kept byte for byte (`cmp -n`). Now 26,111 entries, 835,552 bytes, keccak256
+  `0xb040c6ea…fad3`.
 
 ## The Gnosis Chain table
 
@@ -111,7 +118,7 @@ the owner's own Gnosis archive node, pinned like mainnet's.
     were hashed from the node's raw headers by a keccak apart from the tool, and the test
     `gnosis_known_entries` pins them. They come from the same node, so this checks the tool,
     not the source.
-- **Size:** 48,310 entries, 1,545,920 bytes (about 1.55 MB in every app
+- **Size, as first built:** 48,310 entries, 1,545,920 bytes (about 1.55 MB in every app
   that embeds the Rust engine). keccak256 `0xaf23cdad…45eb`.
 - **What it serves:** blocks after the merge only (`first_served(100)`, block 25,349,537 up).
   The engine's header decoder does not read AuRa headers, so a deep read of an earlier block
@@ -120,6 +127,45 @@ the owner's own Gnosis archive node, pinned like mainnet's.
 - **Above the top** the running node walks the gap down from its attested finalized block,
   as on mainnet. Gnosis Chain makes a block every 5 s, so the gap grows by about 17,000 blocks
   (17 walks of 1024 headers) a day until the next release extends the table.
+- **Extended for v0.1.27** (2026-12-29, on the owner's request of that day) by `ethswarm`
+  0.1.0 `checkpoint-table --extend`, run on the nuc against **Geth 1.17.5 on zbox**
+  (chain 100; the nuc's Gnosis Erigon is gone). The walk started at the old last entry
+  (block 49,468,416), which it reproduced, passed through the old top (block 49,469,393,
+  `0x432535a0…90e0`) and went up to the new top. So the old table's end, built from Erigon,
+  is now also confirmed by a second client. The old 1,545,920 bytes are kept byte for byte
+  (`cmp -n`).
+  - **New top:** block **50,043,324** (`0x1e14944b…51e7`), passed as `--top`/`--top-hash`.
+    It was the finalized block of Myotis's own Gnosis light client on 2026-12-29 at 20:13
+    UTC: `myotis-rpcd --network gnosis` (a release build from this worktree), anchored with
+    `--checkpoint-root 0x9950f489…a700 --checkpoint-slot 31914144`, the checkpoint this
+    release embeds (two operators agreed on it in `refreshCheckpoint`). Its sync-committee-
+    signed finalized header was slot **31,916,336**, and `eth_getBlockByNumber("finalized")`
+    gave this block and hash. zbox's Geth has the same hash at that number (the tool checks
+    the top against the node before it writes).
+  - No 200-entry cross-check against a second client, as before: one Gnosis execution node
+    was at hand. The 561 new entries rest on the hash chain from the attested top down to
+    the old last entry.
+  - The beacon block that carries the top is slot **31,916,336** (an epoch boundary), root
+    `0x4631845d0b587c359664d23fdf016e160319d689e59bcd7e838bba2ed55138a9`. Two operators,
+    gnosischain.com (`rpc-gbc`) and publicnode.com, report it finalized and canonical, with
+    execution payload block 50,043,324 and hash `0x1e14944b…51e7` (asked on 2026-12-30). The
+    pair can be checked against the beacon chain later, without an execution node. The
+    commit of the light client that first gave the top was not recorded (a release build
+    made in this worktree on 2026-12-29).
+  - **The chain under the node's head.** On 2026-12-29, minutes after the build, a
+    `myotis-rpcd --network gnosis` built from this release's branch (`8601da69`), on its
+    embedded checkpoint, served block 50,043,324 with the pin's hash. That read was within
+    512 blocks of the node's finalized block, so it was verified through that window and
+    not through the table: the chain under the node's attested head has the pin's hash at
+    the top. The same node served blocks 49,913,856 and 49,468,120 through the table, with
+    the hashes zbox's Geth gives.
+  - **Checked by a running node.** On 2026-12-30 a `myotis-rpcd --network gnosis` built
+    from this release's branch (`db08eb06`), on its embedded checkpoint, was asked for
+    block 50,043,900, above the top. Its gap walk from its attested finalized block
+    (50,047,326, `0x20614ac6…c8b0`) reached the top and found `0x1e14944b…51e7` there: its
+    kept state (`deep-anchors-gnosis.txt`) says `checked`, no alarm. The block came back
+    with the hash zbox's Geth gives.
+  - Now 48,871 entries, 1,563,872 bytes, keccak256 `0xa408c450…fcb7`.
 
 ## Changing a table
 

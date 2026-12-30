@@ -433,11 +433,11 @@ impl ChainConfig {
             // `./gradlew refreshCheckpoint` rewrites both from one fetch, and
             // `java_and_rust_checkpoints_agree` fails if they ever diverge.
             // @checkpoint:mainnet:begin — managed by `./gradlew refreshCheckpoint`
-            // trusted checkpoint: recent finalized mainnet block root (slot 15967616, 2026-12-28, period 1949)
+            // trusted checkpoint: recent finalized mainnet block root (slot 15978240, 2026-12-29, period 1950)
             checkpoint_root: hex32(
-                "f191105019f939a3a6f7edb0ca0d30adb06c8cc1901dd2c06a8bc43c5f493220",
+                "d4d0dec38d0bf55a7f010b31f7d1fd42f612997cc122fdf027fd6035f655b19b",
             ),
-            checkpoint_slot: 15_967_616,
+            checkpoint_slot: 15_978_240,
             // @checkpoint:mainnet:end
             static_peers: MAINNET_STATIC_PEERS.iter().map(|s| s.to_string()).collect(),
             bootstrap_enrs: MAINNET_BOOTSTRAP_ENRS.iter().map(|s| s.to_string()).collect(),
@@ -516,11 +516,11 @@ impl ChainConfig {
             // serving node's trustedNodeSync point, or that node cannot answer
             // the bootstrap for it (docs/guides/dedicated-sepolia-node.md §5).
             // @checkpoint:sepolia:begin — managed by `./gradlew refreshCheckpoint`
-            // trusted checkpoint: recent finalized sepolia block root (slot 11891904, 2026-12-28, period 1451)
+            // trusted checkpoint: recent finalized sepolia block root (slot 11902624, 2026-12-29, period 1452)
             checkpoint_root: hex32(
-                "8262101f0fb694167a3803064edf272f9313063b08111757e0b9561b945bed74",
+                "6c348f4bb70881531c181ed7299c76ab82eaf022a200c7f284afc2cedf337c34",
             ),
-            checkpoint_slot: 11_891_904,
+            checkpoint_slot: 11_902_624,
             // @checkpoint:sepolia:end
             static_peers: SEPOLIA_STATIC_PEERS.iter().map(|s| s.to_string()).collect(),
             bootstrap_enrs: SEPOLIA_BOOTSTRAP_ENRS.iter().map(|s| s.to_string()).collect(),
@@ -598,11 +598,11 @@ impl ChainConfig {
             // anything older than a few periods anyway — and use `-Pperiod=<n>`
             // only to pin a retained state for testing, never one below the floor.
             // @checkpoint:gnosis:begin — managed by `./gradlew refreshCheckpoint`
-            // trusted checkpoint: recent finalized gnosis block root (slot 31888704, 2026-12-28, period 3892)
+            // trusted checkpoint: recent finalized gnosis block root (slot 31914144, 2026-12-29, period 3895)
             checkpoint_root: hex32(
-                "7779cfcac8a13378f95c717f5b63e1eba335de52062ed7d9dc0823ae844f037c",
+                "9950f489f40a874fd407d7f0576a488a2572adb7bbe63f55f76e4acd78aea700",
             ),
-            checkpoint_slot: 31_888_704,
+            checkpoint_slot: 31_914_144,
             // @checkpoint:gnosis:end
             static_peers: GNOSIS_STATIC_PEERS.iter().map(|s| s.to_string()).collect(),
             bootstrap_enrs: GNOSIS_BOOTSTRAP_ENRS.iter().map(|s| s.to_string()).collect(),
@@ -669,11 +669,11 @@ impl ChainConfig {
             // `./gradlew refreshCheckpoint` rewrites both from one fetch, and
             // `java_and_rust_checkpoints_agree` fails if they ever diverge.
             // @checkpoint:chiado:begin — managed by `./gradlew refreshCheckpoint`
-            // trusted checkpoint: pinned chiado block root (slot 26608368, 2026-12-28, period 3248)
+            // trusted checkpoint: recent finalized chiado block root (slot 26633984, 2026-12-29, period 3251)
             checkpoint_root: hex32(
-                "49e13a863b79d6e60f8a8099029b6482c9a65c8def3a090a19b20bcda5e42fec",
+                "eadf2b9c6a0c1021d91606b8d6e564e74e03969d319e18ebe09a637bcda45c58",
             ),
-            checkpoint_slot: 26_608_368,
+            checkpoint_slot: 26_633_984,
             // @checkpoint:chiado:end
             static_peers: CHIADO_STATIC_PEERS.iter().map(|s| s.to_string()).collect(),
             bootstrap_enrs: CHIADO_BOOTSTRAP_ENRS.iter().map(|s| s.to_string()).collect(),
@@ -4154,7 +4154,7 @@ async fn source_catch_up(
         // A source names no fork digest: the size tells the shape, and the processor
         // checks the decoded object against the fork of its attested slot.
         let fork = config.lc_fork_of_chunk(&[], ssz.len(), LightClientUpdate::GLOAS_SIZE);
-        // Nothing signed after now: the store orders by signature slot.
+        // Nothing signed after now: no honest record is.
         match LightClientUpdate::decode_for(fork, &ssz) {
             Ok(update) if update.signature_slot <= slot_estimate => stage_chunk(&mut staged, *period, ssz, fork, SOURCE_KEY),
             Ok(_) => tracing::debug!(period, "lc source: an update signed after the clock, dropped"),
@@ -4294,10 +4294,9 @@ const SOURCE_OPTIMISTIC_TRIES: u32 = 3;
 /// Whether the loop takes the optimistic update `update`, read as the record of
 /// signature slot `asked` at clock slot `now`, on top of a store whose optimistic
 /// header attests slot `held` and whose finalized slot is `finalized`. The signature
-/// slot is not signed, and the store orders by it: so it must be the record's own slot,
-/// not after the clock's, and close to the slot attested; and the header must be newer
-/// than the one held, or an old header under a new signature slot would move the head
-/// back.
+/// slot is not signed: so it must be the record's own slot, not after the clock's, and
+/// close to the slot attested; and the header must be newer than the one held (the store
+/// takes no other either; here it saves the signature check).
 fn optimistic_takes(update: &LightClientOptimisticUpdate, asked: u64, now: u64, held: u64, finalized: u64) -> bool {
     let attested = update.attested_header.beacon.slot;
     update.signature_slot == asked
@@ -4321,7 +4320,9 @@ async fn source_optimistic(config: &ChainConfig, processor: &mut LightClientProc
     }
     let Some(source) = lc_source(config).filter(|source| source.ready()) else { return false };
     let now = config.current_slot_estimate();
-    if processor.store.optimistic_slot() + SOURCE_OPTIMISTIC_LAG_SLOTS < now {
+    // By the slot the header attests: the signature slot kept beside it is not signed,
+    // and a peer that raised it would keep the source from being asked.
+    if processor.store.optimistic_attested_slot() + SOURCE_OPTIMISTIC_LAG_SLOTS < now {
         pace.optimistic_engaged = true;
     }
     if !pace.optimistic_engaged || now < SOURCE_OPTIMISTIC_MAX_GAP || pace.optimistic_asked == Some(now) || pace.optimistic_from.is_some_and(|from| Instant::now() < from) {
@@ -5049,11 +5050,12 @@ fn publish_stale_anchor(
 }
 
 /// The beacon slot of `store`'s optimistic header's own block, 0 before it
-/// holds one — the status's optimistic slot (#658). The store tracks the
-/// update's signature slot instead, one or more above it, which is what its
-/// advance checks and snapshot compare, never a slot any block was proposed at.
+/// holds one — the status's optimistic slot (#658), and what the store orders
+/// its optimistic header by (#774). The store also keeps the signature slot of
+/// the update that brought the header, one or more above it, which its snapshot
+/// carries and nothing compares: never a slot any block was proposed at.
 fn optimistic_block_slot(store: &LightClientStore) -> u64 {
-    store.optimistic_header().map_or(0, |h| h.beacon.slot)
+    store.optimistic_attested_slot()
 }
 
 /// Dial a few more pool peers while the host holds fewer connections than
@@ -5483,10 +5485,10 @@ mod tests {
         assert_eq!(c.fork_schedule.lc_fork_at_slot(16_179_199), LcFork::PreGloas);
         assert_eq!(c.fork_schedule.lc_fork_at_slot(16_179_200), LcFork::Gloas);
         // @checkpoint:mainnet:test:begin — managed by `./gradlew refreshCheckpoint`
-        assert_eq!(c.checkpoint_slot, 15_967_616);
+        assert_eq!(c.checkpoint_slot, 15_978_240);
         assert_eq!(
             hex_str(&c.checkpoint_root),
-            "f191105019f939a3a6f7edb0ca0d30adb06c8cc1901dd2c06a8bc43c5f493220"
+            "d4d0dec38d0bf55a7f010b31f7d1fd42f612997cc122fdf027fd6035f655b19b"
         );
         // @checkpoint:mainnet:test:end
         assert_eq!(
@@ -5640,10 +5642,10 @@ mod tests {
         assert_eq!(sig(11_296_768), [0x90, 0x00, 0x00, 0x75]);
         assert_eq!(sig(11_296_769), [0x90, 0x00, 0x00, 0x76]);
         // @checkpoint:sepolia:test:begin — managed by `./gradlew refreshCheckpoint`
-        assert_eq!(c.checkpoint_slot, 11_891_904);
+        assert_eq!(c.checkpoint_slot, 11_902_624);
         assert_eq!(
             hex_str(&c.checkpoint_root),
-            "8262101f0fb694167a3803064edf272f9313063b08111757e0b9561b945bed74"
+            "6c348f4bb70881531c181ed7299c76ab82eaf022a200c7f284afc2cedf337c34"
         );
         // @checkpoint:sepolia:test:end
         assert_eq!(
@@ -5757,10 +5759,10 @@ mod tests {
         assert_eq!(c.fork_schedule.version_for_signature_slot(27_435_008), [0x05, 0, 0, 0x64]);
         assert_eq!(c.fork_schedule.version_for_signature_slot(27_435_009), [0x06, 0, 0, 0x64]);
         // @checkpoint:gnosis:test:begin — managed by `./gradlew refreshCheckpoint`
-        assert_eq!(c.checkpoint_slot, 31_888_704);
+        assert_eq!(c.checkpoint_slot, 31_914_144);
         assert_eq!(
             hex_str(&c.checkpoint_root),
-            "7779cfcac8a13378f95c717f5b63e1eba335de52062ed7d9dc0823ae844f037c"
+            "9950f489f40a874fd407d7f0576a488a2572adb7bbe63f55f76e4acd78aea700"
         );
         // @checkpoint:gnosis:test:end
         assert_eq!(
@@ -5858,10 +5860,10 @@ mod tests {
         assert_eq!(c.fork_schedule.version_for_signature_slot(21_651_456), [0x05, 0, 0, 0x6f]);
         assert_eq!(c.fork_schedule.version_for_signature_slot(21_651_457), [0x06, 0, 0, 0x6f]);
         // @checkpoint:chiado:test:begin — managed by `./gradlew refreshCheckpoint`
-        assert_eq!(c.checkpoint_slot, 26_608_368);
+        assert_eq!(c.checkpoint_slot, 26_633_984);
         assert_eq!(
             hex_str(&c.checkpoint_root),
-            "49e13a863b79d6e60f8a8099029b6482c9a65c8def3a090a19b20bcda5e42fec"
+            "eadf2b9c6a0c1021d91606b8d6e564e74e03969d319e18ebe09a637bcda45c58"
         );
         // @checkpoint:chiado:test:end
         assert_eq!(
@@ -7025,6 +7027,23 @@ mod tests {
         assert!(pace.optimistic_engaged);
         assert!(!source_optimistic(&config, &mut processor, &mut pace, true).await);
         assert!(!pace.optimistic_engaged);
+        // A head whose update came with a raised signature slot (it is not signed) is as
+        // old as the slot it attests: the source is asked for the next one all the same.
+        {
+            let Some((mut held, updates, _)) = corpus() else { return };
+            walk.lc_source.set(Arc::new(CorpusSource { first, updates, finality: None, asked: Default::default() }));
+            while source_catch_up(&walk, &mut held, &mut ResumeGuard::fresh(), &mut 0u64).await == SOURCE_SPAN as usize {}
+            let mut raised = LightClientFinalityUpdate::decode(&finality).expect("decodes");
+            let attested = raised.attested_header.beacon.slot;
+            raised.signature_slot += 40;
+            assert_eq!(held.apply_finality_update(&raised), myotis_consensus::store::FinalityOutcome::Advanced);
+            assert_eq!(held.store.optimistic_slot(), signed + 40);
+            let later = config_at(attested + SOURCE_OPTIMISTIC_LAG_SLOTS + 1);
+            let asked = source(vec![]);
+            later.lc_source.set(asked.clone());
+            source_optimistic(&later, &mut held, &mut SourcePace::default(), false).await;
+            assert!(!asked.asked.lock().unwrap().is_empty(), "the source is asked");
+        }
         // The store's head is current now: not asked at all.
         assert!(!source_optimistic(&config, &mut processor, &mut SourcePace::default(), false).await);
         assert_eq!(live.asked.lock().unwrap().len(), 3);
@@ -7084,7 +7103,7 @@ mod tests {
         let epoch = CORPUS_SLOT / config.slots_per_epoch;
         let before = processor.store.finalized_slot();
         // A clock one slot before the update was signed: not taken, although it would
-        // verify. (The signature slot is not signed, and the store orders by it.)
+        // verify. (The signature slot is not signed.)
         let signed = LightClientFinalityUpdate::decode(&applies).expect("decodes").signature_slot;
         let early = config_at(signed - 1);
         let early_source = source(&applies);

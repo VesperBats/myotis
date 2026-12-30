@@ -231,7 +231,7 @@ slot).
   function every update goes through), its execution data bound to its body, and a
   signature slot after the attested one, which is after the finalized slot. It moves
   the optimistic header only, and only to a header that attests a later slot than the
-  one held (the signature slot is not signed, and the store orders by it); the
+  one held (the signature slot is not signed); the
   finalized header and the committees are not touched. This is the spec's
   `process_light_client_optimistic_update`, with the two-thirds bar this engine sets
   for every sync aggregate in place of the spec's lower one. The reader crate's own
@@ -251,8 +251,8 @@ slot).
   update's signature slot is the record's own slot, not after the clock's, and at most
   8 slots after the slot it attests; and the attested slot is above the one the store's
   optimistic header attests, and above the finalized slot. The signature slot is not
-  signed and the store orders by it, so without this an old header under a new
-  signature slot would move the head back.
+  signed; the store takes no older header either (#774), and this saves the signature
+  check of one.
 - **The engine** (`SwarmLc::optimistic`): the record of the head dataset's owner, where
   the catalog's head entry lists kind 18. Behind the setting `lightClient`, like the rest of
   the light-client reads.

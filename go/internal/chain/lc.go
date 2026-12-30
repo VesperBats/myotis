@@ -45,11 +45,11 @@ func ConsensusMainnet() *Consensus {
 	return &Consensus{
 		GenesisTime:           1606824023,
 		GenesisValidatorsRoot: common.HexToHash("0x4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95"),
-		// @checkpoint:mainnet — slot 15967616 (period 1949), taken
-		// 2026-12-28, the same anchor both other engines ship
+		// @checkpoint:mainnet — slot 15978240 (period 1950), taken
+		// 2026-12-29, the same anchor both other engines ship
 		// (TestCheckpointMatchesRustEngine keeps the three in lockstep).
-		CheckpointRoot: common.HexToHash("0xf191105019f939a3a6f7edb0ca0d30adb06c8cc1901dd2c06a8bc43c5f493220"),
-		CheckpointSlot: 15967616,
+		CheckpointRoot: common.HexToHash("0xd4d0dec38d0bf55a7f010b31f7d1fd42f612997cc122fdf027fd6035f655b19b"),
+		CheckpointSlot: 15978240,
 		// BPO2 (Fusaka) blob schedule entry (EIP-7892), the params folded
 		// into the fork digest from that epoch on — sync.rs:334-336. With
 		// the default (epoch 0) the pre-Fulu digest formula stands.
