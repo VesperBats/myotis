@@ -32,10 +32,10 @@ its trust anchors and release checks.
 ### Added
 
 - **Ethereum mainnet is read from Swarm first**, on desktop and Android and in the
-  Android and desktop engine library, the daemon and `myotis-rpcd` (Rust engine).
-  Account state, storage and code, light-client updates, block bodies and
-  receipts, and the lookup of older transactions are asked of the Swarm network
-  before the node's peers, through the embedded Swarm light node. Every answer is
+  Android and desktop engine library, the daemon, and `myotis-rpcd` built with
+  `--features swarm` (Rust engine). Account state, storage and code, light-client
+  updates, and block bodies and receipts are asked of the Swarm network before the
+  node's peers, through the embedded Swarm light node. Every answer is
   checked on the device against a block the light client verified, as a peer's
   answer is. Where Swarm lacks the data, is too slow or fails the check, the
   peers are asked; while it does not deliver, it is left alone for 5 seconds,
@@ -49,9 +49,11 @@ its trust anchors and release checks.
   on mobile data too, and what it asks for narrows down which accounts the user
   looks at, as asking a peer does (`docs/how-it-works/privacy-and-tor.md`). Its
   traffic is not in the data usage the apps show.
-- Older transactions are found by their hash through the index on Swarm:
-  `eth_getTransactionByHash` and the receipt answered `null` once a transaction
-  was older than the newest blocks the node scans.
+- Older transactions are found by their hash, as far back as the index on Swarm
+  reaches (block 26,570,368 in the catalog shipped): it is asked when the scan of
+  the newest blocks did not find the hash. Before, `eth_getTransactionByHash` and
+  the receipt answered `null` for them. For a transaction older than the index,
+  `null` still means not found by this node.
 - A Swarm row on the Status screen (in Expert mode), and `swarm` in `myotis_status` and the
   daemon's `status`: what is read from Swarm, whether the node is ready, its
   peers, and the catalog of datasets in use.

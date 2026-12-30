@@ -193,7 +193,8 @@ engine cannot see that; tell it on every connectivity change with
 (from `ConnectivityManager`'s `NET_CAPABILITY_NOT_METERED`). Add the networks
 up for the app's total. docs/how-it-works/data-usage.md has what is and is not counted.
 
-**Swarm first (from v0.1.28).** On Ethereum mainnet the engine asks the Swarm network
+**Swarm first (from v0.1.28; Android and desktop, not the iOS module).** On Ethereum
+mainnet the engine asks the Swarm network
 before its peers for state, light-client updates, blocks and transaction lookups, through
 an embedded light node, and checks every answer on the device. It is on without a call.
 What an embedder should know:
@@ -207,8 +208,14 @@ What an embedder should know:
   raises its own limit.
 - The node opens connections to Swarm peers from the user's IP, on metered networks too
   (docs/how-it-works/privacy-and-tor.md). Its traffic is not in the `dataUsage` counters.
-- The peers alone: `engine.setSwarmSettingsJson("{}")` before a chain starts, or at any
-  time; the settings are in the Javadoc of `MyotisEngine`. `StatusSnapshot.swarm()` says
+- The embedded node (`ant`) handles input from arbitrary Swarm peers inside the host's
+  process, and the library is built with `panic = "abort"`: a panic there ends the app. The
+  code was audited by reading and no panic a peer can reach was found; parts of the node
+  were not read, and nothing was fuzzed. The full audit is
+  [#1015](https://github.com/VesperBats/myotis/issues/1015), the record
+  [swarm-client-part8.md](../ideas/swarm-client-part8.md).
+- The peers alone: `engine.setSwarmSettingsJson("{}")` before the first chain starts keeps
+  the node from starting at all; at any later time it stops it; the settings are in the Javadoc of `MyotisEngine`. `StatusSnapshot.swarm()` says
   what is on and whether the node is ready.
 
 **Log history for a protocol (`eth_getLogs`).** The engine indexes the logs of
