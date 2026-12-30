@@ -1,13 +1,22 @@
 {
   "chain_id": 100,
   "k": 1024,
-  "entries": 48310,
-  "last_entry_block": 49468416,
-  "top_block": 49469393,
-  "top_hash": "0x432535a00c6b7659aec02ce7ff34b693a9e4b36a04110b66e7d5f87e0f1f90e0",
+  "entries": 48871,
+  "last_entry_block": 50042880,
+  "top_block": 50043324,
+  "top_hash": "0x1e14944b3781be8f1053d7048a918dd09a2b0074d587dcbc14ecbef86a3451e7",
   "top_pinned_by": "the caller (--top-hash)",
   "genesis_hash": "0x4f1dd23188aab3a76b463e4af801b52b1248ef073c648cbdc4c9333d3da79756",
-  "table_keccak256": "0xaf23cdadb52bd536eccc8fc73c5af7a50c26d5c7152ddf4833f3db0d22de45eb",
-  "source_client": "erigon/3.8.1-cf6f1413/linux-amd64/go1.27.3",
-  "generated_unix": 1795652315
+  "table_keccak256": "0xa408c45025cdff82786a014733dbf47046f52f1bd289c195909e66a603e9fcb7",
+  "source_client": "Geth/v1.17.5-stable-9de57941/linux-amd64/go1.24.0",
+  "generated_unix": 1798575280,
+  "extended_from": [
+    {
+      "top_block": 49469393,
+      "top_hash": "0x432535a00c6b7659aec02ce7ff34b693a9e4b36a04110b66e7d5f87e0f1f90e0",
+      "top_pinned_by": "the caller (--top-hash)",
+      "source_client": "erigon/3.8.1-cf6f1413/linux-amd64/go1.27.3",
+      "table_keccak256": "0xaf23cdadb52bd536eccc8fc73c5af7a50c26d5c7152ddf4833f3db0d22de45eb"
+    }
+  ]
 }

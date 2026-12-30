@@ -19,6 +19,12 @@ its trust anchors and release checks.
 
 ## [Unreleased]
 
+## [0.1.27] - 2026-12-30
+
+Update now: this release closes a way for a consensus peer to hold a node's head
+on an old block (see Security). Besides that fix and refreshed trust anchors
+nothing changes; the engine ABI stays 64.
+
 ### Security
 
 - **A light-client server could take a node's head back to an older block and
@@ -40,6 +46,15 @@ its trust anchors and release checks.
   the consensus specification has it, and an update whose slots are out of
   order (`signature_slot > attested slot >= finalized slot`) is refused
   (#1009, #774).
+
+### Changed
+
+- Trust anchors: the embedded checkpoints of mainnet, Gnosis, Sepolia and
+  Chiado moved to 2026-12-29 (mainnet slot 15,978,240, Gnosis slot 31,914,144,
+  Sepolia slot 11,902,624, Chiado slot 26,633,984) in the Java and Rust
+  engines, and mainnet's in the Go engine too. The mainnet checkpoint table
+  reaches block 26,737,486, and Gnosis Chain's block 50,043,324 (it ended at
+  49,469,393, of 2026-11-26).
 
 ## [0.1.26] - 2026-12-28
 
@@ -953,7 +968,8 @@ MetaMask; ENS with CCIP-Read; mainnet and Gnosis Chain; the Android app, the
 shared Compose Multiplatform UI and the macOS dmg; and `:myotis-api`, the
 engine contract (#1 to #123).
 
-[Unreleased]: https://github.com/biafra23/myotis/compare/v0.1.26...HEAD
+[Unreleased]: https://github.com/biafra23/myotis/compare/v0.1.27...HEAD
+[0.1.27]: https://github.com/biafra23/myotis/compare/v0.1.26...v0.1.27
 [0.1.26]: https://github.com/biafra23/myotis/compare/v0.1.25...v0.1.26
 [0.1.25]: https://github.com/biafra23/myotis/compare/v0.1.24...v0.1.25
 [0.1.24]: https://github.com/biafra23/myotis/compare/v0.1.23...v0.1.24
