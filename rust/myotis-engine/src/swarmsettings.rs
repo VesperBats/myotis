@@ -240,13 +240,15 @@ pub fn set_json(json: &str) -> String {
             let Ok(mut current) = SETTINGS.lock() else {
                 return eljson::error_json("Swarm settings lock poisoned");
             };
-            if *current != settings {
+            #[cfg_attr(not(feature = "swarm"), allow(unused_variables))]
+            let changed = *current != settings;
+            if changed {
                 tracing::info!(?settings, "Swarm settings changed");
             }
             *current = settings;
             // Under the lock, so that of two changes the later one's switches stand.
             #[cfg(feature = "swarm")]
-            crate::swarmstate::settings_changed(settings);
+            crate::swarmstate::settings_changed(settings, changed);
             "{}".to_string()
         }
         Err(why) => eljson::invalid_params_json(&why),

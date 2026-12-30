@@ -164,7 +164,7 @@ mod running {
     }
 
     /// The node that runs now, if one does, of whichever network: never starts one.
-    pub fn current() -> Option<(Network, Arc<SwarmNode>)> {
+    fn current() -> Option<(Network, Arc<SwarmNode>)> {
         let slot = NODE.lock().ok()?;
         slot.as_ref().map(|r| (r.network.clone(), Arc::clone(&r.node)))
     }
@@ -182,7 +182,7 @@ mod running {
 }
 
 #[cfg(feature = "swarm")]
-pub use running::{current, mainnet, node, stop, StartError};
+pub use running::{mainnet, node, stop, StartError};
 
 #[cfg(all(feature = "swarm", test))]
 pub use running::running;

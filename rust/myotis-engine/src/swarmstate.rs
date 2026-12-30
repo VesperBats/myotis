@@ -860,17 +860,9 @@ impl<S: RawChunks> StateSource for SwarmState<S> {
 /// once.
 pub struct EngineNode;
 
-fn mainnet_node() -> Option<Arc<myotis_swarm::SwarmNode>> {
-    match crate::swarmnode::current() {
-        Some((crate::swarmnode::Network::Mainnet, node)) => Some(node),
-        // A local network holds none of the datasets the catalog names.
-        _ => None,
-    }
-}
-
 impl RawChunks for EngineNode {
     fn raw(&self, address: [u8; 32], expect_missing: bool) -> impl std::future::Future<Output = Result<Option<Vec<u8>>, myotis_swarm::SwarmError>> + Send {
-        let node = mainnet_node();
+        let node = crate::swarmnode::mainnet();
         async move {
             match node {
                 Some(node) => node.chunk(address, expect_missing).await,
@@ -880,7 +872,7 @@ impl RawChunks for EngineNode {
     }
 
     fn peers(&self) -> Option<u32> {
-        Some(mainnet_node().map_or(0, |node| node.connected_peers()))
+        Some(crate::swarmnode::mainnet().map_or(0, |node| node.connected_peers()))
     }
 }
 
@@ -921,11 +913,13 @@ fn latest_from_swarm(settings: crate::swarmsettings::Settings) -> bool {
 fn follow_latest<S: RawChunks>(state: &SwarmState<S>, reader: &myotis_net::el::reader::ElReader) {
     let settings = crate::swarmsettings::get();
     let asked = settings.state && !crate::swarmnode::tor_on() && !state.0.fetch.peers().is_some_and(|peers| peers < crate::swarmsettings::READY_PEERS);
+    let open = reader.state_source_open();
+    // Looked for only where it is used: to serve `latest` at, or for a try.
+    let asked = asked && (latest_from_swarm(settings) || !open);
     let newest = match (asked, reader.light_client_head_number()) {
         (true, Some(head)) => state.newest(head),
         _ => None,
     };
-    let open = reader.state_source_open();
     if let (false, Some(ready)) = (open, &newest) {
         reader.try_state_source_at(ready.state_root.0, ready.block);
     }
@@ -948,15 +942,18 @@ pub fn catalog_in_use() -> Option<(Option<(String, u64)>, Option<u64>)> {
     Some((current.feed.map(|(owner, index)| (format!("{owner:#x}"), index)), current.at))
 }
 
-/// The host changed the settings (called while they cannot change again): the state
+/// The host set the settings, to others than before if `changed` (called while they cannot
+/// change again): the state
 /// reader's own switch follows at once, so does the block `latest` is served at, and
 /// with every dataset off the node is no longer wanted. The other readers ask the settings
 /// when they are asked; a node that is wanted again is the keeper's to start.
-pub fn settings_changed(settings: crate::swarmsettings::Settings) {
+pub fn settings_changed(settings: crate::swarmsettings::Settings, changed: bool) {
     if let Some(state) = STATE.get() {
         state.set_on(settings.state);
         // What is on now is asked at once, however it did before.
-        state.start_over();
+        if changed {
+            state.start_over();
+        }
     }
     // `latest` follows from this call: the limit in force, and the light client's head
     // again where Swarm's block may no longer be served.

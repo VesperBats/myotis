@@ -261,12 +261,21 @@ fn through<T: Send + 'static, U: Send + 'static>(
     }
 }
 
+/// A read of state, as a try repeats it.
+#[derive(Clone, Copy)]
+enum StateRead {
+    Account([u8; 20]),
+    Storage([u8; 20], [u8; 32]),
+    Code([u8; 20]),
+}
+
 /// A source of state asked through its gate.
 pub struct GatedState {
     source: Arc<dyn StateSource>,
     gate: Arc<Gate>,
-    /// The account asked for last: what a try reads.
-    last: Mutex<Option<[u8; 20]>>,
+    /// The read asked for last, which is one of those that closed the gate: what a try
+    /// repeats.
+    last: Mutex<Option<StateRead>>,
 }
 
 impl GatedState {
@@ -274,14 +283,14 @@ impl GatedState {
         GatedState { source, gate: Gate::new("state", STATE_BUDGET), last: Mutex::default() }
     }
 
-    /// `read` of `address`, asked first while the gate is open. A closed one is opened by
+    /// The read `what`, asked first while the gate is open. A closed one is opened by
     /// [`StateSource::try_at`] alone.
-    fn read<T: Send + 'static>(&self, address: [u8; 20], read: impl FnOnce() -> Answer<T>) -> Answer<T> {
+    fn read<T: Send + 'static>(&self, what: StateRead, read: impl FnOnce() -> Answer<T>) -> Answer<T> {
         if !self.gate.open() {
             return Box::pin(std::future::ready(None));
         }
         if let Ok(mut last) = self.last.lock() {
-            *last = Some(address);
+            *last = Some(what);
         }
         through(&self.gate, read, Some)
     }
@@ -300,9 +309,13 @@ impl StateSource for GatedState {
         if self.gate.open() || !self.source.on() {
             return;
         }
-        let Some(address) = self.last.lock().ok().and_then(|last| *last) else { return };
+        let Some(last) = self.last.lock().ok().and_then(|last| *last) else { return };
         if self.gate.turn() == Turn::Try {
-            try_beside(&self.gate, || self.source.account(state_root, block, address), Some);
+            match last {
+                StateRead::Account(address) => try_beside(&self.gate, || self.source.account(state_root, block, address), Some),
+                StateRead::Storage(address, position) => try_beside(&self.gate, || self.source.storage(state_root, block, address, position), Some),
+                StateRead::Code(address) => try_beside(&self.gate, || self.source.code(state_root, block, address), Some),
+            }
         }
     }
 
@@ -315,15 +328,15 @@ impl StateSource for GatedState {
     }
 
     fn account(&self, state_root: [u8; 32], block: u64, address: [u8; 20]) -> statesource::Answer<AccountValues> {
-        self.read(address, || self.source.account(state_root, block, address))
+        self.read(StateRead::Account(address), || self.source.account(state_root, block, address))
     }
 
     fn storage(&self, state_root: [u8; 32], block: u64, address: [u8; 20], position: [u8; 32]) -> statesource::Answer<(AccountValues, Vec<u8>)> {
-        self.read(address, || self.source.storage(state_root, block, address, position))
+        self.read(StateRead::Storage(address, position), || self.source.storage(state_root, block, address, position))
     }
 
     fn code(&self, state_root: [u8; 32], block: u64, address: [u8; 20]) -> statesource::Answer<Vec<u8>> {
-        self.read(address, || self.source.code(state_root, block, address))
+        self.read(StateRead::Code(address), || self.source.code(state_root, block, address))
     }
 }
 
@@ -596,8 +609,12 @@ mod tests {
                 read.await.map(|_| values)
             })
         }
+        /// No slot is ever delivered.
         fn storage(&self, _: [u8; 32], _: u64, _: [u8; 20], _: [u8; 32]) -> statesource::Answer<(AccountValues, Vec<u8>)> {
-            Box::pin(std::future::ready(None))
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                None
+            })
         }
         fn code(&self, _: [u8; 32], _: u64, _: [u8; 20]) -> statesource::Answer<Vec<u8>> {
             Box::pin(std::future::ready(None))
@@ -637,6 +654,17 @@ mod tests {
         assert!(!gated.open());
         gated.start_over();
         assert!(gated.open());
+        // A gate that slot reads closed is not opened by an account that comes out.
+        src.0.set(true, 100);
+        for _ in 0..SLOW_MISSES {
+            assert!(gated.storage([0; 32], 7, [1; 20], [2; 32]).await.is_none());
+        }
+        for wait in [5, 10, 20] {
+            secs(wait).await;
+            gated.try_at([0; 32], 7);
+            secs(2).await;
+            assert!(!gated.open());
+        }
     }
 
     #[tokio::test(start_paused = true)]
