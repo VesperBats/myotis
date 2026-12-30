@@ -65,3 +65,40 @@ each read from what is known then (part 7: 60 seconds), at no cost.
   judgement, not on measurements.
 - A dataset whose records usually take longer than a read's budget keeps its gate shut
   although it delivers. The live tests look for that.
+
+## Live test, 2026-12-30, Ethereum mainnet
+
+`myotis-rpcd` with no Swarm setting, a fresh data directory, on a server; one read a
+second in a wallet's mix (balances of three accounts again and again, balances of others,
+ERC-20 `balanceOf`, the newest block whole, blocks 300 to 150,000 back whole). Every answer
+was compared with a Geth node of the owner's: none differed for a block that node had.
+
+**What it found.** The vendored node never asked its peers for the free refresh of its
+debt, because the one command `rust/swarm` uses kept no account of it
+(`rust/vendor/ant-patches/0004`). After a few chunks every peer refused with "debt limit
+reached". The same load, before and after that patch:
+
+| Asked of Swarm first | before: answered / not | after: answered / not |
+|---|---|---|
+| state | 12 / 44 | 202 / 22 |
+| older blocks | 11 / 14 | 31 / 0 |
+| newest blocks | 21 / 16 | 31 / 0 |
+| refusals by peers | thousands | 0 |
+
+Before it, the gates closed again and again; after it, none closed. The 22 misses are reads
+that ran out of their 2 seconds.
+
+| Read, after the patch | median | 9 of 10 within | longest |
+|---|---|---|---|
+| balance, account seen before | 0.3 s | 0.8 s | 2.2 s |
+| balance, other account | 0.7 s | 1.1 s | 2.1 s |
+| ERC-20 `balanceOf` | 1.2 to 1.8 s | 2.9 to 3.5 s | 5.0 s |
+| newest block, whole | 0.8 s | 1.8 s | 2.1 s |
+| older block, whole | 1.3 s | 2.5 s | 2.7 s |
+
+`latest` was 24 to 25 seconds old in the median and 50 at most, by its timestamp. The Swarm
+node was ready within 75 seconds of the start. A transaction 1,000 and one 30,000 blocks
+back were found through the index in 15 to 16 seconds each; one 400,000 back was not found
+(the index does not reach it).
+
+Not tested yet: a phone, a metered or slow connection, the data used.

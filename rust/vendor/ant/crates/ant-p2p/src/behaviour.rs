@@ -3280,12 +3280,24 @@ fn handle_control_command(
             let cache = state.cache_for_request(bypass_cache);
             let disk_cache = state.disk_cache_for_request(bypass_cache);
             let control = control.clone();
+            // What a peer delivers is debited there whoever asked for it. Without
+            // the shared mirror this read's debt is never due for a refresh, and a
+            // node that reads through this command alone runs every peer into
+            // "debt limit reached" and stays there.
+            let payment_notify = state.payment_notify.clone();
+            let accounting = state.accounting.clone();
             tokio::spawn(async move {
                 let mut builder = ant_retrieval::RoutingFetcher::new(control, peers_rx)
                     .with_cache(cache)
                     .with_fast_miss(fast_miss);
                 if let Some(disk) = disk_cache {
                     builder = builder.with_disk_cache(disk);
+                }
+                if let Some(tx) = payment_notify {
+                    builder = builder.with_payment_notify(tx);
+                }
+                if let Some(acc) = accounting {
+                    builder = builder.with_accounting(acc);
                 }
                 let fetcher = builder;
                 let reply = match fetcher.fetch(reference).await {

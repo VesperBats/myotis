@@ -65,6 +65,14 @@ patch file and its entry here (the script stops on a patch that no longer applie
   network lives on a LAN and keeps `allow_private_dials`). The PR's row in ant's
   `docs/ffi-parity-audit.md` is not vendored, so the patch leaves it out.
 
+- `ant-patches/0004-raw-chunk-accounting.patch`, not sent upstream yet (ant's `main` has the
+  gap at `dc2d087c`, 0.5.81). `ControlCommand::GetChunkRaw`, the one command `rust/swarm`
+  uses, hands its fetcher the shared accounting mirror and the pseudosettle driver's channel,
+  as every other read does. Why: without them the debt of these reads is never recorded, so
+  the free refresh is never asked for, and each peer refuses after a few chunks ("debt limit
+  reached") until it disconnects. Measured on mainnet, 2026-12-30
+  (docs/ideas/swarm-client-part9.md).
+
 The third open item, freedom-hq/ant#271 (a panic on peer input aborts the host under
 `panic = "abort"`), has no patch: accepted for now (owner's decision, 2026-11-24), the issue
 open (`rust/swarm/src/lib.rs`).
