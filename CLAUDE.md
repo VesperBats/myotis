@@ -326,7 +326,8 @@ Full text of the rule, the carve-outs and their boundaries: `.claude/agent/data-
   answer. The engine's bound on the anchor's age holds for lc1 too. The catalog
   (a feed; default in the release, replaceable at run time) says where the
   datasets are and makes nothing verified. No release reads from Swarm by default
-  before `ant` is audited for panics a peer can cause.
+  before `ant` is audited for panics a peer can cause; the owner accepted the
+  audit by reading for v0.1.28 on, the full one is #1015 (2026-12-30).
 - Four bounded carve-outs exist, each an owner's decision: `roost` may relay
   *self-verifying* consensus objects from a local beacon node, the log index
   may serve a seeded history of a root-committing protocol, at a

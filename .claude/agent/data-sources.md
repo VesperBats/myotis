@@ -164,6 +164,13 @@
     by a patch in `rust/vendor/ant-patches`. A re-vendoring repeats the audit for
     what changed. The acceptance of 2026-11-24 below covers only users who
     turned the reader on themselves.
+    **Exception (owner's decision, 2026-12-30, "Accept the risk for
+    now"):** from v0.1.28 on, releases read from Swarm by default on
+    the audit by reading recorded in docs/ideas/swarm-client-part8.md,
+    which found no panic a peer can reach and did not read all of
+    `ant`. The full audit, with fuzzing, is VesperBats/myotis#1015.
+    Until it is closed, a panic a peer can reach is fixed in the next
+    release, and the accepted risk covers every user.
 - **Carve-out for myotis-operated serving infrastructure (owner's decision,
   2026-08-08).** The rules above govern the **wallet**. `roost`, the dedicated
   light-client server (`rust/roost`, docs/design-history/lc-server-design.md), MAY source
@@ -275,8 +282,11 @@
       refused.
     - **Vendored with a patch series**: ant is upstream's commit
       (`rust/vendor/ant`) plus the patches in `rust/vendor/ant-patches`
-      (owner's decision, 2026-11-24). Each patch is sent upstream as a PR and
-      dropped once upstream has merged it.
+      (owner's decision, 2026-11-24). Upstream should get a patch where
+      it fits there, but a patch may be carried without that, and
+      nothing is sent upstream without the owner's word (owner's
+      decision, 2026-12-30). A patch that upstream has is dropped at
+      the next re-vendoring.
     - **A panic in ant ends the host process**: on input from any Swarm peer,
       under `panic = "abort"`. Accepted for now (freedom-hq/ant#271, open;
       owner's decision, 2026-11-24).
