@@ -730,3 +730,54 @@ fn a_mainnet_optimistic_update_decodes_from_its_wire_bytes() {
     assert!(u.sync_aggregate.count_participants() * 3 >= SYNC_COMMITTEE_SIZE * 2);
     assert!(LightClientOptimisticUpdate::decode_gloas(&ssz).is_err());
 }
+
+/// An update's signature slot is not covered by its signature. A genuine older update
+/// with that slot raised must neither take the optimistic header back nor keep a newer
+/// honest update out.
+#[test]
+fn a_raised_signature_slot_neither_takes_the_head_back_nor_holds_it() {
+    let keys = keys();
+    let mut p = processor(&keys);
+    let older = electra_finality(&keys, 256, G - 40);
+    let newer = electra_finality(&keys, 256, G - 8);
+    assert!(p.process_finality_update(&newer));
+    assert_eq!(p.store.optimistic_header().unwrap().beacon.slot, G - 8);
+
+    // The older one, signed "later" than the newer (same fork, same period): it still
+    // verifies, and moves nothing.
+    let mut raised = older.clone();
+    raised.signature_slot = G - 1;
+    assert!(p.process_finality_update(&raised));
+    assert_eq!(p.store.optimistic_header().unwrap().beacon.slot, G - 8, "not back to an older header");
+    assert_eq!(p.apply_finality_update(&raised), myotis_consensus::store::FinalityOutcome::Stale);
+
+    // The newest honest update, its own signature slot below the raised one, is taken.
+    let next = electra_finality(&keys, 256, G - 6);
+    assert_eq!(p.apply_finality_update(&next), myotis_consensus::store::FinalityOutcome::Advanced);
+    assert_eq!(p.store.optimistic_header().unwrap().beacon.slot, G - 6, "not held back");
+
+    // The newest header under a raised signature slot is the head, and the next honest
+    // one after it still is.
+    let mut ahead = electra_finality(&keys, 256, G - 5);
+    ahead.signature_slot = G - 1;
+    assert!(p.process_finality_update(&ahead));
+    assert_eq!(p.store.optimistic_header().unwrap().beacon.slot, G - 5);
+    assert!(p.process_finality_update(&electra_finality(&keys, 256, G - 4)));
+    assert_eq!(p.store.optimistic_header().unwrap().beacon.slot, G - 4);
+}
+
+#[test]
+fn an_update_whose_slots_are_out_of_order_is_refused() {
+    let keys = keys();
+    let mut p = processor(&keys);
+    let good = electra_finality(&keys, 256, G - 8);
+    // Signed at the slot it attests, and before it.
+    for signature_slot in [G - 8, G - 9] {
+        let mut u = good.clone();
+        u.signature_slot = signature_slot;
+        assert!(!p.process_finality_update(&u), "signed at {signature_slot}");
+    }
+    // Finalizing a slot after the one it attests.
+    assert!(!p.process_finality_update(&electra_finality(&keys, G - 4, G - 8)));
+    assert!(p.process_finality_update(&good));
+}

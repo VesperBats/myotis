@@ -1,15 +1,15 @@
 {
   "chain_id": 1,
   "k": 1024,
-  "entries": 26101,
-  "last_entry_block": 26726400,
-  "top_block": 26726488,
-  "top_hash": "0xb1c2c3e10af49f20630b5b26f599cb144e9471ef71a98f00a9f605f8fd0b3c60",
+  "entries": 26111,
+  "last_entry_block": 26736640,
+  "top_block": 26737486,
+  "top_hash": "0xc4f96630882d9f9572d123a236b3d725e3cc6b165b597c16237f7b4e07163d3d",
   "top_pinned_by": "the finalized block of the source node (erigon/3.8.1-cf6f1413/linux-amd64/go1.27.3), cross-checked against Geth/v1.17.7-stable-3d858f85/linux-amd64/go1.27.1: 203 entries and the top block equal",
   "genesis_hash": "0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3",
-  "table_keccak256": "0x98afa51c51391001f22e7ca957c2eb31a4e788b480983a0cade08d223f10c751",
+  "table_keccak256": "0xb040c6ea9f091e1d0d57eb69d42c6a53cfbd24f9cdcfca8f5bad58a20dc8fad3",
   "source_client": "erigon/3.8.1-cf6f1413/linux-amd64/go1.27.3",
-  "generated_unix": 1798433712,
+  "generated_unix": 1798566461,
   "extended_from": [
     {
       "top_block": 26457537,
@@ -52,6 +52,13 @@
       "top_pinned_by": "the finalized block of the source node (erigon/3.8.1-cf6f1413/linux-amd64/go1.27.3), cross-checked against Geth/v1.17.7-stable-3d858f85/linux-amd64/go1.27.1: 203 entries and the top block equal",
       "source_client": "erigon/3.8.1-cf6f1413/linux-amd64/go1.27.3",
       "table_keccak256": "0xc4845cbee0b843ff581583c9c04b8b56b6671918146357e82036297779ac7ff1"
+    },
+    {
+      "top_block": 26726488,
+      "top_hash": "0xb1c2c3e10af49f20630b5b26f599cb144e9471ef71a98f00a9f605f8fd0b3c60",
+      "top_pinned_by": "the finalized block of the source node (erigon/3.8.1-cf6f1413/linux-amd64/go1.27.3), cross-checked against Geth/v1.17.7-stable-3d858f85/linux-amd64/go1.27.1: 203 entries and the top block equal",
+      "source_client": "erigon/3.8.1-cf6f1413/linux-amd64/go1.27.3",
+      "table_keccak256": "0x98afa51c51391001f22e7ca957c2eb31a4e788b480983a0cade08d223f10c751"
     }
   ]
 }

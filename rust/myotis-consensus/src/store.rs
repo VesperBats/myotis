@@ -85,11 +85,30 @@ impl LightClientStore {
         }
     }
 
+    /// Take `header`, attested by an update signed at `slot`, as the optimistic header
+    /// if it attests a later slot than the header held (spec
+    /// `process_light_client_update`: `attested_header.beacon.slot >
+    /// optimistic_header.beacon.slot`). The order is the HEADER's own slot, which the
+    /// sync committee signed, never `slot`: an update's signature slot is not covered
+    /// by its signature, so ordering by it let a genuine older update, its signature
+    /// slot raised, replace a newer header and then hold every honest update back
+    /// until the clock passed that slot.
     pub fn update_optimistic(&mut self, header: &LightClientHeader, slot: u64) {
-        if slot > self.optimistic_slot {
+        let newer = self
+            .optimistic_header
+            .as_ref()
+            .is_none_or(|held| header.beacon.slot > held.beacon.slot);
+        if newer {
             self.optimistic_header = Some(header.clone());
             self.optimistic_slot = slot;
         }
+    }
+
+    /// The slot the optimistic header itself attests (0 without one): what "newer"
+    /// means for it, where [`Self::optimistic_slot`] is the signature slot of the
+    /// update that brought it.
+    pub fn optimistic_attested_slot(&self) -> u64 {
+        self.optimistic_header.as_ref().map_or(0, |held| held.beacon.slot)
     }
 
     pub fn update_next_sync_committee(&mut self, next: SyncCommittee) {
@@ -145,10 +164,11 @@ impl LightClientStore {
     }
     /// The SIGNATURE slot of the update that set the optimistic header — one
     /// or more above the header's own `beacon.slot`, the block it attests
-    /// (until the first update, the bootstrap header's own slot). It orders
-    /// updates (the advance checks) and is persisted as is; a slot to report
-    /// or to label the head's block with is `optimistic_header().beacon.slot`
-    /// (#658).
+    /// (until the first update, the bootstrap header's own slot). Kept beside
+    /// the header and persisted as is. It is not covered by the update's
+    /// signature and orders nothing: what is newer is decided by
+    /// [`Self::optimistic_attested_slot`] (#774). A slot to report or to
+    /// label the head's block with is `optimistic_header().beacon.slot` (#658).
     pub fn optimistic_slot(&self) -> u64 {
         self.optimistic_slot
     }
@@ -201,6 +221,14 @@ pub fn headers_in_attested_forks_shape(
 ) -> bool {
     let fork = fork_schedule.lc_fork_at_slot(attested.beacon.slot);
     attested.shape() == fork && finalized.shape() == fork
+}
+
+/// The order the spec's `validate_light_client_update` asks of an update's slots:
+/// signed after the slot it attests, which is not before the slot it finalizes
+/// (`signature_slot > attested.slot >= finalized.slot`). An update without finality
+/// carries an empty finalized header, at slot 0.
+fn slots_in_order(signature_slot: u64, attested: &LightClientHeader, finalized: &LightClientHeader) -> bool {
+    signature_slot > attested.beacon.slot && attested.beacon.slot >= finalized.beacon.slot
 }
 
 /// Processes updates against a store — Rust twin of `LightClientProcessor` (minus
@@ -327,6 +355,13 @@ impl LightClientProcessor {
 
         // Applicability gate BEFORE the expensive BLS verify (per spec
         // validate_light_client_update; mirrors the Java gate exactly).
+        if !slots_in_order(update.signature_slot, &update.attested_header, &update.finalized_header) {
+            tracing::debug!(signature_slot = update.signature_slot,
+                attested_slot = update.attested_header.beacon.slot,
+                finalized_slot = update.finalized_header.beacon.slot,
+                "update rejected: its slots are not in order");
+            return false;
+        }
         let store_period = self.store.current_period();
         let sig_period = self.store.period_of(update.signature_slot);
         // The aggregate is signed by the committee of signature_slot's PERIOD
@@ -480,6 +515,13 @@ impl LightClientProcessor {
         if self.store.current_sync_committee().is_none() {
             return false;
         }
+        if !slots_in_order(update.signature_slot, &update.attested_header, &update.finalized_header) {
+            tracing::debug!(signature_slot = update.signature_slot,
+                attested_slot = update.attested_header.beacon.slot,
+                finalized_slot = update.finalized_header.beacon.slot,
+                "finality update rejected: its slots are not in order");
+            return false;
+        }
         // Same period rule as process_update. This path had no gate at all and
         // always used the current keys, so with the store at P holding next
         // and a P+1-signed finality update in hand — the hunt path while
@@ -543,7 +585,7 @@ impl LightClientProcessor {
     /// signed, with no finality proof. It moves the optimistic header only, and only
     /// to a newer block: a header that attests no later slot than the one held
     /// verifies and moves nothing, whatever signature slot it carries (that slot is
-    /// not signed, and the store orders by it). Nothing the finalized header or the
+    /// not signed, [`LightClientStore::update_optimistic`]). Nothing the finalized header or the
     /// committees rest on is touched. The checks are
     /// [`process_finality_update`](Self::process_finality_update)'s without the
     /// finality branch: the committee of the signature's period (the store's own or
@@ -600,13 +642,9 @@ impl LightClientProcessor {
         if !self.verify_header(&update.attested_header) {
             return false;
         }
-        // Verified. It moves the header only if it attests a later slot than the one
-        // held: by the signature slot alone, an old header relabelled would move the
-        // head back.
-        let newer = self.store.optimistic_header().is_none_or(|held| update.attested_header.beacon.slot > held.beacon.slot);
-        if newer {
-            self.store.update_optimistic(&update.attested_header, update.signature_slot);
-        }
+        // Verified. The store moves the header only if it attests a later slot than the
+        // one held.
+        self.store.update_optimistic(&update.attested_header, update.signature_slot);
         true
     }
 
@@ -636,11 +674,13 @@ impl LightClientProcessor {
     /// fork and kept answering first, so roost's current update was never
     /// read). Java twin: the poll's "did not advance" branch.
     pub fn apply_finality_update(&mut self, update: &LightClientFinalityUpdate) -> FinalityOutcome {
-        let before = (self.store.finalized_slot(), self.store.optimistic_slot());
+        // By the headers' own slots: the signature slot is not signed, and a higher
+        // one over a header no newer is no advance.
+        let before = (self.store.finalized_slot(), self.store.optimistic_attested_slot());
         if !self.process_finality_update(update) {
             return FinalityOutcome::Rejected;
         }
-        let after = (self.store.finalized_slot(), self.store.optimistic_slot());
+        let after = (self.store.finalized_slot(), self.store.optimistic_attested_slot());
         if after.0 > before.0 || after.1 > before.1 {
             FinalityOutcome::Advanced
         } else {

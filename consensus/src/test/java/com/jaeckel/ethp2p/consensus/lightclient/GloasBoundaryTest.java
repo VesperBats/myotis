@@ -458,4 +458,53 @@ class GloasBoundaryTest {
         assertEquals(BootstrapReject.EXECUTION_BRANCH, p.verifyBootstrap(
                 new LightClientBootstrap(forged, committee, bootstrap.currentSyncCommitteeBranch())));
     }
+
+    /** A copy of {@code u} with another signature slot: the slot is not covered by the signature. */
+    private static LightClientFinalityUpdate signedAt(LightClientFinalityUpdate u, long signatureSlot) {
+        return new LightClientFinalityUpdate(u.attestedHeader(), u.finalizedHeader(), u.finalityBranch(),
+                u.syncAggregate(), signatureSlot);
+    }
+
+    /**
+     * An update's signature slot is not covered by its signature. A genuine older update with
+     * that slot raised must neither take the optimistic header back nor keep a newer honest
+     * update out. Rust twin: a_raised_signature_slot_neither_takes_the_head_back_nor_holds_it.
+     */
+    @Test
+    void aRaisedSignatureSlotNeitherTakesTheHeadBackNorHoldsIt() {
+        LightClientProcessor p = processor();
+        LightClientStore store = p.getStore();
+        LightClientFinalityUpdate older = electraFinality(256, G - 40);
+        assertTrue(p.processFinalityUpdate(electraFinality(256, G - 8)));
+        assertEquals(G - 8, store.getOptimisticHeader().beacon().slot());
+
+        // The older one, signed "later" than the newer (same fork, same period): it still
+        // verifies, and moves nothing.
+        assertTrue(p.processFinalityUpdate(signedAt(older, G - 1)));
+        assertEquals(G - 8, store.getOptimisticHeader().beacon().slot(), "not back to an older header");
+        assertEquals(G - 8, store.getOptimisticAttestedSlot());
+
+        // The newest honest update, its own signature slot below the raised one, is taken.
+        assertTrue(p.processFinalityUpdate(electraFinality(256, G - 6)));
+        assertEquals(G - 6, store.getOptimisticHeader().beacon().slot(), "not held back");
+
+        // The newest header under a raised signature slot is the head, and the next honest
+        // one after it still is.
+        assertTrue(p.processFinalityUpdate(signedAt(electraFinality(256, G - 5), G - 1)));
+        assertEquals(G - 5, store.getOptimisticHeader().beacon().slot());
+        assertTrue(p.processFinalityUpdate(electraFinality(256, G - 4)));
+        assertEquals(G - 4, store.getOptimisticHeader().beacon().slot());
+    }
+
+    @Test
+    void anUpdateWhoseSlotsAreOutOfOrderIsRefused() {
+        LightClientProcessor p = processor();
+        LightClientFinalityUpdate good = electraFinality(256, G - 8);
+        // Signed at the slot it attests, and before it.
+        assertFalse(p.processFinalityUpdate(signedAt(good, G - 8)));
+        assertFalse(p.processFinalityUpdate(signedAt(good, G - 9)));
+        // Finalizing a slot after the one it attests.
+        assertFalse(p.processFinalityUpdate(electraFinality(G - 4, G - 8)));
+        assertTrue(p.processFinalityUpdate(good));
+    }
 }

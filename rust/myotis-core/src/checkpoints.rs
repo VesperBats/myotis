@@ -158,17 +158,18 @@ impl<'a> CheckpointTable<'a> {
 /// old last entry (block 26,476,544) through the old top (26,476,643), for v0.1.24
 /// (2026-11-25), from the old last entry (block 26,485,760) through the old top (26,485,995),
 /// for v0.1.25 (2026-11-26), from the old last entry (block 26,490,880) through the old top
-/// (26,491,578), and for v0.1.26 (2026-12-28), from the old last entry (block 26,497,024)
-/// through the old top (26,497,669).
+/// (26,491,578), for v0.1.26 (2026-12-28), from the old last entry (block 26,497,024)
+/// through the old top (26,497,669), and for v0.1.27 (2026-12-29), from the old last entry
+/// (block 26,726,400) through the old top (26,726,488).
 /// Each top is the source node's finalized block, cross-checked against Geth 1.17.7 (203 entries
 /// and the top equal). The sidecar `mainnet-1024.hashes.json` records the same, `extended_from`
 /// included.
 pub const MAINNET_PIN: TablePin = TablePin {
-    keccak256: hex32("98afa51c51391001f22e7ca957c2eb31a4e788b480983a0cade08d223f10c751"),
-    entries: 26_101,
+    keccak256: hex32("b040c6ea9f091e1d0d57eb69d42c6a53cfbd24f9cdcfca8f5bad58a20dc8fad3"),
+    entries: 26_111,
     genesis_hash: hex32("d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"),
-    top_number: 26_726_488,
-    top_hash: hex32("b1c2c3e10af49f20630b5b26f599cb144e9471ef71a98f00a9f605f8fd0b3c60"),
+    top_number: 26_737_486,
+    top_hash: hex32("c4f96630882d9f9572d123a236b3d725e3cc6b165b597c16237f7b4e07163d3d"),
 };
 
 /// Every mainnet table shipped so far, as `(entries, keccak256 of those entries)`, oldest
@@ -183,6 +184,7 @@ pub const MAINNET_SHIPPED: &[(u64, [u8; 32])] =
         (25_871, hex32("010a1eb489899bb50571de634be2acf8ebaf3863dc8e3f6a5a120554f029f9be")),
         (25_877, hex32("c4845cbee0b843ff581583c9c04b8b56b6671918146357e82036297779ac7ff1")),
         (26_101, hex32("98afa51c51391001f22e7ca957c2eb31a4e788b480983a0cade08d223f10c751")),
+        (26_111, hex32("b040c6ea9f091e1d0d57eb69d42c6a53cfbd24f9cdcfca8f5bad58a20dc8fad3")),
     ];
 
 /// The embedded mainnet table's bytes, as committed.
@@ -202,16 +204,24 @@ pub fn mainnet() -> Result<CheckpointTable<'static>, CoreError> {
 /// No second Gnosis execution client was at hand for the 200-entry cross-check mainnet's
 /// builds ran. `checkpoints/README.md` records the evidence; the sidecar names only
 /// `--top-hash`.
+/// Extended for v0.1.27 (2026-12-29, the owner's request) by `--extend` from Geth 1.17.5 on
+/// zbox, another client than the first build's: from the old last entry (block 49,468,416)
+/// through the old top (49,469,393) up to block 50,043,324, again the finalized block of
+/// Myotis's Gnosis light client (the execution payload the finalized header of slot
+/// 31,916,336 commits to), passed as `--top-hash`.
 pub const GNOSIS_PIN: TablePin = TablePin {
-    keccak256: hex32("af23cdadb52bd536eccc8fc73c5af7a50c26d5c7152ddf4833f3db0d22de45eb"),
-    entries: 48_310,
+    keccak256: hex32("a408c45025cdff82786a014733dbf47046f52f1bd289c195909e66a603e9fcb7"),
+    entries: 48_871,
     genesis_hash: hex32("4f1dd23188aab3a76b463e4af801b52b1248ef073c648cbdc4c9333d3da79756"),
-    top_number: 49_469_393,
-    top_hash: hex32("432535a00c6b7659aec02ce7ff34b693a9e4b36a04110b66e7d5f87e0f1f90e0"),
+    top_number: 50_043_324,
+    top_hash: hex32("1e14944b3781be8f1053d7048a918dd09a2b0074d587dcbc14ecbef86a3451e7"),
 };
 
 /// Every Gnosis Chain table shipped so far, as [`MAINNET_SHIPPED`] is for mainnet.
-pub const GNOSIS_SHIPPED: &[(u64, [u8; 32])] = &[(48_310, hex32("af23cdadb52bd536eccc8fc73c5af7a50c26d5c7152ddf4833f3db0d22de45eb"))];
+pub const GNOSIS_SHIPPED: &[(u64, [u8; 32])] = &[
+    (48_310, hex32("af23cdadb52bd536eccc8fc73c5af7a50c26d5c7152ddf4833f3db0d22de45eb")),
+    (48_871, hex32("a408c45025cdff82786a014733dbf47046f52f1bd289c195909e66a603e9fcb7")),
+];
 
 /// The embedded Gnosis Chain table's bytes, as committed.
 pub static GNOSIS_BYTES: &[u8] = include_bytes!("../checkpoints/gnosis-1024.hashes");

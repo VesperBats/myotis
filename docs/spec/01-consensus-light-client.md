@@ -294,7 +294,11 @@ from its period to the wall clock's.
 ### 9.2 Forward step — finality update (`processFinalityUpdate`)
 
 ```
-0. period gate (as in 9.3) — selects the signing committee: the current one when
+0. slot order — require signatureSlot > attestedHeader.beacon.slot
+                            >= finalizedHeader.beacon.slot, else reject
+          (the spec's validate_light_client_update; signatureSlot is NOT covered by the
+          signature, so it may only be used where a wrong value fails a later check)
+   period gate (as in 9.3) — selects the signing committee: the current one when
           sigPeriod == storePeriod, the held next one for storePeriod + 1, else reject;
    shape gate — both headers in the wire shape of the ATTESTED slot's fork
 1. memo: if (syncAggregate.signature, signatureSlot) is one of the last 4 verified
@@ -314,7 +318,15 @@ from its period to the wall clock's.
        CRITICAL: the BLS signature covers only the BEACON header. The execution payload
        (EL stateRoot/blockHash) is bound to it SOLELY by this branch. Skipping it lets a peer
        pair a genuine signed beacon header with a forged execution payload.
-5. store.updateFinalized(finalizedHeader); store.updateOptimistic(attestedHeader)
+5. store.updateFinalized(finalizedHeader)     // only to a later finalized slot
+   store.updateOptimistic(attestedHeader)    // ONLY IF attestedHeader.beacon.slot >
+                                             // optimisticHeader.beacon.slot (the spec's
+                                             // process_light_client_update). NEVER ordered by
+                                             // signatureSlot: a server could raise it on a
+                                             // genuine older update, take the head back to that
+                                             // block and hold it there until the clock passed
+                                             // the raised slot (#774). "Advanced" is judged by
+                                             // the headers' own slots too.
 6. store.applyNextSyncCommitteeWhenPeriodChanges(finalizedSlot)
 7. memoize (signature, signatureSlot)
 ```
@@ -326,8 +338,10 @@ another period must face the period gate and the next committee's keys (#423).
 
 ### 9.3 Forward step — full update (`processUpdate`, for catch-up)
 
-Runs the spec's `validate_light_client_update` period gate **before** the expensive BLS verify
-(the finality path in 9.2 shares it — `LightClientProcessor.committeeFor`):
+Runs the slot-order check of 9.2 first, then the spec's `validate_light_client_update` period
+gate, both **before** the expensive BLS verify (the finality path in 9.2 shares them —
+`LightClientProcessor.slotsInOrder`, `LightClientProcessor.committeeFor`). Its merge is 9.2's
+step 5: the optimistic header moves only to a header that attests a later slot.
 
 ```
 sigPeriod = computeSyncCommitteePeriod(update.signatureSlot)

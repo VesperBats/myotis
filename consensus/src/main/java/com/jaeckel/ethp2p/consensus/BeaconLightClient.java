@@ -2457,10 +2457,10 @@ public class BeaconLightClient implements AutoCloseable {
         // re-polling it is "no advance" now — nothing else would push it.
         if (store.isInitialized()
                 && (store.getFinalizedSlot() > syncState.getFinalizedSlot()
-                    // != rather than >: a payload-shaped head re-proven at a LOWER block slot
-                    // (a reorg) must reach the sync state too. A Gloas-shaped one still waits
-                    // for a head above the old slot: noteOptimisticHash orders pending heads by
-                    // slot, as Rust's note_optimistic_hash does.
+                    // != rather than >: whatever head the store holds must reach the sync
+                    // state. The store itself moves its head only to a header that attests a
+                    // later slot (LightClientStore.updateOptimistic), so after a reorg the new
+                    // chain's head arrives with the first update that attests past the old one.
                     || blockSlot(store.getOptimisticHeader()) != syncState.getOptimisticSlot())) {
             updateSyncState();
             persistSnapshot();
@@ -2557,13 +2557,13 @@ public class BeaconLightClient implements AutoCloseable {
                                     // every Lighthouse light-client server stopped at the fork and
                                     // kept answering first). Rust twin: FinalityOutcome::Stale.
                                     long finalizedBefore = store.getFinalizedSlot();
-                                    long optimisticBefore = store.getOptimisticSlot();
+                                    long optimisticBefore = store.getOptimisticAttestedSlot();
                                     boolean verified = store.isInitialized()
                                             && processor.processFinalityUpdate(update);
                                     if (verified) verifiedAny.set(true);
                                     finalityApplied = verified
                                             && (store.getFinalizedSlot() > finalizedBefore
-                                                || store.getOptimisticSlot() > optimisticBefore);
+                                                || store.getOptimisticAttestedSlot() > optimisticBefore);
                                 }
                                 if (finalityApplied) {
                                     winner.complete(new FinalityPollWin(
@@ -2816,8 +2816,9 @@ public class BeaconLightClient implements AutoCloseable {
 
     /**
      * The beacon slot of {@code header}'s own block, 0 for none — how the sync state labels a
-     * head (#658). The store tracks its optimistic header at the update's signature slot instead,
-     * which is what its own advance checks and snapshot compare, never a slot the block was at.
+     * head (#658), and what the store orders its optimistic header by (#774). The store also keeps
+     * the signature slot of the update that brought the header, which its snapshot carries and
+     * nothing compares: never a slot the block was at.
      */
     private static long blockSlot(LightClientHeader header) {
         return header != null ? header.beacon().slot() : 0L;
@@ -2861,11 +2862,14 @@ public class BeaconLightClient implements AutoCloseable {
      */
     private boolean fillChainStateRoots(String peer, boolean blsVerified) {
         long finalizedSlot = store.getFinalizedSlot();
-        long optimisticSlot = store.getOptimisticSlot();
+        // The slot the header itself attests, the block the fill ends at: not the signature
+        // slot of the update that brought it, which is not signed and may name any slot. The
+        // slot and the root from ONE read of the header: another applier may move it between two.
         LightClientHeader attestedHeader = store.getOptimisticHeader();
+        long attestedSlot = blockSlot(attestedHeader);
         byte[] attestedBlockRoot = attestedHeader != null
                 ? attestedHeader.beacon().hashTreeRoot() : null;
-        return fillChainStateRoots(peer, blsVerified, finalizedSlot, optimisticSlot, attestedBlockRoot);
+        return fillChainStateRoots(peer, blsVerified, finalizedSlot, attestedSlot, attestedBlockRoot);
     }
 
     /**
