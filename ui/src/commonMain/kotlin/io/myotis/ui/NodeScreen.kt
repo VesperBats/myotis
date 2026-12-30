@@ -1090,27 +1090,27 @@ private fun NodeTuning(
         // reads nothing from Swarm then.
         if (controller.supportsSwarm) {
             SwitchRow(
-                label = "Read from Swarm first (experimental)",
+                label = "Read from Swarm first",
                 checked = f.swarmFirst && !f.preferJava,
                 enabled = !f.preferJava,
-                // The switch shows what was applied: a push the engine refused switches
-                // the stored preference off again, and the row follows it.
+                // The switch shows what was applied, not what was asked for.
                 onChange = { on ->
                     f.swarmFirst = on
                     settings.setSwarmFirst(on)
-                    controller.applySwarmSettings { stored -> f.swarmFirst = stored }
+                    controller.applySwarmSettings { inForce -> f.swarmFirst = inForce }
                 },
             )
             SettingsNote(
                 if (f.preferJava) {
                     "Turn off “Prefer Java engine” first — the Swarm reader is built into the Rust engine only."
                 } else {
-                    "Off (default): everything is read from the node's peers. On (Ethereum mainnet): " +
+                    "Off: everything is read from the node's peers. On (default, Ethereum mainnet): " +
                         "account, storage and contract code, light-client updates, block bodies and " +
                         "receipts, and the lookup of older transactions are asked of the Swarm network " +
                         "first. Every answer from Swarm is checked on this device against a block the " +
                         "light client verified, exactly as a peer's answer is; where Swarm lacks the " +
-                        "data, is too slow or fails the check, the peers are asked. With it on, the " +
+                        "data, is too slow or fails the check, the peers are asked, and while Swarm does " +
+                        "not deliver it is left alone for longer and longer. With it on, the " +
                         "latest block is the newest one Swarm holds while that is at most a minute old, " +
                         "so it can be a block or two behind the peers' head. The engine runs a Swarm " +
                         "node for this: it connects to Swarm peers from your IP, and what it asks for " +

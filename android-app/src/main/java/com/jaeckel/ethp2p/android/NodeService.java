@@ -748,10 +748,10 @@ public final class NodeService extends Service {
         prefs(c).edit().putBoolean(K_TOR_ROUTING, v).apply();
     }
 
-    /** "Read from Swarm first" (docs/ideas/swarm-client-part7.md): off by default. Applied
+    /** "Read from Swarm first" (docs/ideas/swarm-client-part9.md): on by default. Applied
      *  by {@link #applySwarmSettings}. */
     public static boolean swarmFirst(android.content.Context c) {
-        return prefs(c).getBoolean(K_SWARM_FIRST, false);
+        return prefs(c).getBoolean(K_SWARM_FIRST, true);
     }
     public static void setSwarmFirst(android.content.Context c, boolean v) {
         prefs(c).edit().putBoolean(K_SWARM_FIRST, v).apply();
@@ -791,8 +791,8 @@ public final class NodeService extends Service {
      *  choice is Java or this APK has no Swarm reader: the Java engine refuses every
      *  value, and its refusal says nothing about what the user chose (the engine that
      *  served before was told to read nothing when the choice turned,
-     *  {@link #applyEngineChoice}). Only the Rust engine's own refusal of the datasets
-     *  switches the stored preference off, so that it does not come back unseen.
+     *  {@link #applyEngineChoice}). A refusal by the Rust engine leaves it too: the
+     *  preference is on unless the user turned it off.
      *  Returns what was applied, for the boot log line. */
     public static String applySwarmSettings(android.content.Context c) {
         synchronized (SWARM_APPLY_LOCK) {
@@ -808,8 +808,7 @@ public final class NodeService extends Service {
                 return on ? "on" : "off";
             }
             if (on && answer != null) {
-                setSwarmFirst(c, false);
-                return "refused, switched off (" + answer + ")";
+                return "refused (" + answer + ")";
             }
             return on ? "not pushed (the engine could not be asked)" : "n/a (this engine reads nothing from Swarm)";
         }

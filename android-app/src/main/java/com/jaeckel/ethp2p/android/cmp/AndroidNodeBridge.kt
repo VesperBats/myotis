@@ -209,12 +209,12 @@ class AndroidNodeController(
     }
     override fun applyTorMode() { NodeService.applyTorMode(appContext) }
     // Off the UI thread: the push takes the lock a network boot may hold, and turning
-    // everything off stops the Swarm node inside the call. `applied` is told the stored
-    // preference as it stands after the push, on that thread.
+    // everything off stops the Swarm node inside the call. `applied` is told whether
+    // the preference is in force after the push, on that thread.
     override fun applySwarmSettings(applied: (Boolean) -> Unit) {
         Thread({
-            NodeService.applySwarmSettings(appContext)
-            applied(NodeService.swarmFirst(appContext))
+            val outcome = NodeService.applySwarmSettings(appContext)
+            applied(NodeService.swarmFirst(appContext) && !outcome.startsWith("refused"))
         }, "swarm-settings").apply { isDaemon = true }.start()
     }
 

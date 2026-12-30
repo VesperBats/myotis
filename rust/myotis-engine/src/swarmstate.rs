@@ -37,6 +37,7 @@ use myotis_swarm_reader::state1::step::{read_over, CodeRead, Need, SlotRead, Ver
 use myotis_swarm_reader::state1::storage;
 use myotis_swarm_reader::state1::versions::{self, Ready};
 use myotis_swarm_reader::state1::vread::OpenVersion;
+use myotis_net::el::sourcegate::Backoff;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -77,6 +78,11 @@ const READY_BACK: u64 = 8;
 /// its publisher catches up.
 const READY_MISS_NEW: Duration = Duration::from_secs(4);
 const READY_MISS_OLD: Duration = Duration::from_secs(30);
+
+/// Lookups in a row that find no `ready` record before they are made less and less often
+/// ([`Backoff`]): two or three are ordinary, since a slot's record is written some
+/// seconds into the slot, and so are a few more over slots without a block.
+const READY_DRY: u32 = 12;
 
 /// What one lookup of a `ready` record may take: a miss can take the node half a minute,
 /// and its own bound is a minute.
@@ -128,6 +134,10 @@ struct Reach {
     flying: HashSet<u64>,
     /// The slots whose record was not found, and until when each is not asked for again.
     missed: HashMap<u64, Instant>,
+    /// Lookups in a row that found no record, and, from [`READY_DRY`] on, how long none
+    /// is made: a publisher that stopped, or a node that finds nothing.
+    dry: u32,
+    quiet: Backoff,
 }
 
 struct Inner<S: RawChunks> {
@@ -324,7 +334,8 @@ impl<S: RawChunks> SwarmState<S> {
     /// Starts a lookup of the `ready` record of every slot that may hold a newer one
     /// than is known: from the slot after the newest one found (at most [`READY_BACK`]
     /// before the clock's) up to the clock's, leaving out a slot that is being looked
-    /// for or was missed a moment ago. Each lookup is a task of its own and notes what
+    /// for or was missed a moment ago; none at all while lookup after lookup has found
+    /// nothing, for longer and longer ([`READY_DRY`]). Each lookup is a task of its own and notes what
     /// it finds when it ends: a record that is not written yet, whose miss can take the
     /// node half a minute, holds back neither the slots after it nor an older record
     /// that appears late.
@@ -335,6 +346,9 @@ impl<S: RawChunks> SwarmState<S> {
         let now = Instant::now();
         let due: Vec<u64> = {
             let Ok(mut reach) = self.0.reach.lock() else { return };
+            if reach.quiet.waits(now) {
+                return;
+            }
             let from = reach.at.map_or(0, |at| at.saturating_add(1)).max(slot.saturating_sub(READY_BACK));
             reach.missed.retain(|s, until| *s >= from && now < *until);
             let due: Vec<u64> = (from..=slot).filter(|s| !reach.flying.contains(s) && !reach.missed.contains_key(s)).collect();
@@ -357,6 +371,8 @@ impl<S: RawChunks> SwarmState<S> {
                 match found {
                     Some(found) => {
                         reach.at = Some(reach.at.map_or(s, |at| at.max(s)));
+                        reach.dry = 0;
+                        reach.quiet.succeeded();
                         if reach.ready.as_ref().is_none_or(|r| found.block > r.block) {
                             reach.ready = Some(found);
                         }
@@ -369,6 +385,11 @@ impl<S: RawChunks> SwarmState<S> {
                             () => READY_MISS_OLD,
                         };
                         reach.missed.insert(s, Instant::now() + kept);
+                        reach.dry = reach.dry.saturating_add(1);
+                        // One step a round of lookups, not one a lookup.
+                        if reach.dry >= READY_DRY && reach.flying.is_empty() {
+                            reach.quiet.failed(Instant::now());
+                        }
                     }
                 }
             });
@@ -943,7 +964,7 @@ pub fn settings_changed(settings: crate::swarmsettings::Settings) {
 /// Ethereum mainnet; nothing otherwise. The state, block and transaction readers on the
 /// chain's `reader`, the light-client reader in `lc`, the slot of the chain's config that
 /// its sync loop reads. Each asks the host's settings (`swarmsettings`) whenever it is
-/// asked, and reads nothing while its dataset is off; all are off until a host turns
+/// asked, and reads nothing while its dataset is off; all are on unless a host turns
 /// one on. `dir`: the engine's data directory, where the catalogs read are kept.
 ///
 /// With them runs a keeper, for as long as that `reader` lives (a chain that pauses or stops
@@ -1306,6 +1327,47 @@ mod tests {
             let reach = state.0.reach.lock().unwrap();
             assert!(reach.flying.is_empty() || reach.flying.iter().all(|s| *s > slot + 2));
             assert_eq!(reach.at, Some(slot + 2));
+        });
+    }
+
+    #[test]
+    fn a_publisher_that_stopped_is_looked_for_less_and_less_and_found_when_it_is_back() {
+        let w = world(2);
+        let now = Arc::new(std::sync::atomic::AtomicU64::new(NOW));
+        let (state, stuck) = stuck_reader(&w, &now);
+        let asked = || stuck.store.asked.lock().unwrap().len();
+        paused().block_on(async {
+            // As the follower does: every three seconds, with the clock.
+            let tick = async |ticks: u64| {
+                for _ in 0..ticks {
+                    state.newest(S + 2);
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    now.fetch_add(3, Ordering::Relaxed);
+                }
+            };
+            tick(1).await;
+            assert_eq!(state.newest(S + 2).map(|r| r.block), Some(S + 2));
+            // Nothing new for an hour. In the first minutes many lookups, later one round
+            // (nine slots at most) every five minutes.
+            tick(20 * 30).await;
+            let before = asked();
+            tick(20 * 30).await;
+            let half_an_hour = asked() - before;
+            assert!((9..=70).contains(&half_an_hour), "{half_an_hour} lookups in half an hour");
+            // The publisher is back: found within the longest wait, and from then on every
+            // slot is looked for again.
+            let mut back = ready_at(&w, S + 2);
+            for n in 0..200u64 {
+                back.block = S + 3 + n;
+                let slot = Slots::MAINNET.at(NOW) + 302 + n;
+                stuck.store.add_soc(&w.key, &versions::id::ready(CHAIN, slot), &back.encode().unwrap());
+            }
+            tick(110).await;
+            let found = state.newest(S + 2).map(|r| r.block).unwrap();
+            assert!(found > S + 3, "still at {found}");
+            tick(20).await;
+            let head = Slots::MAINNET.at(now.load(Ordering::Relaxed)) - Slots::MAINNET.at(NOW) - 302;
+            assert!(state.newest(S + 2).unwrap().block + 1 >= S + 3 + head, "one slot behind the clock at most");
         });
     }
 

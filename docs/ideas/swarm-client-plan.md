@@ -91,7 +91,7 @@ than addr1 stay off unless the host turns them on.
    Java and Go engines refuse the setting by name. ABI bump.
 8. **The panic audit (read and hardened; open: the owner's word on the gate, the rest of the node's `behaviour.rs`, fuzzing; [swarm-client-part8.md](swarm-client-part8.md))** of the vendored ant, the reader, `ethswarm-format`, `ruzstd`
    and the alloy decoders on peer input, with patches.
-9. **On by default,** with live tests on desktop and Android: stale, unreachable and
+9. **On by default ([swarm-client-part9.md](swarm-client-part9.md)),** with live tests on desktop and Android: stale, unreachable and
    missing data, and `eth_call` speed over state1.
 
 ## Risks seen while mapping

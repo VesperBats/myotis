@@ -541,7 +541,8 @@ bool myotis_address_history_supported(void);
  * {"state": bool, "lightClient": bool, "blocks": bool, "transactions": bool}, each
  * false when left out, applied whole ("{}") or refused with the permanent
  * {"error","code":-32602} (an unknown key, a value that is not a boolean, a key given
- * twice, a dataset turned on in a build without the Swarm reader). All off until set.
+ * twice, a dataset turned on in a build without the Swarm reader). Until set: all on
+ * in a build with the Swarm reader, all off in any other.
  * The datasets are Ethereum mainnet's: on another chain a dataset that is on reads
  * nothing from Swarm. "latestMaxAgeSeconds": 0..60 (60 when left out): with "state"
  * on, `latest` is served for every method at the newest block Swarm holds while that

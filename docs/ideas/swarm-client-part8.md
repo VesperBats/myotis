@@ -1,8 +1,9 @@
 # The Swarm client, part 8: the panic audit
 
-Status: 2026-12-30. Read as the table below says; hardening built. Open before Swarm
-may be a default: the owner's word on whether this reading is the audit the rule asks
-for, the rest of the node's `behaviour.rs`, and fuzzing `ruzstd` (part 9). Part of
+Status: 2026-12-30. Read as the table below says; hardening built. The owner accepted
+this reading as the audit the rule asks for before a default, for v0.1.28 (2026-12-30:
+"Accept the risk for now"). The full audit is VesperBats/myotis#1015. Open there: the
+rest of the node's `behaviour.rs` and fuzzing. Part of
 [swarm-client-plan.md](swarm-client-plan.md).
 
 ## Why
@@ -110,8 +111,8 @@ allocation. None does.
   pricing stream gets a task that buffers up to 128 KiB for 15 seconds, and how many a
   peer may open rests on the yamux and libp2p-stream limits, which were not read.
 - **Whether reading is the audit the rule asks for** ("the code that `ant` runs on
-  input from a Swarm peer is audited for panics", `data-sources.md`) is the owner's to
-  say. Until then this part does not count as that gate passed.
+  input from a Swarm peer is audited for panics", `data-sources.md`): the owner accepted
+  it for v0.1.28, and asked for the full audit afterwards (VesperBats/myotis#1015).
 - **A loop that does not end** was not among the patterns of the first four passes.
   The two later passes and the review looked for it.
 - **The node's other commands** (the joiner, manifests, feeds, uploads, swap): this

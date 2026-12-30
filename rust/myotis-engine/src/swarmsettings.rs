@@ -1,6 +1,7 @@
 //! Which datasets the engine reads from Swarm before the peers
 //! (`docs/ideas/swarm-client-part7.md`): the host's setting, engine-wide, through
-//! `set_swarm_settings_json`. All off until a host turns one on.
+//! `set_swarm_settings_json`. All on until a host sets them, in a build with the Swarm
+//! reader ([`Settings::INITIAL`]).
 //!
 //! ```json
 //! {"state": true, "lightClient": true, "blocks": true, "transactions": true,
@@ -47,20 +48,32 @@ pub struct Settings {
 /// one, never a longer.
 pub const MAX_LATEST_AGE_SECS: u64 = 60;
 
+/// Every dataset off: what settings that name none say.
 impl Default for Settings {
     fn default() -> Self {
-        Settings { state: false, light_client: false, blocks: false, transactions: false, latest_max_age_secs: MAX_LATEST_AGE_SECS }
+        Self::all(false)
     }
 }
 
 impl Settings {
+    /// Every dataset on or off, with the rule's limit.
+    const fn all(on: bool) -> Self {
+        Settings { state: on, light_client: on, blocks: on, transactions: on, latest_max_age_secs: MAX_LATEST_AGE_SECS }
+    }
+
+    /// The settings before a host sets any: Swarm first wherever this build can read
+    /// from it (the owner's decision for v0.1.28, `docs/ideas/swarm-client-part9.md`).
+    pub const INITIAL: Settings = Settings::all(reader_linked());
+
     /// Whether any dataset is on: the Swarm node is wanted.
     pub fn any(&self) -> bool {
         self.state || self.light_client || self.blocks || self.transactions
     }
 }
 
-static SETTINGS: Mutex<Settings> = Mutex::new(Settings { state: false, light_client: false, blocks: false, transactions: false, latest_max_age_secs: MAX_LATEST_AGE_SECS });
+/// Off in this crate's own tests: one that starts a mainnet chain must not start a
+/// Swarm node on the real network beside it.
+static SETTINGS: Mutex<Settings> = Mutex::new(if cfg!(test) { Settings::all(false) } else { Settings::INITIAL });
 
 /// Runs `apply` on the settings in force while no change can come between: for the
 /// readers that keep a switch of their own.
@@ -276,6 +289,8 @@ mod tests {
             assert!(parse(refused).is_err(), "{refused}");
         }
         assert!(!Settings::default().any());
+        // Before a host sets anything: all of it where this build can read from Swarm.
+        assert_eq!(Settings::INITIAL, if reader_linked() { all } else { Settings::default() });
         assert!(Settings { transactions: true, ..Settings::default() }.any());
         // A refusal is the permanent error and changes nothing.
         let before = get();

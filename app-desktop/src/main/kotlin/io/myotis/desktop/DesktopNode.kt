@@ -558,15 +558,14 @@ class DesktopNodeController(
                 return
             }
             // Refused by the Rust engine: a build without the Swarm reader, which cannot
-            // be switched on. The row is not shown, and the stored preference goes off
-            // with it, so that it does not come back unseen in a build that has the
-            // reader. An engine that could not be asked at all changes nothing stored.
+            // be switched on. The row is not shown. The stored preference is on unless the
+            // user turned it off, so it stays: a build that has the reader reads from
+            // Swarm again.
             swarmSupported = false
             if (on && answer != null) {
-                log.warn("[desktop] reading from Swarm first was refused by the engine and is switched off: {}", answer)
-                settings.setSwarmFirst(false)
+                log.info("[desktop] this engine reads nothing from Swarm: {}", answer)
             }
-            applied(settings.swarmFirst())
+            applied(false)
         }
     }
 
@@ -1158,9 +1157,9 @@ class DesktopSettings(
     // Tor verified-read routing (docs/how-it-works/privacy-and-tor.md) — experimental, Rust-engine-only,
     // off by default. Persists independently; applyTorMode() pushes it to the Rust engine.
     private var torRouting = false
-    // Read from Swarm first (docs/ideas/swarm-client-part7.md): off by default. Persists
+    // Read from Swarm first (docs/ideas/swarm-client-part9.md): on by default. Persists
     // independently; applySwarmSettings() pushes it to the engine.
-    private var swarmFirst = false
+    private var swarmFirst = true
     // Expert mode (Logs/Index tabs, full Status rows, advanced settings); off by default.
     private var expert = false
     // Web page access (#502): default Specific sites with none allowed — every web page

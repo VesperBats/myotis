@@ -55,17 +55,19 @@ class DesktopSwarmSettingsTest {
         val pushes = Pushes { "{}" }
         val (c, settings) = controller(dir, pushes)
         c.applySwarmSettings()
+        settings.setSwarmFirst(false)
+        c.applySwarmSettings()
         settings.setSwarmFirst(true)
         var shown: Boolean? = null
         c.applySwarmSettings { shown = it }
-        assertEquals(listOf("{}", on), pushes.seen)
+        assertEquals(listOf(on, "{}", on), pushes.seen, "on until the user turns it off")
         assertTrue(c.supportsSwarm)
         assertEquals(true, shown)
         assertTrue(settings.swarmFirst())
     }
 
     @Test
-    fun `a refusal by the engine switches the preference off and the switch follows`(@TempDir dir: Path) {
+    fun `a refusal by the engine shows the switch off and keeps the preference`(@TempDir dir: Path) {
         Engines.select("auto")
         // A Rust build without the reader: all-off is taken, the datasets are refused.
         val pushes = Pushes { json -> if (json == "{}") "{}" else MyotisEngine.SWARM_SETTINGS_REFUSED }
@@ -73,7 +75,7 @@ class DesktopSwarmSettingsTest {
         settings.setSwarmFirst(true)
         var shown: Boolean? = null
         c.applySwarmSettings { shown = it }
-        assertFalse(settings.swarmFirst())
+        assertTrue(settings.swarmFirst(), "a build with the reader reads from Swarm again")
         assertEquals(false, shown)
         assertFalse(c.supportsSwarm)
     }
