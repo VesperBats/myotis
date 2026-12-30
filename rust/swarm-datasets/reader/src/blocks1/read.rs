@@ -425,7 +425,12 @@ impl Trusted {
         while self.verified.len() > self.limit {
             // A range whose start is past its end would panic: none then.
             let above = (hi < top)
-                .then(|| self.verified.range(hi + 1..top).next_back().map(|(k, _)| *k))
+                .then(|| {
+                    self.verified
+                        .range(hi + 1..top)
+                        .next_back()
+                        .map(|(k, _)| *k)
+                })
                 .flatten();
             let k = match above {
                 Some(k) => k,

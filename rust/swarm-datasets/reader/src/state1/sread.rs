@@ -516,7 +516,10 @@ impl Base {
         );
         match rec.body {
             SBody::Slots(slots) => {
-                ensure!(!slots.is_empty(), "state1: a storage node record without a slot");
+                ensure!(
+                    !slots.is_empty(),
+                    "state1: a storage node record without a slot"
+                );
                 // Below an extension the node is a branch: the keys part at the path.
                 ensure!(
                     !below_extension
