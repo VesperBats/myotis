@@ -19,6 +19,11 @@ its trust anchors and release checks.
 
 ## [Unreleased]
 
+## [0.1.28] - 2026-12-31
+
+Desktop and Android now read Ethereum mainnet from the Swarm network first, and
+from their peers where Swarm does not deliver. The engine ABI is 65.
+
 ### Security
 
 - **The publisher of an address index could crash the apps that read it.** The
@@ -27,7 +32,8 @@ its trust anchors and release checks.
   signed by the configured importer, would take an estimated 2 GB of memory and
   so could end the app. Only the holder of that key could do it, not a Swarm
   peer. A file above 1 MiB is now searched page by page for the one address
-  asked for, with one page in memory at a time (#1016).
+  asked for, with one page in memory at a time. Affected: 0.1.23 to 0.1.27 on
+  desktop and Android, with an importer key set (#1016).
 
 ### Added
 
@@ -46,7 +52,7 @@ its trust anchors and release checks.
   embedder. Nothing is read from Swarm while Tor routing is on. Not on iOS, in the
   Node.js addon, or in the Java and Go engines (#976 to #979, #981, #984, #985,
   #987, #990 to #992, #994 to #999, #1001, #1004 to #1006, #1008, #1010, #1011,
-  #1013, #1017 to #1019).
+  #1013, #1017 to #1021).
 - What that means for users: the node connects to Swarm peers from the user's IP,
   on mobile data too, and what it asks for narrows down which accounts the user
   looks at, as asking a peer does (`docs/how-it-works/privacy-and-tor.md`). Its
@@ -69,9 +75,12 @@ its trust anchors and release checks.
   the same block for every method (`eth_blockNumber` included), so it can be a
   block or two behind the light client's head; it never goes back to an older
   block. `"latestMaxAgeSeconds"` in the Swarm settings sets a shorter limit.
+  While Swarm does not deliver, `latest` is the light client's head.
 - The embedded Swarm node asks its peers for the free allowance they grant a
   light node. Before, a peer refused after a few chunks, which could slow
   or fail reads of the address history too.
+- The mainnet checkpoint table reaches block 26,744,789. The embedded checkpoints
+  and bootnodes are those of 0.1.27.
 
 ## [0.1.27] - 2026-12-30
 
@@ -1022,7 +1031,8 @@ MetaMask; ENS with CCIP-Read; mainnet and Gnosis Chain; the Android app, the
 shared Compose Multiplatform UI and the macOS dmg; and `:myotis-api`, the
 engine contract (#1 to #123).
 
-[Unreleased]: https://github.com/biafra23/myotis/compare/v0.1.27...HEAD
+[Unreleased]: https://github.com/biafra23/myotis/compare/v0.1.28...HEAD
+[0.1.28]: https://github.com/biafra23/myotis/compare/v0.1.27...v0.1.28
 [0.1.27]: https://github.com/biafra23/myotis/compare/v0.1.26...v0.1.27
 [0.1.26]: https://github.com/biafra23/myotis/compare/v0.1.25...v0.1.26
 [0.1.25]: https://github.com/biafra23/myotis/compare/v0.1.24...v0.1.25

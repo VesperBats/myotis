@@ -102,7 +102,7 @@ exclude = ["tor-poc", "roost", "swarm", "swarm-datasets", "vendor"]
 # `verifyRustVersionFloor` fails `check` when a lock update pulls in a crate
 # that needs more than it.
 [workspace.package]
-version = "0.1.27"
+version = "0.1.28"
 rust-version = "1.99"
 
 # Release profile is workspace-owned (crate-level [profile.*] is ignored in a
