@@ -805,6 +805,13 @@ mod tests {
             let asked = source.1.load(std::sync::atomic::Ordering::Relaxed) - before;
             assert!(asked <= 40, "{asked} chunks of {pages} pages");
         }
+        // A page of the search that Swarm does not deliver is a gap, never "no records".
+        let probed = file.chunks(PAGE_SIZE).nth(pages as usize / 2).unwrap();
+        let mut partial = source.0.0.clone();
+        assert!(partial.remove(&crate::swarm::file_reference(probed)).is_some());
+        let partial = Map(partial);
+        let withheld = block_on(Index::new(&partial, 1, [0; 20]).paged(&present[0].0, &slice, root, pages, records.len() as u32));
+        assert!(matches!(withheld, Err(ReadError::Unavailable(_))), "{withheld:?}");
         // An address the bucket does not have.
         assert!(paged(&[0xee; 20], pages).unwrap().entries.is_empty());
         // A page count that is not the file's.

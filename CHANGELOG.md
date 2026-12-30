@@ -27,7 +27,7 @@ its trust anchors and release checks.
   signed by the configured importer, would take an estimated 2 GB of memory and
   so could end the app. Only the holder of that key could do it, not a Swarm
   peer. A file above 1 MiB is now searched page by page for the one address
-  asked for, with one page in memory at a time.
+  asked for, with one page in memory at a time (#1016).
 
 ## [0.1.27] - 2026-12-30
 
