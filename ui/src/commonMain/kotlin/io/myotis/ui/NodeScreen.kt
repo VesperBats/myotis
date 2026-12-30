@@ -1093,7 +1093,13 @@ private fun NodeTuning(
                 label = "Read from Swarm first (experimental)",
                 checked = f.swarmFirst && !f.preferJava,
                 enabled = !f.preferJava,
-                onChange = { on -> f.swarmFirst = on; settings.setSwarmFirst(on); controller.applySwarmSettings() },
+                // The switch shows what was applied: a push the engine refused switches
+                // the stored preference off again, and the row follows it.
+                onChange = { on ->
+                    f.swarmFirst = on
+                    settings.setSwarmFirst(on)
+                    controller.applySwarmSettings { stored -> f.swarmFirst = stored }
+                },
             )
             SettingsNote(
                 if (f.preferJava) {

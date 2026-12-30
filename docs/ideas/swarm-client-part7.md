@@ -1,6 +1,6 @@
 # The Swarm client, part 7: the API
 
-Status: 2026-12-29. Built: the settings (PR 1 below) and the status field (PR 2).
+Status: 2026-12-29. Built: the settings (PR 1 below) and the status field (PR 2),
 the 60-second rule with the single `latest` (PR 3), the switch in the desktop and
 Android apps (PR 4). Not built: the source on results. Part of [swarm-client-plan.md](swarm-client-plan.md).
 
@@ -57,8 +57,8 @@ data" says; the status field of PR 2 will say so per chain.
 | Daemon | `-Dmyotis.swarm.settings=<json>` (Gradle `-PswarmSettings`), a refusal stops the start |
 | `myotis-rpcd` | `--swarm-settings <json>`, a refusal stops the start |
 
-Not yet: a control in the desktop, Android and iOS apps (with the status field, PR 2;
-iOS links no Swarm reader and will refuse a dataset turned on), and the Node addon.
+The control in the desktop and Android apps is PR 4 below. Not yet: the Node addon
+(iOS links no Swarm reader and will refuse a dataset turned on).
 
 ## The status (PR 2)
 
@@ -103,8 +103,8 @@ on results (PR 3).
 
 Same ABI 65 as the settings (neither is in a release). Not yet: the row on iOS (its
 engine links no reader and reports null), the catalog in the apps' row (the status
-and the RPC carry it), and a control to change the settings from the apps (its own
-PR, with the persisted choice).
+and the RPC carry it). The control to change the settings from the apps is PR 4
+below.
 
 ## The 60-second rule, and one `latest` (PR 3)
 
@@ -142,9 +142,14 @@ is served. A block last served that a reorg replaced holds nothing back.
 
 **Who asks** (`swarmstate::follow_latest`): every 3 seconds, for as long as a mainnet
 reader lives, the engine tells the reader the newest `ready` record of the state
-dataset that it knows, and starts a probe for a newer one beside it (the clock's slot
-and the one before; nothing waits for a probe, since a record that is not written yet
-can take the node half a minute to miss). Not while `state` is off, the limit is 0,
+dataset that it knows, and looks for newer ones beside it (`SwarmState::look`): one
+lookup per slot, from the slot after the newest record found, at most 8 before the
+clock's, up to the clock's. Nothing waits for a lookup, and none holds back another: a
+record that is not written yet can take the node half a minute to miss. A slot that
+was missed is asked for again after 4 seconds if it is the clock's or the one before,
+after 30 seconds if it is older (a publisher catching up), and never once a newer
+record was found. What this costs in lookups on a running node is not measured yet
+(part 9). Not while `state` is off, the limit is 0,
 Tor routing is on or the node has too few peers: then the light client's head is
 asked for. A change of the settings reaches the anchor in the same call
 (`settings_changed`): the limit in force, and the light client's head again at once
@@ -169,12 +174,30 @@ it was (the status's `optimisticBlockNumber`, which every host reports, follows 
 anchor), and latest reads are answered from Swarm. With it off, or the limit 0,
 nothing changes.
 
+Three things stay at the light client's own head while `latest` is served below it
+(review of myotis#1010):
+
+- **The pre-send check** (#531). Its bound on a head's age (30 s on mainnet) was sized
+  for the light client's head, which is itself 13 to 28 s old; a block below it is a
+  slot or more older and would leave most sends unjudged. So a send is judged at the
+  light client's head, by an account read the peers prove at that head's root
+  (`account_at_own_head`); with `latest` at the head the read is the one it was.
+- **`eth_gasPrice`.** The fee estimate is computed at the block served, and its gas
+  price is raised by 12.5 % for every block `latest` is below the light client's head
+  (`FeeEstimate::raised_for`, as for a stale memo), so that a legacy transaction is not
+  left under the base fee. `eth_feeHistory` at `latest` names the block served, as the
+  one-block rule asks.
+- **`optimisticSlot`** of a proof result is the light client's head slot: a header walk
+  ends at that head, so `matchedBeaconSlot` never exceeds it. A read at the block served
+  reports a slot below it.
+
 Tests: `anchor.rs` (`latest_is_served_at_a_sources_block_only_while_fresh_attested_and_never_back`:
 every getter agrees; hold at the block last served until the source reaches it;
 refused: another hash, another state root, a block above the head, the finalized
 block, a block older than the limit by the clock or by the head's own timestamp, a
 gap in the ring; a reorg; a limit of 0; the walk's anchor stays the light client's), the
-settings test (the limit's range). Not tested end to end: the follower against a
+settings test (the limit's range), `swarmstate.rs` (a lookup that never returns holds
+back no later slot; a missed record is asked for again, a late one is found). Not tested end to end: the follower against a
 running node (part 9's live tests).
 
 Not in it: the `eth_getLogs` exception of the rule (the log index's top for `latest`
@@ -200,17 +223,25 @@ limit. Off: none.
   chain reads through. One push at a time, under a lock. A push that cannot be made (no
   engine for the launch's choice, a library that does not load) is logged and never a
   reason not to start.
-- **A refusal** of the datasets (a Rust build without the reader; the Java or Go
-  engine) switches the stored preference off again and is logged, so that it does not
-  come back unseen in a build that has the reader.
-- **Where the row is shown:** on desktop, where the engine took the last push; on
-  Android, unless the Java engine is preferred (its engine library ships the reader,
-  and this is answered without loading the library on the UI thread).
+- **A refusal** of the datasets by the Rust engine (a build without the reader)
+  switches the stored preference off again and is logged, so that it does not come
+  back unseen in a build that has the reader. The switch shows what was applied:
+  `applySwarmSettings` tells the row the stored preference after the push.
+- **Under the Java or Go engine nothing is pushed** and the stored preference is left
+  as it is (the Settings toggle, or a launch with `-Dmyotis.engine`): those engines
+  refuse every value, and their refusal says nothing about what the user chose. A
+  look at the Java engine does not cost the preference.
+- **Where the row is shown:** on desktop, where the Rust engine took the last push of
+  this run; on Android, in an APK whose engine library carries the Rust engine with
+  the reader (`BuildConfig.SWARM_ENGINE`, from `-PswarmEngine` and `-PskipRustEngine`,
+  answered without loading the library). While the Java engine is preferred the row
+  is shown disabled, as the Tor row is.
 - **The engine choice.** The settings are the engine's, and a running network keeps its
   engine. Before the choice turns to Java, the engine that serves now is told to read
   nothing from Swarm (the row is disabled while Java is preferred, so the user could
-  not stop it otherwise); after a turn back, the preference is pushed again (desktop: at
-  once; Android: at the next network boot).
+  not stop it otherwise); after a turn back, the kept preference is pushed again at
+  once, on desktop and on Android. The choice changes under the lock of the pushes, so
+  that none of them lands on the Rust engine after the all-off.
 - **Not on iOS:** its engine links no Swarm reader.
 
 One switch and not four: a user decides whether the node talks to Swarm at all (its
@@ -226,6 +257,13 @@ setting for the daemon, `myotis-rpcd` and library users.
   parser, and a host only sets what a user chose.
 - The environment switches are removed without a fallback, and a variable still set
   is not warned about (they were never in a release).
+- The apps have one switch for all four datasets, not four (reasons under PR 4).
+- The apps have no control for the staleness limit: the rule's 60 seconds apply. The
+  engine setting `latestMaxAgeSeconds` stays for the daemon, `myotis-rpcd` and library
+  users.
+- When the Rust engine refuses the datasets (a build without the reader), the stored
+  preference is switched off with a log line and the switch follows; the user is not
+  told in a dialog.
 - No changelog entry yet, although from the status part on a build shows something
   new: a "Swarm" row reading "off" on mainnet (desktop, Android, Rust engine) and a
   `swarm` key in `myotis_status` and the daemon's `status`. The entry is written with

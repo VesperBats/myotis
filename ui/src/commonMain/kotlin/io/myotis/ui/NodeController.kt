@@ -126,13 +126,19 @@ interface NodeController {
      * what is turned off is not read from the next read on. The desktop and Android
      * actuals do it at start and on every flip of the switch; the default does nothing
      * (iOS links no Swarm reader).
+     *
+     * Nothing is pushed while the Java engine is the choice, and the stored preference
+     * is kept for the turn back. Only a refusal by the Rust engine switches the stored
+     * preference off. [applied] is told the stored preference as it stands after the
+     * push, so that the switch shows what was applied; on Android from another thread.
      */
-    fun applySwarmSettings() {}
+    fun applySwarmSettings(applied: (Boolean) -> Unit = {}) {}
 
     /**
      * Whether this engine can read from Swarm at all (the Rust engine with its Swarm
      * reader): the Settings row is shown only then, so a switch is never offered that
-     * the engine would refuse.
+     * the engine would refuse. While the Java engine is preferred the row is shown
+     * disabled, as the Tor row is.
      */
     val supportsSwarm: Boolean get() = false
 
