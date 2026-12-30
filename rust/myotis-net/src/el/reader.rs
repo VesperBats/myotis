@@ -36,6 +36,7 @@ use myotis_evm::{
 };
 
 use crate::el::anchor::{ExecAnchor, FinalizedExecution, HeadState};
+use crate::el::sourcegate::File;
 use crate::el::discv4::{Discv4Config, Discv4Service};
 use crate::el::eth::session::EthConfig;
 use crate::el::feecache::{BlockRewards, BlockTips, FeeCache, Head, HistoryShape, Lookup};
@@ -2467,10 +2468,7 @@ pub struct ElReader {
     /// A source of bodies and receipts, asked before the peers and again where no
     /// peer served them
     /// ([`Self::set_block_source`]); none unless a host installs one.
-    block_source: std::sync::OnceLock<Arc<dyn crate::el::blocksource::BlockSource>>,
-    /// The same source without its gate ([`crate::el::sourcegate`]): for a read no peer
-    /// served, which has nobody else to ask.
-    block_source_at_last: std::sync::OnceLock<Arc<dyn crate::el::blocksource::BlockSource>>,
+    block_source: std::sync::OnceLock<crate::el::sourcegate::GatedBlocks>,
     /// A source of where a transaction was mined, asked for a hash the scan of the
     /// newest blocks did not find ([`Self::set_tx_source`]); none unless a host installs one.
     tx_source: std::sync::OnceLock<Arc<dyn crate::el::txsource::TxSource>>,
@@ -2738,7 +2736,6 @@ impl ElReader {
             activity_bal_stats: std::sync::Mutex::new(ActivityBalStats::default()),
             state_source: std::sync::OnceLock::new(),
             block_source: std::sync::OnceLock::new(),
-            block_source_at_last: std::sync::OnceLock::new(),
             tx_source: std::sync::OnceLock::new(),
             fee_compute_permits: Arc::new(tokio::sync::Semaphore::new(FEE_COMPUTES_MAX)),
             send_check_permits: Arc::new(tokio::sync::Semaphore::new(send_check::DETACHED_READS_MAX)),
@@ -6360,7 +6357,7 @@ impl ElReader {
     /// read by read (a host's switch lives there). While it does not deliver, it is left
     /// alone for longer and longer ([`crate::el::sourcegate`]).
     pub fn set_state_source(&self, source: Arc<dyn crate::el::statesource::StateSource>) {
-        let _ = self.state_source.set(Arc::new(crate::el::sourcegate::Gated::new("state", source)));
+        let _ = self.state_source.set(Arc::new(crate::el::sourcegate::GatedState::new(source)));
     }
 
     /// Install a source of block bodies and receipts
@@ -6369,52 +6366,52 @@ impl ElReader {
     /// deliver, it is left alone for longer and longer ([`crate::el::sourcegate`]), except
     /// where no peer serves the block either.
     pub fn set_block_source(&self, source: Arc<dyn crate::el::blocksource::BlockSource>) {
-        let _ = self.block_source_at_last.set(Arc::clone(&source));
-        let _ = self.block_source.set(Arc::new(crate::el::sourcegate::Gated::new("blocks", source)));
+        let _ = self.block_source.set(crate::el::sourcegate::GatedBlocks::new(source));
     }
 
     /// The installed block source, unless it is not to be asked: none installed, one
     /// that is switched off, or Tor routing, which it does not route through.
-    fn block_source(&self) -> Option<&Arc<dyn crate::el::blocksource::BlockSource>> {
-        self.block_source_for(SourceTurn::First)
-    }
-
-    /// [`Self::block_source`], past its gate where the read is the last resort.
-    fn block_source_for(&self, turn: SourceTurn) -> Option<&Arc<dyn crate::el::blocksource::BlockSource>> {
+    fn block_source(&self) -> Option<&crate::el::sourcegate::GatedBlocks> {
         #[cfg(feature = "tor")]
         if crate::el::tor::is_enabled() {
             return None;
         }
-        let source = match turn {
-            SourceTurn::First => &self.block_source,
-            SourceTurn::Last => &self.block_source_at_last,
-        };
-        source.get().filter(|source| source.on())
+        self.block_source.get().filter(|source| source.on())
     }
 
     /// The body of the block with verified header `header` and hash `hash` from the
     /// installed source, if it hands one over that verifies against that header
     /// exactly as a peer's does ([`checked_source_body`]).
     async fn sourced_body(&self, turn: SourceTurn, header: &BlockHeader, hash: [u8; 32]) -> Option<crate::el::eth::messages::BlockBody> {
-        let item = self.block_source_for(turn)?.body(header.number, hash).await?;
-        checked_source_body(header, &item)
+        let source = self.block_source()?;
+        match turn {
+            SourceTurn::First => {
+                let checked = header.clone();
+                source.first(File::Body, (header.number, hash, header.timestamp), move |item| checked_source_body(&checked, &item)).await
+            }
+            SourceTurn::Last => checked_source_body(header, &source.at_last(File::Body, header.number, hash).await?),
+        }
     }
 
     /// The receipts-trie values of that block from the installed source, if it hands
     /// over `tx_count` receipts (the count of the block's verified body) that hash to
     /// the header's `receiptsRoot`, exactly as a peer's must ([`checked_source_receipts`]).
     async fn sourced_receipts(&self, turn: SourceTurn, header: &BlockHeader, hash: [u8; 32], tx_count: usize) -> Option<crate::el::eth::messages::RawList> {
-        let item = self.block_source_for(turn)?.receipts(header.number, hash).await?;
-        checked_source_receipts(header, &item, tx_count)
+        let source = self.block_source()?;
+        match turn {
+            SourceTurn::First => {
+                let checked = header.clone();
+                source.first(File::Receipts, (header.number, hash, header.timestamp), move |item| checked_source_receipts(&checked, &item, tx_count)).await
+            }
+            SourceTurn::Last => checked_source_receipts(header, &source.at_last(File::Receipts, header.number, hash).await?, tx_count),
+        }
     }
 
     /// Install a source of where a transaction was mined
     /// ([`TxSource`](crate::el::txsource::TxSource)), asked for a hash the scan of the
-    /// newest blocks did not find: once per reader, a second call changes nothing. While
-    /// it does not deliver, it is left alone for longer and longer
-    /// ([`crate::el::sourcegate`]).
+    /// newest blocks did not find: once per reader, a second call changes nothing.
     pub fn set_tx_source(&self, source: Arc<dyn crate::el::txsource::TxSource>) {
-        let _ = self.tx_source.set(Arc::new(crate::el::sourcegate::Gated::new("transactions", source)));
+        let _ = self.tx_source.set(source);
     }
 
     /// The installed transaction source, unless it is not to be asked: none installed,
@@ -6486,13 +6483,14 @@ impl ElReader {
         let window = self.anchored_header_window(target_num, top).await?;
         let vh = window.into_iter().next().ok_or_else(|| PoolReadError::Fatal("empty header window".to_string()))?;
         let Some(source) = self.block_source() else { return Ok((vh, None, None)) };
+        // The receipts' check needs the body's count: their bytes count as an answer.
+        let receipts = source.first(File::Receipts, (vh.header.number, vh.hash, vh.header.timestamp), Some);
         let (body, receipts) = futures::future::join(
-            tokio::time::timeout(SOURCE_FIRST_BUDGET, source.body(vh.header.number, vh.hash)),
-            tokio::time::timeout(SOURCE_FIRST_BUDGET, source.receipts(vh.header.number, vh.hash)),
+            tokio::time::timeout(SOURCE_FIRST_BUDGET, self.sourced_body(SourceTurn::First, &vh.header, vh.hash)),
+            tokio::time::timeout(SOURCE_FIRST_BUDGET, receipts),
         )
         .await;
-        let body = body.ok().flatten().and_then(|item| checked_source_body(&vh.header, &item));
-        Ok((vh, body, receipts.ok().flatten()))
+        Ok((vh, body.ok().flatten(), receipts.ok().flatten()))
     }
 
     /// The receipts of the block with verified header `vh` and verified `body` from the

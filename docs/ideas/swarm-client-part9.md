@@ -27,24 +27,31 @@ data, every answer checked on the device against a block verified through a trus
 
 ## While Swarm does not deliver
 
-**Per kind of data** (state, blocks, transactions): `myotis-net/src/el/sourcegate.rs`, a
-gate between the reader and the source.
+**A gate between the reader and the source** (`myotis-net/src/el/sourcegate.rs`): one for
+state, one for the newest blocks (up to three minutes old, often asked for before their
+publisher has written them) and one for all older blocks.
 
 - Open: every read asks Swarm first, within the budgets it had (2 seconds for state, 3
-  for a block's files, 8 for a transaction the scan did not find).
-- Three reads in a row that took at least half a second and brought nothing close it.
-  From then on reads go to the peers at once.
+  for a block's files).
+- Three reads one after the other that took at least half a second and brought nothing
+  close it. From then on reads go to the peers at once.
 - After 5 seconds, then 10, 20, 40, up to 5 minutes, the next read is tried on Swarm
-  **beside** its caller, who gets the peers' answer without waiting. The first answer
-  opens the gate, and the waits start over.
-- A miss that comes back at once (the block is not in the dataset, the node has too few
-  peers yet) neither closes nor opens it: it costs nobody anything.
-- The last resort goes past the gate: a block no peer serves is still asked of Swarm.
+  **beside** its caller, who gets the peers' answer without waiting. An answer within the
+  time a caller would wait opens the gate, and the waits start over. A slower one does
+  not, or every reopening would cost three callers their full wait.
+- A block's file that does not verify against the header is a miss.
+- Not counted: a miss that comes back at once (it costs nobody anything), a read whose
+  caller left early, and all but one of the misses of reads that ran together (one call
+  may read many slots).
+- The last resort goes past the gates: a block no peer serves is still asked of Swarm.
+
+**The transaction index has no gate.** It is asked only for a hash the peers' scan did not
+find, so there is nobody to ask in its place, and once in 30 seconds for each hash.
 
 **The newest block Swarm holds** (`SwarmState::look`): after 12 lookups in a row without a
 record, rounds of lookups are made with the same growing wait. So a publisher that stopped
 costs one round every five minutes and not one every few seconds, and one that is back is
-found within five minutes.
+found within five minutes. Lookups of a node that has too few peers do not count.
 
 **Light-client updates** are read by the sync loop and not by calls. They keep the fixed
 pauses of part 4 (a minute after a miss).
@@ -56,5 +63,5 @@ each read from what is known then (part 7: 60 seconds), at no cost.
 
 - Fixed numbers: three misses, half a second, 5 seconds to 5 minutes. They rest on
   judgement, not on measurements.
-- A dataset whose records usually take longer than a read's budget would keep its gate
-  shut although it delivers. The live tests look for that.
+- A dataset whose records usually take longer than a read's budget keeps its gate shut
+  although it delivers. The live tests look for that.
