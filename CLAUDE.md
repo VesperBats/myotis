@@ -315,7 +315,7 @@ Full text, including the complete minSdk 29 JDK-API budget: `.claude/agent/platf
 
 Full text of the rule, the carve-outs and their boundaries: `.claude/agent/data-sources.md`.
 
-- the only sources for data are devp2p, libp2p and Swarm; calling a local client via http may only be used for debugging purposes, it is not an option for production
+- the only sources for data are devp2p, libp2p and Swarm; calling a local client via http may only be used for debugging purposes, it is not an option for production (one exception, for Swarm chunks only: a path an embedding developer explicitly sets, below)
 - Data from Swarm must be verifiable through the light client, whose updates may
   come from Swarm (lc1) or from libp2p (owner's decision, 2026-12-26): the Rust
   engine answers from it only after checking it against a block that the light
@@ -326,7 +326,8 @@ Full text of the rule, the carve-outs and their boundaries: `.claude/agent/data-
   answer. The engine's bound on the anchor's age holds for lc1 too. The catalog
   (a feed; default in the release, replaceable at run time) says where the
   datasets are and makes nothing verified. No release reads from Swarm by default
-  before `ant` is audited for panics a peer can cause.
+  before `ant` is audited for panics a peer can cause; the owner accepted the
+  audit by reading for v0.1.28 on, the full one is #1015 (2026-12-30).
 - Four bounded carve-outs exist, each an owner's decision: `roost` may relay
   *self-verifying* consensus objects from a local beacon node, the log index
   may serve a seeded history of a root-committing protocol, at a
@@ -335,8 +336,10 @@ Full text of the rule, the carve-outs and their boundaries: `.claude/agent/data-
   addr1 address index, whose completeness cannot be verified, from Swarm. Every
   read from Swarm goes through an embedded light node (`ant`, over
   libp2p, outbound only and with pinned IP bootnodes, no DNS; shipped on desktop and
-  Android, not iOS; vendored with a patch series; in production never a Swarm HTTP
-  API, and never a gateway), every chunk checked; an address index entry is a
+  Android, not iOS; vendored with a patch series; by default neither a Swarm HTTP
+  API nor a gateway; an embedding developer may explicitly set another path
+  to the Swarm data, any path, owner's decision, 2026-12-30, not built yet), every
+  chunk checked; an address index entry is a
   candidate until verified. A daily workflow watches upstream ant and reports to the owner, who
   decides on re-vendoring and a release (owner's decision, 2026-11-24). None widens by analogy — anything outside
   their stated boundaries needs its own decision.
