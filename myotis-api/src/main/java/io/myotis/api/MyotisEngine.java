@@ -92,7 +92,9 @@ public interface MyotisEngine {
      * block bodies and receipts; {@code transactions}: where a transaction was mined. What is
      * read from Swarm is checked on the device against a block the light client verified, as a
      * peer's answer is; where Swarm lacks the data, is too slow or fails the check, the peers
-     * are asked. All off until set. The datasets are Ethereum mainnet's: on another chain a
+     * are asked. Until set, all are on in an engine that ships the Swarm reader (the Rust engine
+     * on desktop and Android) and off in any other: a host that wants the peers alone sets
+     * {@code "{}"} before it starts a chain. The datasets are Ethereum mainnet's: on another chain a
      * dataset that is on reads nothing from Swarm. The address history has its own settings
      * ({@link #setAddressHistoryConfigJson}).
      *

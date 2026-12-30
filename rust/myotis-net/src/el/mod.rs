@@ -39,6 +39,7 @@ pub mod sent_tx;
 pub mod served;
 pub mod snap;
 pub mod blocksource;
+pub mod sourcegate;
 pub mod statesource;
 pub mod txsource;
 pub mod tx;

@@ -66,8 +66,9 @@ struct Args {
     address_history_config: Option<PathBuf>,
     /// Which datasets the engine reads from Swarm before the peers, as the engine takes
     /// them: {"state":true,"lightClient":true,"blocks":true,"transactions":true}, each
-    /// false when left out. A refused value stops the start. Needs an engine built with
-    /// its `swarm` feature for any dataset turned on.
+    /// false when left out ({} : the peers alone). Without this flag all are on in an
+    /// engine built with its `swarm` feature; any other refuses a dataset turned on. A
+    /// refused value stops the start.
     #[arg(long, value_name = "JSON")]
     swarm_settings: Option<String>,
     /// Seconds a read is held waiting for a verified head and a serving peer

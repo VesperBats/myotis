@@ -1,8 +1,9 @@
 # The Swarm client, part 8: the panic audit
 
-Status: 2026-12-30. Read as the table below says; hardening built. Open before Swarm
-may be a default: the owner's word on whether this reading is the audit the rule asks
-for, the rest of the node's `behaviour.rs`, and fuzzing `ruzstd` (part 9). Part of
+Status: 2026-12-30. Read as the table below says; hardening built. The owner accepted
+this reading as the audit the rule asks for before a default, for v0.1.28 (2026-12-30:
+"Accept the risk for now"). The full audit is VesperBats/myotis#1015. Open there: the
+rest of the node's `behaviour.rs` and fuzzing. Part of
 [swarm-client-plan.md](swarm-client-plan.md).
 
 ## Why
@@ -43,6 +44,16 @@ Two more passes on 2026-12-30, after the review of myotis#1013, again by reading
   release today), end to end: no panic and no loop that does not advance reachable
   from Swarm bytes. The crate is on `main`: anything else about it goes to the owner
   first (`.claude/agent/security-fixes.md`), not into this document.
+
+- **The node's accounting and free refresh**, which run on this host only since
+  `rust/vendor/ant-patches/0004` (part 9): `ant-retrieval/src/accounting.rs` and
+  `ant-p2p/src/pseudosettle.rs` whole, `fetcher.rs` 1690 to 2998 again with them attached,
+  `sinks.rs` 50 to 429, `swap.rs` 3034 to 3105, and the parts of `behaviour.rs` that make
+  and drop them. No panic, busy loop, deadlock or underflow reachable from a peer. One slow
+  growth: a peer that disconnects while it is being asked can leave an entry in the
+  accounting map (an estimated few hundred bytes for each such peer) until the node
+  stops. The refresh sends an accounting message and never money: a cheque needs a
+  payer, which exists only with SWAP on and a chequebook, and this host has neither.
 
 Three spots of the node are safe only through a check in another function, and are
 listed so that a re-vendoring is read against them: the 20-byte chequebook copy behind
@@ -99,19 +110,20 @@ allocation. None does.
   logs), `serde_json` (the catalog), `blst`, libp2p. The engine bounds what it hands
   them (sizes, counts, a zstd window no larger than the decoded length), and the alloy
   decoders already face every devp2p peer. A panic inside one would still abort.
-  Fuzzing `ruzstd` on publisher bytes is the one worth doing before Swarm is on by
-  default; noted for part 9.
+  Fuzzing `ruzstd` on publisher bytes is the one worth doing first. It was not done
+  before the default of v0.1.28 (the owner's acceptance above) and is part of
+  VesperBats/myotis#1015.
 - **The rest of the node's `behaviour.rs`** was read by pattern only: lines 1 to 1218,
   1651 to 2069, 2379 to 3251 and 3308 to 8478 (external addresses and UPnP, which
   outbound-only turns off; the status builders; every control command but
-  `GetChunkRaw`). Not read at all: `accounting.rs`, `routing.rs` beyond its proximity
-  functions, `peerstore.rs`, `pullsync.rs`, the full bodies of the inbound
-  pseudosettle and swap handlers. One bound was not verified: each inbound hive or
+  `GetChunkRaw`). Not read at all: `routing.rs` beyond its proximity
+  functions, `peerstore.rs`, `pullsync.rs`, `swap.rs` outside lines 3034 to 3105 (the
+  inbound handlers for pricing and pseudosettle are in `sinks.rs`, which was read). One bound was not verified: each inbound hive or
   pricing stream gets a task that buffers up to 128 KiB for 15 seconds, and how many a
   peer may open rests on the yamux and libp2p-stream limits, which were not read.
 - **Whether reading is the audit the rule asks for** ("the code that `ant` runs on
-  input from a Swarm peer is audited for panics", `data-sources.md`) is the owner's to
-  say. Until then this part does not count as that gate passed.
+  input from a Swarm peer is audited for panics", `data-sources.md`): the owner accepted
+  it for v0.1.28, and asked for the full audit afterwards (VesperBats/myotis#1015).
 - **A loop that does not end** was not among the patterns of the first four passes.
   The two later passes and the review looked for it.
 - **The node's other commands** (the joiner, manifests, feeds, uploads, swap): this

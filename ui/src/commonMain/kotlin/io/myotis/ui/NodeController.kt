@@ -128,9 +128,9 @@ interface NodeController {
      * (iOS links no Swarm reader).
      *
      * Nothing is pushed while the Java engine is the choice, and the stored preference
-     * is kept for the turn back. Only a refusal by the Rust engine switches the stored
-     * preference off. [applied] is told the stored preference as it stands after the
-     * push, so that the switch shows what was applied; on Android from another thread.
+     * is kept, as it is when the Rust engine refuses it. [applied] is told whether the
+     * preference is in force after the push, so that the switch shows what was applied;
+     * on Android from another thread.
      */
     fun applySwarmSettings(applied: (Boolean) -> Unit = {}) {}
 
@@ -544,9 +544,9 @@ interface Settings {
      * "Read from Swarm first": the engine asks the Swarm network before its peers for
      * the data it has there (state, light-client updates, blocks, transaction lookups),
      * checks every answer as it checks a peer's, and asks the peers where Swarm lacks
-     * the data, is too slow or fails the check. Default false. Hosts that cannot
-     * support it keep the default no-op getter/setter; the desktop and Android actuals
-     * persist it and [NodeController.applySwarmSettings] pushes it down.
+     * the data, is too slow or fails the check. On by default in the desktop and Android
+     * actuals, which persist it. Hosts that cannot support it keep the no-op
+     * getter/setter here; [NodeController.applySwarmSettings] pushes it down.
      */
     fun swarmFirst(): Boolean = false
     fun setSwarmFirst(v: Boolean) {}

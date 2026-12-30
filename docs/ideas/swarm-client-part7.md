@@ -27,8 +27,9 @@ could set for a user and no app can set at all. They are gone. The host sets:
 Each key is a boolean, `false` when left out. The settings are **applied whole or
 refused**: an unknown key, a value that is not a boolean, a key given twice, or a
 dataset turned on in a build without the Swarm reader gives the permanent `-32602`
-and leaves what was set before. All off until a host sets them: nothing is read from
-Swarm by default before part 9. The address history keeps its own settings, because
+and leaves what was set before. Until a host sets them, all are on in a build with the
+Swarm reader and off in any other (part 9,
+[swarm-client-part9.md](swarm-client-part9.md)). The address history keeps its own settings, because
 it needs an importer key.
 
 **Engine-wide, and from the call on.** The readers are installed on every mainnet
@@ -206,7 +207,7 @@ while at most 4 blocks behind) is unchanged and now measured against the block s
 ## The switch in the apps (PR 4)
 
 One preference, "Read from Swarm first (experimental)", in Settings (expert mode) on
-desktop and Android, off by default. On: all four datasets, with the rule's 60-second
+desktop and Android, on by default since part 9. On: all four datasets, with the rule's 60-second
 limit. Off: none.
 
 - **Shared UI** (`ui`): `Settings.swarmFirst` / `setSwarmFirst`,
@@ -223,10 +224,10 @@ limit. Off: none.
   chain reads through. One push at a time, under a lock. A push that cannot be made (no
   engine for the launch's choice, a library that does not load) is logged and never a
   reason not to start.
-- **A refusal** of the datasets by the Rust engine (a build without the reader)
-  switches the stored preference off again and is logged, so that it does not come
-  back unseen in a build that has the reader. The switch shows what was applied:
-  `applySwarmSettings` tells the row the stored preference after the push.
+- **A refusal** of the datasets by the Rust engine (a build without the reader) is
+  logged and leaves the stored preference as it is: it is on unless the user turned it
+  off, so a build that has the reader reads from Swarm again. The switch shows what was
+  applied: `applySwarmSettings` tells the row whether the preference is in force.
 - **Under the Java or Go engine nothing is pushed** and the stored preference is left
   as it is (the Settings toggle, or a launch with `-Dmyotis.engine`): those engines
   refuse every value, and their refusal says nothing about what the user chose. A
@@ -261,8 +262,8 @@ setting for the daemon, `myotis-rpcd` and library users.
 - The apps have no control for the staleness limit: the rule's 60 seconds apply. The
   engine setting `latestMaxAgeSeconds` stays for the daemon, `myotis-rpcd` and library
   users.
-- When the Rust engine refuses the datasets (a build without the reader), the stored
-  preference is switched off with a log line and the switch follows; the user is not
+- When the Rust engine refuses the datasets (a build without the reader), that is
+  logged and the switch shows off; the stored preference stays, and the user is not
   told in a dialog.
 - No changelog entry yet, although from the status part on a build shows something
   new: a "Swarm" row reading "off" on mainnet (desktop, Android, Rust engine) and a

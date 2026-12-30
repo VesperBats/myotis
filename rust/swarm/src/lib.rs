@@ -56,6 +56,11 @@
 //! `public_dials_only`: it dials globally routable addresses only (a `dev` network, which
 //! lives on a LAN, keeps `allow_private_dials`).
 //!
+//! **A fourth: single chunk reads keep an account of what they owe**
+//! (`rust/vendor/ant-patches/0004`). Unpatched, [`ControlCommand::GetChunkRaw`], the one
+//! command this crate sends, records no debt, so ant never asks a peer for its free refresh
+//! and every peer refuses after a few chunks.
+//!
 //! ant itself is vendored (`rust/vendor/ant`, its `VENDORED.md`): no build fetches it from
 //! GitHub, and the copy is upstream's at one commit plus exactly those patches, each dropped
 //! once upstream has merged its PR. Being on no registry, ant has no advisory coverage: a
@@ -147,7 +152,9 @@ pub fn needs_dns(addr: &Multiaddr) -> bool {
 pub enum SwarmError {
     /// The node is not running (its runtime could not start, or the node stopped).
     Stopped,
-    /// The node has no usable peers yet (a cold start); worth a retry.
+    /// The node has no peer to ask: none is connected yet (a cold start), or every one
+    /// is out of free credit and two seconds of waiting freed none (a burst of reads).
+    /// Worth a retry.
     NotReady(String),
     /// Anything else ant reported, or an answer of an unexpected kind.
     Failed(String),
@@ -488,6 +495,13 @@ mod tests {
         ));
         assert!(matches!(
             err("no peers available; wait for handshakes to complete"),
+            Miss::Error(SwarmError::NotReady(_))
+        ));
+        // Out of credit with every peer after a "not found" or two: not a miss.
+        assert!(matches!(
+            classify(ControlAck::NotReady {
+                message: "retrieval: all peers failed for chunk ab after 1 attempts (last: remote: storage: not found)".into()
+            }),
             Miss::Error(SwarmError::NotReady(_))
         ));
         // A peer's own text inside an exhausted fetch is not the node's "not ready".

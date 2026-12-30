@@ -44,7 +44,8 @@ impl RawChunks for myotis_swarm::SwarmNode {
 pub enum FetchError {
     /// No peer asked delivered the chunk: missing, withheld, or not published yet.
     NotDelivered,
-    /// The node has no usable peers yet (its first seconds): worth asking again shortly.
+    /// The node has no peer to ask: none yet (its first seconds), or all of them are out
+    /// of free credit (a burst of reads). Worth asking again shortly.
     NotReady(String),
     /// The node was stopped (Tor routing turned on, the chains went idle, or it was
     /// replaced by a node for another network).

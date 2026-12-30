@@ -309,8 +309,8 @@ public final class Main {
      * -Dmyotis.swarm.settings=&lt;json&gt; (Gradle: -PswarmSettings): which datasets the engine
      * reads from Swarm before the peers, as the engine takes them
      * ({@link MyotisEngine#setSwarmSettingsJson}), for example
-     * {@code {"state":true,"lightClient":true,"blocks":true,"transactions":true}}. Applied
-     * once, in daemon mode only. A refusal stops the daemon with a message, never a daemon
+     * {@code {}} for the peers alone. Without it all are on in the Rust engine built with its
+     * Swarm reader. Applied once, in daemon mode only. A refusal stops the daemon with a message, never a daemon
      * running with the setting silently unapplied.
      */
     private static void applySwarmSettings(MyotisEngine engine) {

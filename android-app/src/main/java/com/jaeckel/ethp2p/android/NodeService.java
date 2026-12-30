@@ -748,10 +748,10 @@ public final class NodeService extends Service {
         prefs(c).edit().putBoolean(K_TOR_ROUTING, v).apply();
     }
 
-    /** "Read from Swarm first" (docs/ideas/swarm-client-part7.md): off by default. Applied
+    /** "Read from Swarm first" (docs/ideas/swarm-client-part9.md): on by default. Applied
      *  by {@link #applySwarmSettings}. */
     public static boolean swarmFirst(android.content.Context c) {
-        return prefs(c).getBoolean(K_SWARM_FIRST, false);
+        return prefs(c).getBoolean(K_SWARM_FIRST, true);
     }
     public static void setSwarmFirst(android.content.Context c, boolean v) {
         prefs(c).edit().putBoolean(K_SWARM_FIRST, v).apply();
@@ -791,29 +791,44 @@ public final class NodeService extends Service {
      *  choice is Java or this APK has no Swarm reader: the Java engine refuses every
      *  value, and its refusal says nothing about what the user chose (the engine that
      *  served before was told to read nothing when the choice turned,
-     *  {@link #applyEngineChoice}). Only the Rust engine's own refusal of the datasets
-     *  switches the stored preference off, so that it does not come back unseen.
-     *  Returns what was applied, for the boot log line. */
-    public static String applySwarmSettings(android.content.Context c) {
+     *  {@link #applyEngineChoice}). A refusal by the Rust engine leaves it too: the
+     *  preference is on unless the user turned it off.
+     *  Returns what was applied. */
+    public static SwarmPush applySwarmSettings(android.content.Context c) {
         synchronized (SWARM_APPLY_LOCK) {
+            boolean on = swarmFirst(c);
+            // The row is hidden or disabled in these two cases and shows what is stored.
             if (!swarmSupported()) {
-                return "n/a (this build has no Swarm reader)";
+                return new SwarmPush(on, "n/a (this build has no Swarm reader)");
             }
             if ("java".equals(io.myotis.engines.Engines.choice())) {
-                return "n/a (the Java engine reads nothing from Swarm)";
+                return new SwarmPush(on, "n/a (the Java engine reads nothing from Swarm)");
             }
-            boolean on = swarmFirst(c);
             String answer = pushSwarm(on ? SWARM_FIRST_JSON : "{}");
             if ("{}".equals(answer)) {
-                return on ? "on" : "off";
+                return new SwarmPush(on, on ? "on" : "off");
             }
-            if (on && answer != null) {
-                setSwarmFirst(c, false);
-                return "refused, switched off (" + answer + ")";
+            if (!on) {
+                return new SwarmPush(false, "n/a (this engine reads nothing from Swarm)");
             }
-            return on ? "not pushed (the engine could not be asked)" : "n/a (this engine reads nothing from Swarm)";
+            return new SwarmPush(false, answer == null
+                    ? "not pushed (the engine could not be asked)"
+                    : "refused (" + answer + ")");
         }
     }
+
+    /** What {@link #applySwarmSettings} did: whether the Settings switch is to show on, and
+     *  the text for the boot log line, which nothing else reads. */
+    public static final class SwarmPush {
+        public final boolean switchOn;
+        public final String log;
+
+        SwarmPush(boolean switchOn, String log) {
+            this.switchOn = switchOn;
+            this.log = log;
+        }
+    }
+
     /** Whether this build can route over Tor at all: an APK built with {@code -PtorEngine}
      *  ({@link BuildConfig#TOR_ENGINE}) whose loaded engine library confirms it. Every other
      *  APK answers false without touching the native library. Constant for the process. */
@@ -2801,7 +2816,7 @@ public final class NodeService extends Service {
                     ? "n/a (java engine has no Tor path)"
                     : applyTorMode(this);
             // And what is read from Swarm first (engine-wide and live; see applySwarmSettings).
-            String swarmFirst = applySwarmSettings(this);
+            String swarmFirst = applySwarmSettings(this).log;
             LogBuffer.i(TAG, "[" + n + "] Swarm first: " + swarmFirst);
             LogBuffer.i(TAG, "[" + n + "] booting (snap target " + snapTarget(this)
                     + ", rpc port " + rpcPort
