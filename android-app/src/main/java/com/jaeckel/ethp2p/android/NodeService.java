@@ -720,21 +720,23 @@ public final class NodeService extends Service {
      *  is NOT live: networks keep the engine that created them; the new choice applies on
      *  the next network (re)start. Returns the applied choice. */
     public static String applyEngineChoice(android.content.Context c) {
-        String choice = EngineGate.engineChoice(android.os.Build.VERSION.SDK_INT, preferJavaEngine(c));
         // The Swarm settings are the engine's, and a running network keeps its engine:
         // before the choice turns to Java, the engine that serves now is told to read
         // nothing from Swarm (the Settings row is disabled while Java is preferred, so the
         // user could not stop it). The stored preference is kept for the turn back, which
         // the caller pushes (applySwarmSettings). The choice changes under the lock of
-        // the pushes, so that none of them lands on the Rust engine after the all-off.
+        // the pushes, so that none of them lands on the Rust engine after the all-off; and the
+        // preference is read under it, so that a boot does not apply a choice that the user
+        // changed while it waited.
         synchronized (SWARM_APPLY_LOCK) {
+            String choice = EngineGate.engineChoice(android.os.Build.VERSION.SDK_INT, preferJavaEngine(c));
             if ("java".equals(choice) && !"java".equals(io.myotis.engines.Engines.choice())) {
                 pushSwarm("{}");
             }
             System.setProperty(io.myotis.engines.Engines.PROP, choice);
             io.myotis.engines.Engines.select(choice);
+            return choice;
         }
-        return choice;
     }
     /** Settings toggle: route account (balance/nonce) reads and the broadcast of the wallet's
      *  own transactions over Tor (docs/how-it-works/privacy-and-tor.md). Default off. Experimental and
@@ -789,7 +791,7 @@ public final class NodeService extends Service {
      *  through, and this runs at every network boot.
      *  <p>Nothing is pushed, and the stored preference is left as it is, while the engine
      *  choice is Java or this APK has no Swarm reader: the Java engine refuses every
-     *  value, and its refusal says nothing about what the user chose (the engine that
+     *  dataset turned on, and its refusal says nothing about what the user chose (the engine that
      *  served before was told to read nothing when the choice turned,
      *  {@link #applyEngineChoice}). A refusal by the Rust engine leaves it too: the
      *  preference is on unless the user turned it off.

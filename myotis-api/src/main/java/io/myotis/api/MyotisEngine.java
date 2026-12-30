@@ -109,11 +109,12 @@ public interface MyotisEngine {
      * <p>Anything else is refused whole with the permanent {@code {"error","code":-32602}}, and
      * what was set before stays: an unknown key, a value that is not a boolean, a key given
      * twice, a dataset turned on in a build without the Swarm reader (iOS; the desktop and
-     * Android builds ship it). Default: refused,
-     * this engine reads nothing from Swarm.
+     * Android builds ship it). Default, an engine that reads nothing from Swarm: the empty
+     * object, the peers alone, is what it does and is applied; anything else is refused.
      */
     default String setSwarmSettingsJson(String settingsJson) {
-        return SWARM_SETTINGS_REFUSED;
+        boolean peersAlone = settingsJson != null && settingsJson.replaceAll("[ \\t\\r\\n]", "").equals("{}");
+        return peersAlone ? "{}" : SWARM_SETTINGS_REFUSED;
     }
 
     /** The permanent refusal of an engine that reads nothing from Swarm. */

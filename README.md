@@ -546,7 +546,7 @@ Returns account data with a Merkle-Patricia proof and cryptographic verification
 | `peerStateRoot` | string | 0x-prefixed hex | The state root the peer provided, against which the proof was verified. |
 | `beaconSynced` | boolean | `true` / `false` | Whether the beacon chain light client has synced (has a finalized state root). |
 | `beaconChainVerified` | boolean | `true` / `false` | Whether the peer's state root is verified against the beacon chain. This is the critical trust anchor: `true` means the data is cryptographically backed by sync committee signatures. |
-| `verifyMethod` | string | `"stateRootMatch"` / `"headerChain"` | How the beacon chain verification was achieved (only present when `beaconChainVerified=true`). See below. |
+| `verifyMethod` | string | `"stateRootMatch"` / `"headerChain"` / `"swarmState"` | How the beacon chain verification was achieved (only present when `beaconChainVerified=true`). See below. |
 | `matchedBeaconSlot` | long | slot number | The beacon slot used as the trust anchor (only present when `beaconChainVerified=true`). Beacon slots increment every 12 seconds. |
 | `blsVerified` | boolean | `true` / `false` | Whether the trust anchor slot was validated via BLS sync committee signatures (only present when `beaconChainVerified=true`). `true` means at least 2/3 of the sync committee signed off on the data. |
 
@@ -554,6 +554,7 @@ Returns account data with a Merkle-Patricia proof and cryptographic verification
 
 - **`stateRootMatch`** -- The peer's state root exactly matches a state root from a recent beacon block header stored in the rolling window cache. This is the most direct verification path.
 - **`headerChain`** -- The peer's block is between the finalized block and the light client's optimistic head, so the consecutive block headers from the peer's block UP to the optimistic head were fetched and verified. Verification checks: (1) the last header's block hash matches the optimistic head's BLS-attested hash, (2) each header's hash matches the next header's parent hash, (3) the first header's state root matches the peer's root. The walk must end at the attested block: a parent hash pins a header's parent, never its children, so trust flows only down from an attested block. (Releases through v0.1.14 ran the walk upward from the finalized block, which pinned nothing above it: a peer could make up a child of the finalized block with any state root.)
+- **`swarmState`** -- No peer's proof was needed: the engine read the account's records from the state dataset on Swarm and rebuilt the state root from them, and that root is the one the beacon chain attested for the block. The usual answer on Ethereum mainnet, where the Rust engine reads from Swarm first (off with `-PswarmSettings='{}'`). See [verification.md](docs/how-it-works/verification.md).
 
 **`failReason` values** (when `beaconChainVerified=false`; applies to both `get-account` and `get-storage`):
 
@@ -605,7 +606,7 @@ Returns storage slot data for a contract with Merkle-Patricia proof verification
 | `storageProofValid` | boolean | Whether the storage proof is valid against the account's storage root |
 | `beaconSynced` | boolean | Whether the beacon light client has synced |
 | `beaconChainVerified` | boolean | Whether the state is verified against the beacon chain (same logic as `get-account`) |
-| `verifyMethod` | string | `"stateRootMatch"` or `"headerChain"` (same as `get-account`, only present when `beaconChainVerified=true`) |
+| `verifyMethod` | string | `"stateRootMatch"`, `"headerChain"` or `"swarmState"` (same as `get-account`, only present when `beaconChainVerified=true`) |
 | `matchedBeaconSlot` | long | Beacon slot trust anchor (only present when `beaconChainVerified=true`) |
 | `blsVerified` | boolean | Whether the trust anchor has BLS verification (only present when `beaconChainVerified=true`) |
 

@@ -45,6 +45,17 @@ class JavaMyotisEngineTest {
         assertThrows(EngineException.class, () -> engine.canonicalNetworkName(null));
     }
 
+    /** It reads from its peers alone: the settings that say so are applied, all others refused. */
+    @Test
+    void swarmSettingsAreAppliedOnlyWhereTheyTurnNothingOn() {
+        JavaMyotisEngine engine = new JavaMyotisEngine();
+        assertEquals("{}", engine.setSwarmSettingsJson("{}"));
+        assertEquals("{}", engine.setSwarmSettingsJson(" {\n} "));
+        for (String refused : new String[] {null, "", "[]", "{\"state\":true}", "{\"latestMaxAgeSeconds\":0}", "{} {}"}) {
+            assertEquals(io.myotis.api.MyotisEngine.SWARM_SETTINGS_REFUSED, engine.setSwarmSettingsJson(refused), refused);
+        }
+    }
+
     @Test
     void availableNetworksCarriesMetadata() {
         JavaMyotisEngine engine = new JavaMyotisEngine();

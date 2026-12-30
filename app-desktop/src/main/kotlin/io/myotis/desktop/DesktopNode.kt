@@ -541,7 +541,7 @@ class DesktopNodeController(
         // first: in the engine all-off stops the Swarm node a running chain reads through.
         synchronized(swarmApplyLock) {
             // Not while the choice is the Java or the Go engine (the Settings toggle, or
-            // a `-Dmyotis.engine` launch): they refuse every value, and their refusal
+            // a `-Dmyotis.engine` launch): they refuse every dataset turned on, and their refusal
             // says nothing about what the user chose. The stored preference stays for
             // the turn back, or for a launch without the flag; the row keeps what the
             // Rust engine answered last in this run.
