@@ -335,8 +335,10 @@ Full text of the rule, the carve-outs and their boundaries: `.claude/agent/data-
   addr1 address index, whose completeness cannot be verified, from Swarm. Every
   read from Swarm goes through an embedded light node (`ant`, over
   libp2p, outbound only and with pinned IP bootnodes, no DNS; shipped on desktop and
-  Android, not iOS; vendored with a patch series; in production never a Swarm HTTP
-  API, and never a gateway), every chunk checked; an address index entry is a
+  Android, not iOS; vendored with a patch series; by default never a Swarm HTTP
+  API, and never a gateway; an embedding developer may explicitly set another path
+  to the Swarm data, any path, owner's decision, 2026-12-30, not built yet), every
+  chunk checked; an address index entry is a
   candidate until verified. A daily workflow watches upstream ant and reports to the owner, who
   decides on re-vendoring and a release (owner's decision, 2026-11-24). None widens by analogy — anything outside
   their stated boundaries needs its own decision.

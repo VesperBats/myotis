@@ -257,11 +257,13 @@
   this rule read again, it is not covered by it automatically.
   - **The reader is an embedded Swarm light node**: `ant`
     (https://github.com/freedom-hq/ant), linked into the engine, which reaches
-    Swarm over libp2p. In production never a separate Swarm process or a local
+    Swarm over libp2p. By default never a separate Swarm process or a local
     Bee/ant HTTP API (that stays the debug-only "local client over HTTP" of the
     rule above, usable for debugging as before), and never a Swarm HTTP gateway
     (one operator's server, which sees every request with the user's IP).
     Shipped in the desktop and Android builds (owner's decision, 2026-11-24).
+    That is the default, as decentralised as possible. An embedding
+    developer may set another path: below.
     - **Outbound only**: no listener, no UPnP port mapping, no address of its
       own advertised to peers.
     - **No DNS**: no DNS query at run time. It joins Swarm through bootnodes
@@ -275,6 +277,25 @@
     - **A panic in ant ends the host process**: on input from any Swarm peer,
       under `panic = "abort"`. Accepted for now (freedom-hq/ant#271, open;
       owner's decision, 2026-11-24).
+    - **Another path, when the embedding developer sets it (owner's
+      decision, 2026-12-30; not built before v0.1.28 is out).** The
+      developer who embeds the engine MAY explicitly set where it gets
+      Swarm chunks from in place of the embedded node, and then any path
+      is allowed: a Swarm node the host runs itself (the Freedom
+      browser's `ant`), a Bee or ant API, a gateway. Never a default,
+      never chosen by the engine or by a release of Myotis's own apps,
+      and never taken from data the engine reads: only from the
+      embedder's explicit setting. The engine checks every chunk it is
+      given as it checks the embedded node's (a content-addressed chunk
+      against its address, a SOC against its address and its owner's
+      signature, every record by the decoder's checks), so whatever the
+      path, it is transport only and trusted for nothing. What the
+      embedded node guarantees (outbound only, no DNS, pinned bootnodes,
+      public dials only, nothing under Tor routing) is on such a path
+      the embedder's to decide and to tell its users; the engine's
+      status names the path in use. The setting in the engine contract
+      is an architecture change and gets its own sign-off with its
+      design.
   - **Who watches ant (owner's decision, 2026-11-24).** ant is on no registry, so
     no advisory database names it. `.github/workflows/ant-upstream-watch.yml`
     compares upstream ant daily with the commit `rust/vendor/ant/VENDORED.md`
