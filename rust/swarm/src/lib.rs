@@ -56,6 +56,11 @@
 //! `public_dials_only`: it dials globally routable addresses only (a `dev` network, which
 //! lives on a LAN, keeps `allow_private_dials`).
 //!
+//! **A fourth: single chunk reads keep an account of what they owe**
+//! (`rust/vendor/ant-patches/0004`). Unpatched, [`ControlCommand::GetChunkRaw`], the one
+//! command this crate sends, records no debt, so ant never asks a peer for its free refresh
+//! and every peer refuses after a few chunks.
+//!
 //! ant itself is vendored (`rust/vendor/ant`, its `VENDORED.md`): no build fetches it from
 //! GitHub, and the copy is upstream's at one commit plus exactly those patches, each dropped
 //! once upstream has merged its PR. Being on no registry, ant has no advisory coverage: a

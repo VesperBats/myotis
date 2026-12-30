@@ -45,6 +45,16 @@ Two more passes on 2026-12-30, after the review of myotis#1013, again by reading
   from Swarm bytes. The crate is on `main`: anything else about it goes to the owner
   first (`.claude/agent/security-fixes.md`), not into this document.
 
+- **The node's accounting and free refresh**, which run on this host only since
+  `rust/vendor/ant-patches/0004` (part 9): `ant-retrieval/src/accounting.rs` and
+  `ant-p2p/src/pseudosettle.rs` whole, `fetcher.rs` 1690 to 2998 again with them attached,
+  `sinks.rs` 50 to 429, `swap.rs` 3034 to 3105, and the parts of `behaviour.rs` that make
+  and drop them. No panic, busy loop, deadlock or underflow reachable from a peer. One slow
+  growth: a peer that disconnects while it is being asked can leave an entry in the
+  accounting map (an estimated few hundred bytes for each such peer) until the node
+  stops. The refresh sends an accounting message and never money: a cheque needs a
+  payer, which exists only with SWAP on and a chequebook, and this host has neither.
+
 Three spots of the node are safe only through a check in another function, and are
 listed so that a re-vendoring is read against them: the 20-byte chequebook copy behind
 a `debug_assert_eq!` (`ant-crypto/src/lib.rs` 128-130; the length check is its one
@@ -105,7 +115,7 @@ allocation. None does.
 - **The rest of the node's `behaviour.rs`** was read by pattern only: lines 1 to 1218,
   1651 to 2069, 2379 to 3251 and 3308 to 8478 (external addresses and UPnP, which
   outbound-only turns off; the status builders; every control command but
-  `GetChunkRaw`). Not read at all: `accounting.rs`, `routing.rs` beyond its proximity
+  `GetChunkRaw`). Not read at all: `routing.rs` beyond its proximity
   functions, `peerstore.rs`, `pullsync.rs`, the full bodies of the inbound
   pseudosettle and swap handlers. One bound was not verified: each inbound hive or
   pricing stream gets a task that buffers up to 128 KiB for 15 seconds, and how many a
