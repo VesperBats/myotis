@@ -47,8 +47,9 @@ pub struct InSlice {
 pub enum InBucket {
     /// The address's records, from an inline bucket.
     Records(InSlice),
-    /// A paged bucket: read its pages file with `records::bucket_pages_records(slice, file,
-    /// pages, records)`, then [`select`] the address's records from it.
+    /// A paged bucket: up to `records::MAX_BUCKET_FILE`, read its pages file with
+    /// `records::bucket_pages_records(slice, file, pages, records)`, then [`select`] the
+    /// address's records from it. A larger file is searched page by page (`client`).
     Paged {
         pages_ref: [u8; 32],
         pages: u32,
