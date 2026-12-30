@@ -19,6 +19,45 @@ its trust anchors and release checks.
 
 ## [Unreleased]
 
+### Added
+
+- **Ethereum mainnet is read from Swarm first**, on desktop and Android and in the
+  Android and desktop engine library, the daemon and `myotis-rpcd` (Rust engine).
+  Account state, storage and code, light-client updates, block bodies and
+  receipts, and the lookup of older transactions are asked of the Swarm network
+  before the node's peers, through the embedded Swarm light node. Every answer is
+  checked on the device against a block the light client verified, as a peer's
+  answer is. Where Swarm lacks the data, is too slow or fails the check, the
+  peers are asked; while it does not deliver, it is left alone for 5 seconds,
+  then for longer and longer up to 5 minutes. On by default. Off: "Read from
+  Swarm first" in the apps' Settings, `-PswarmSettings='{}'` for the daemon,
+  `myotis-rpcd --swarm-settings '{}'`, `setSwarmSettingsJson("{}")` for an
+  embedder. Nothing is read from Swarm while Tor routing is on. Not on iOS, in the
+  Node.js addon, or in the Java and Go engines.
+- What that means for users: the node connects to Swarm peers from the user's IP,
+  on mobile data too, and what it asks for narrows down which accounts the user
+  looks at, as asking a peer does (`docs/how-it-works/privacy-and-tor.md`). Its
+  traffic is not in the data usage the apps show.
+- Older transactions are found by their hash through the index on Swarm:
+  `eth_getTransactionByHash` and the receipt answered `null` once a transaction
+  was older than the newest blocks the node scans.
+- A Swarm row on the Status screen, and `swarm` in `myotis_status` and the
+  daemon's `status`: what is read from Swarm, whether the node is ready, its
+  peers, and the catalog of datasets in use.
+- For embedders (engine ABI 65): `MyotisEngine.setSwarmSettingsJson`,
+  `StatusSnapshot.swarm`, and `verifyMethod` `"swarmState"` on account and storage
+  reads answered from Swarm.
+
+### Changed
+
+- `latest` is the newest block Swarm holds while that is at most 60 seconds old,
+  the same block for every method (`eth_blockNumber` included), so it can be a
+  block or two behind the light client's head; it never goes back to an older
+  block. `"latestMaxAgeSeconds"` in the Swarm settings sets a shorter limit.
+- The embedded Swarm node asks its peers for the free allowance they grant a
+  light node. Before, a peer refused after a few chunks, which could slow
+  or fail reads of the address history too.
+
 ## [0.1.27] - 2026-12-30
 
 Update now: this release closes a way for a consensus peer to hold a node's head

@@ -87,10 +87,11 @@ socket it opens, so a pause and resume keeps counting into the same one.
 | discv5 (CL, UDP) | the `discv5` crate's process-wide counters, handed to the networks whose discovery runs, evenly (`traffic::Discv5Share`) | **not counted** (the ConsenSys discv5 library exposes no hook) |
 
 Not counted, by either engine: IP/TCP/UDP headers, QUIC's own packet overhead
-and TLS handshake, EIP-1459 DNS lookups, the CCIP-Read gateway's HTTP, and
+and TLS handshake, EIP-1459 DNS lookups, the CCIP-Read gateway's HTTP,
+the embedded Swarm node (on by default on Ethereum mainnet since v0.1.28), and
 **Tor** — Arti's circuits and directory downloads are invisible to the engine
 (the sessions routed over Tor are not counted either). So the figure is a
-floor, close to the truth for the default (clearnet) configuration. The OS's
+floor, close to the truth for the default (clearnet) configuration but for Swarm. The OS's
 own per-app accounting (Android's Settings → Data usage) remains the
 authority; this meter exists so that a host *without* one (iOS has none per
 app), or an app that embeds Myotis among other traffic, can still show what
