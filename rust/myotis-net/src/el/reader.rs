@@ -6360,7 +6360,7 @@ impl ElReader {
     /// read by read (a host's switch lives there). While it does not deliver, it is left
     /// alone for longer and longer ([`crate::el::sourcegate`]).
     pub fn set_state_source(&self, source: Arc<dyn crate::el::statesource::StateSource>) {
-        let _ = self.state_source.set(Arc::new(crate::el::sourcegate::Gated::new(source)));
+        let _ = self.state_source.set(Arc::new(crate::el::sourcegate::Gated::new("state", source)));
     }
 
     /// Install a source of block bodies and receipts
@@ -6370,7 +6370,7 @@ impl ElReader {
     /// where no peer serves the block either.
     pub fn set_block_source(&self, source: Arc<dyn crate::el::blocksource::BlockSource>) {
         let _ = self.block_source_at_last.set(Arc::clone(&source));
-        let _ = self.block_source.set(Arc::new(crate::el::sourcegate::Gated::new(source)));
+        let _ = self.block_source.set(Arc::new(crate::el::sourcegate::Gated::new("blocks", source)));
     }
 
     /// The installed block source, unless it is not to be asked: none installed, one
@@ -6414,7 +6414,7 @@ impl ElReader {
     /// it does not deliver, it is left alone for longer and longer
     /// ([`crate::el::sourcegate`]).
     pub fn set_tx_source(&self, source: Arc<dyn crate::el::txsource::TxSource>) {
-        let _ = self.tx_source.set(Arc::new(crate::el::sourcegate::Gated::new(source)));
+        let _ = self.tx_source.set(Arc::new(crate::el::sourcegate::Gated::new("transactions", source)));
     }
 
     /// The installed transaction source, unless it is not to be asked: none installed,

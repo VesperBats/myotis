@@ -80,13 +80,15 @@ enum Turn {
     Skip,
 }
 
-/// Whether one kind of data is asked of its source now.
-#[derive(Default)]
-pub struct Gate(Mutex<State>);
+/// Whether one kind of data (`kind`, for the log) is asked of its source now.
+struct Gate {
+    kind: &'static str,
+    state: Mutex<State>,
+}
 
 impl Gate {
     fn turn(&self) -> Turn {
-        let Ok(mut state) = self.0.lock() else { return Turn::Skip };
+        let Ok(mut state) = self.state.lock() else { return Turn::Skip };
         if !state.closed {
             return Turn::Ask;
         }
@@ -99,7 +101,8 @@ impl Gate {
 
     /// A read asked first ended after `took`, with an answer or without.
     fn asked(&self, answered: bool, took: Duration) {
-        let Ok(mut state) = self.0.lock() else { return };
+        tracing::trace!(kind = self.kind, answered, ms = took.as_millis() as u64, "read from the source first");
+        let Ok(mut state) = self.state.lock() else { return };
         if answered {
             // Also one that was on its way when the gate closed. A trial still on its
             // way keeps its mark.
@@ -109,14 +112,15 @@ impl Gate {
             if state.slow >= SLOW_MISSES {
                 state.closed = true;
                 state.backoff.failed(Instant::now());
-                tracing::debug!("a source brought nothing, slowly, several times in a row: the peers are asked first for a while");
+                tracing::debug!(kind = self.kind, "the source brought nothing, slowly, several times in a row: the peers are asked for a while");
             }
         }
     }
 
     /// The read tried beside its caller ended.
     fn tried(&self, answered: bool) {
-        let Ok(mut state) = self.0.lock() else { return };
+        tracing::debug!(kind = self.kind, answered, "the source was tried again");
+        let Ok(mut state) = self.state.lock() else { return };
         if answered {
             *state = State::default();
         } else {
@@ -190,8 +194,8 @@ pub struct Gated<S: ?Sized> {
 }
 
 impl<S: ?Sized> Gated<S> {
-    pub fn new(source: Arc<S>) -> Self {
-        Gated { source, gate: Arc::default() }
+    pub fn new(kind: &'static str, source: Arc<S>) -> Self {
+        Gated { source, gate: Arc::new(Gate { kind, state: Mutex::default() }) }
     }
 }
 
@@ -270,7 +274,7 @@ mod tests {
 
     fn source(up: bool, takes: Duration) -> (Arc<Source>, Gated<dyn BlockSource>) {
         let source = Arc::new(Source { asked: AtomicU32::new(0), up: AtomicBool::new(up), takes });
-        (Arc::clone(&source), Gated::new(source as Arc<dyn BlockSource>))
+        (Arc::clone(&source), Gated::new("test", source as Arc<dyn BlockSource>))
     }
 
     /// A read as the reader makes it: at most three seconds.
