@@ -138,7 +138,8 @@ mod running {
         if super::tor_on() {
             return Err(StartError::Tor);
         }
-        if slot.as_ref().map(|r| &r.network) != Some(&network) {
+        // One whose task has ended serves nobody: replaced like one of another network.
+        if !slot.as_ref().is_some_and(|r| r.network == network && r.node.is_running()) {
             let cfg = match &network {
                 Network::Mainnet => SwarmConfig::mainnet(),
                 Network::Dev { network_id, bootnodes } => {
@@ -168,6 +169,11 @@ mod running {
         slot.as_ref().map(|r| (r.network.clone(), Arc::clone(&r.node)))
     }
 
+    /// The running node of Swarm mainnet, which alone holds the datasets.
+    pub fn mainnet() -> Option<Arc<SwarmNode>> {
+        current().and_then(|(network, node)| (network == Network::Mainnet && node.is_running()).then_some(node))
+    }
+
     /// Whether a node runs (is held here).
     #[cfg(test)]
     pub fn running() -> bool {
@@ -176,7 +182,7 @@ mod running {
 }
 
 #[cfg(feature = "swarm")]
-pub use running::{current, node, stop, StartError};
+pub use running::{current, mainnet, node, stop, StartError};
 
 #[cfg(all(feature = "swarm", test))]
 pub use running::running;

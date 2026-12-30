@@ -8,7 +8,9 @@
 //! close it: the reads then go to the peers at once. After a wait, which doubles from
 //! [`FIRST_WAIT`] to [`LONGEST_WAIT`] with every failure, the next read is tried on the
 //! source beside the caller, who does not wait for it; an answer as fast as a caller would
-//! wait for opens the gate again.
+//! wait for opens the gate again. For state it is not a read that is tried but the source
+//! itself, at the newest block it holds ([`StateSource::try_at`]): while its gate is closed
+//! `latest` is the light client's head, which it does not hold yet.
 //!
 //! What does not count: a miss that came back at once (the block is not in the dataset, the
 //! node has no peers yet: it cost nothing), a read whose caller left before its time was up,
@@ -107,6 +109,16 @@ impl Gate {
         Arc::new(Gate { kind, budget, state: Mutex::default() })
     }
 
+    fn open(&self) -> bool {
+        self.state.lock().is_ok_and(|state| !state.closed)
+    }
+
+    fn start_over(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            *state = State { trying: state.trying, ..State::default() };
+        }
+    }
+
     fn turn(&self) -> Turn {
         let Ok(mut state) = self.state.lock() else { return Turn::Skip };
         if !state.closed {
@@ -193,6 +205,26 @@ impl Drop for Tried {
     }
 }
 
+/// Tries `read` on the source with nobody waiting for it: the turn [`Turn::Try`].
+fn try_beside<T: Send + 'static, U: Send + 'static>(
+    gate: &Arc<Gate>,
+    read: impl FnOnce() -> Answer<T>,
+    good: impl FnOnce(T) -> Option<U> + Send + 'static,
+) {
+    let tried = Tried { gate: Arc::clone(gate), answered: false };
+    // Outside a runtime there is nothing to try it on: `tried` says so.
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        let read = read();
+        runtime.spawn(async move {
+            // The whole of it: by its field alone, only the flag would move in here, and
+            // the trial would be over as it starts.
+            let mut tried = tried;
+            let answer = tokio::time::timeout(tried.gate.budget, read).await.ok().flatten();
+            tried.answered = answer.and_then(good).is_some();
+        });
+    }
+}
+
 /// `read` through `gate`; `good`: whether what it brought is what was asked for. An answer
 /// that is not (a file that does not verify against the block) is a miss, and no answer.
 fn through<T: Send + 'static, U: Send + 'static>(
@@ -222,18 +254,7 @@ fn through<T: Send + 'static, U: Send + 'static>(
             })
         }
         Turn::Try => {
-            let tried = Tried { gate: Arc::clone(gate), answered: false };
-            // Outside a runtime there is nothing to try it on: `tried` says so.
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                let read = read();
-                runtime.spawn(async move {
-                    // The whole of it: by its field alone, only the flag would move in here,
-                    // and the trial would be over as it starts.
-                    let mut tried = tried;
-                    let answer = tokio::time::timeout(tried.gate.budget, read).await.ok().flatten();
-                    tried.answered = answer.and_then(good).is_some();
-                });
-            }
+            try_beside(gate, read, good);
             Box::pin(std::future::ready(None))
         }
         Turn::Skip => Box::pin(std::future::ready(None)),
@@ -244,11 +265,25 @@ fn through<T: Send + 'static, U: Send + 'static>(
 pub struct GatedState {
     source: Arc<dyn StateSource>,
     gate: Arc<Gate>,
+    /// The account asked for last: what a try reads.
+    last: Mutex<Option<[u8; 20]>>,
 }
 
 impl GatedState {
     pub fn new(source: Arc<dyn StateSource>) -> Self {
-        GatedState { source, gate: Gate::new("state", STATE_BUDGET) }
+        GatedState { source, gate: Gate::new("state", STATE_BUDGET), last: Mutex::default() }
+    }
+
+    /// `read` of `address`, asked first while the gate is open. A closed one is opened by
+    /// [`StateSource::try_at`] alone.
+    fn read<T: Send + 'static>(&self, address: [u8; 20], read: impl FnOnce() -> Answer<T>) -> Answer<T> {
+        if !self.gate.open() {
+            return Box::pin(std::future::ready(None));
+        }
+        if let Ok(mut last) = self.last.lock() {
+            *last = Some(address);
+        }
+        through(&self.gate, read, Some)
     }
 }
 
@@ -257,20 +292,38 @@ impl StateSource for GatedState {
         self.source.on()
     }
 
+    fn open(&self) -> bool {
+        self.source.on() && self.gate.open()
+    }
+
+    fn try_at(&self, state_root: [u8; 32], block: u64) {
+        if self.gate.open() || !self.source.on() {
+            return;
+        }
+        let Some(address) = self.last.lock().ok().and_then(|last| *last) else { return };
+        if self.gate.turn() == Turn::Try {
+            try_beside(&self.gate, || self.source.account(state_root, block, address), Some);
+        }
+    }
+
+    fn start_over(&self) {
+        self.gate.start_over();
+    }
+
     fn latest_max_age_secs(&self) -> u64 {
         self.source.latest_max_age_secs()
     }
 
     fn account(&self, state_root: [u8; 32], block: u64, address: [u8; 20]) -> statesource::Answer<AccountValues> {
-        through(&self.gate, || self.source.account(state_root, block, address), Some)
+        self.read(address, || self.source.account(state_root, block, address))
     }
 
     fn storage(&self, state_root: [u8; 32], block: u64, address: [u8; 20], position: [u8; 32]) -> statesource::Answer<(AccountValues, Vec<u8>)> {
-        through(&self.gate, || self.source.storage(state_root, block, address, position), Some)
+        self.read(address, || self.source.storage(state_root, block, address, position))
     }
 
     fn code(&self, state_root: [u8; 32], block: u64, address: [u8; 20]) -> statesource::Answer<Vec<u8>> {
-        through(&self.gate, || self.source.code(state_root, block, address), Some)
+        self.read(address, || self.source.code(state_root, block, address))
     }
 }
 
@@ -297,6 +350,12 @@ impl GatedBlocks {
         self.source.on()
     }
 
+    /// As [`StateSource::start_over`].
+    pub fn start_over(&self) {
+        self.newest.start_over();
+        self.older.start_over();
+    }
+
     fn ask(&self, file: File, number: u64, hash: [u8; 32]) -> blocksource::Answer {
         match file {
             File::Body => self.source.body(number, hash),
@@ -319,8 +378,7 @@ impl GatedBlocks {
     /// [`Self::first`] at the same time, unless that goes to the peers. Their check needs
     /// the body, so they say nothing to the gate: the body's read alone decides.
     pub fn receipts_beside(&self, (number, hash, timestamp): (u64, [u8; 32], u64)) -> blocksource::Answer {
-        let closed = self.gate_of(timestamp).state.lock().map_or(true, |state| state.closed);
-        if closed {
+        if !self.gate_of(timestamp).open() {
             return Box::pin(std::future::ready(None));
         }
         self.ask(File::Receipts, number, hash)
@@ -522,6 +580,63 @@ mod tests {
         assert_eq!(blocks.receipts_beside((1, [0; 32], OLD)).await, None);
         assert_eq!(read(&blocks).await, AT_ONCE);
         assert_eq!(src.asked(), 2 * SLOW_MISSES, "neither is asked for while it is closed");
+    }
+
+    /// State at block 7 only, which `up` decides; asked at any other, nothing at once.
+    struct AtSeven(Source);
+
+    impl StateSource for AtSeven {
+        fn account(&self, _: [u8; 32], block: u64, _: [u8; 20]) -> statesource::Answer<AccountValues> {
+            let read = self.0.body(0, [0; 32]);
+            Box::pin(async move {
+                let values = AccountValues { exists: false, nonce: 0, balance: vec![], storage_root: [0; 32], code_hash: [0; 32] };
+                if block != 7 {
+                    return None;
+                }
+                read.await.map(|_| values)
+            })
+        }
+        fn storage(&self, _: [u8; 32], _: u64, _: [u8; 20], _: [u8; 32]) -> statesource::Answer<(AccountValues, Vec<u8>)> {
+            Box::pin(std::future::ready(None))
+        }
+        fn code(&self, _: [u8; 32], _: u64, _: [u8; 20]) -> statesource::Answer<Vec<u8>> {
+            Box::pin(std::future::ready(None))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_state_source_is_tried_at_its_own_block_and_not_by_reads_of_the_head() {
+        let src = Arc::new(AtSeven(Source { asked: 0.into(), up: false.into(), takes: 1_000.into() }));
+        let gated = GatedState::new(src.clone());
+        for _ in 0..SLOW_MISSES {
+            assert!(gated.open());
+            assert!(gated.account([0; 32], 7, [1; 20]).await.is_none());
+        }
+        assert!(!gated.open(), "`latest` is not served at its block now");
+        src.0.set(true, 1_000);
+        // Reads at the head, a block it does not hold, neither try it nor wait.
+        secs(60).await;
+        let asked = src.0.asked();
+        for _ in 0..10 {
+            assert!(gated.account([0; 32], 9, [1; 20]).await.is_none());
+        }
+        assert_eq!(src.0.asked(), asked);
+        assert!(!gated.open());
+        // At its own block it is, once a wait, with nobody waiting.
+        gated.try_at([0; 32], 7);
+        gated.try_at([0; 32], 7);
+        secs(2).await;
+        assert_eq!(src.0.asked(), asked + 1);
+        assert!(gated.open());
+        assert!(gated.account([0; 32], 7, [1; 20]).await.is_some());
+        // Starting over opens a closed gate at once.
+        src.0.set(false, 1_000);
+        for _ in 0..SLOW_MISSES {
+            gated.account([0; 32], 7, [1; 20]).await;
+        }
+        assert!(!gated.open());
+        gated.start_over();
+        assert!(gated.open());
     }
 
     #[tokio::test(start_paused = true)]

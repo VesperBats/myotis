@@ -907,7 +907,7 @@ fn spin_up(handle: i64, from: SpinUpFrom) -> bool {
         }
         // State and light-client updates from Swarm before the peers, where they
         // are switched on (docs/ideas/swarm-client-part3.md, -part4.md): mainnet
-        // only, and off by default.
+        // only, and on until a host sets otherwise (-part9.md).
         #[cfg(feature = "swarm")]
         crate::swarmstate::install(
             reader,
@@ -1110,6 +1110,14 @@ fn reader_follows_chains(engine: &EngineState) {
         // No Swarm connection, ping or timer outlives the chains' networking; the next
         // read starts a new node and pays its cold start (about 10 s to the first peer).
         crate::swarmnode::stop();
+    }
+}
+
+/// [`reader_follows_chains`] for a node that finished starting after the last chain went.
+#[cfg(feature = "swarm")]
+pub(crate) fn stop_swarm_if_idle() {
+    if let Some(Some(engine)) = ENGINE.get() {
+        reader_follows_chains(engine);
     }
 }
 

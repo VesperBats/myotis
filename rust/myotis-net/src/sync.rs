@@ -2825,7 +2825,15 @@ async fn run_sync(
             }
             // The source first, for the periods the store lacks; then the peers, for
             // what it did not bring.
-            if source_pace.updates_due() && source_ready(&config, wall_period.saturating_sub(processor.store.current_period())).await {
+            let gap = wall_period.saturating_sub(processor.store.current_period());
+            let due = source_pace.updates_due();
+            let ready = due && source_ready(&config, gap).await;
+            if due && !ready && gap > 1 && lc_source(&config).is_some() {
+                // Waited for in vain: not again before every round, or a network that
+                // blocks the source would hold up the peers' walk each time.
+                source_pace.updates_asked(false);
+            }
+            if ready {
                 let mut sourced = 0;
                 // As long as it brings a whole span: a long gap is its to close.
                 loop {

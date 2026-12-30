@@ -166,11 +166,7 @@ pub const READY_PEERS: u32 = 4;
 fn node_peers() -> Option<u32> {
     #[cfg(feature = "swarm")]
     {
-        match crate::swarmnode::current() {
-            // A node whose task has ended is not one that can be asked.
-            Some((crate::swarmnode::Network::Mainnet, node)) if node.is_running() => Some(node.connected_peers()),
-            _ => None,
-        }
+        crate::swarmnode::mainnet().map(|node| node.connected_peers())
     }
     #[cfg(not(feature = "swarm"))]
     {

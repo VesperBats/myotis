@@ -6360,6 +6360,31 @@ impl ElReader {
         let _ = self.state_source.set(Arc::new(crate::el::sourcegate::GatedState::new(source)));
     }
 
+    /// Whether reads of state are asked of the installed source first now
+    /// ([`StateSource::open`](crate::el::statesource::StateSource::open)).
+    pub fn state_source_open(&self) -> bool {
+        self.state_source.get().is_some_and(|source| source.open())
+    }
+
+    /// The installed state source says it holds `block` with `state_root`: a try there, if
+    /// one is due ([`StateSource::try_at`](crate::el::statesource::StateSource::try_at)).
+    pub fn try_state_source_at(&self, state_root: [u8; 32], block: u64) {
+        if let Some(source) = self.state_source.get() {
+            source.try_at(state_root, block);
+        }
+    }
+
+    /// The node or the settings behind the installed sources changed: that they did not
+    /// deliver before says nothing now.
+    pub fn sources_start_over(&self) {
+        if let Some(source) = self.state_source.get() {
+            source.start_over();
+        }
+        if let Some(source) = self.block_source.get() {
+            source.start_over();
+        }
+    }
+
     /// Install a source of block bodies and receipts
     /// ([`BlockSource`](crate::el::blocksource::BlockSource)), asked before the peers
     /// for a block's: once per reader, a second call changes nothing. While it does not
@@ -6483,7 +6508,9 @@ impl ElReader {
         let window = self.anchored_header_window(target_num, top).await?;
         let vh = window.into_iter().next().ok_or_else(|| PoolReadError::Fatal("empty header window".to_string()))?;
         let Some(source) = self.block_source() else { return Ok((vh, None, None)) };
-        let receipts = source.receipts_beside((vh.header.number, vh.hash, vh.header.timestamp));
+        // The body is asked for first: a source that starts one read only now must not
+        // start the one that nobody can check without the other.
+        let receipts = async { source.receipts_beside((vh.header.number, vh.hash, vh.header.timestamp)).await };
         let (body, receipts) = futures::future::join(
             tokio::time::timeout(SOURCE_FIRST_BUDGET, self.sourced_body(SourceTurn::First, &vh.header, vh.hash)),
             tokio::time::timeout(SOURCE_FIRST_BUDGET, receipts),
