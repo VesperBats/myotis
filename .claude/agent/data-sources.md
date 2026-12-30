@@ -152,7 +152,9 @@
     and the head publisher's (below).
   - **Without the embedded Swarm node** (the Java and Go engines, iOS, a build
     without `ant`) and while Tor routing is on, the engine uses p2p only; the
-    address history is refused there (below).
+    address history is refused there (below). One exception: a Rust engine,
+    in any build, whose embedder has set another path (below) reads through
+    that path.
   - Other data on Swarm that cannot be checked this way needs its own decision.
     There is one so far, the address index below. Its points on the embedded
     node and on who watches ant hold for every read from Swarm.
@@ -279,7 +281,7 @@
       owner's decision, 2026-11-24).
     - **Another path, when the embedding developer sets it (owner's
       decision, 2026-12-30; not built before v0.1.28 is out).** The
-      developer who embeds the engine MAY explicitly set where it gets
+      developer who embeds the Rust engine MAY explicitly set where it gets
       Swarm chunks from in place of the embedded node, and then any path
       is allowed: a Swarm node the host runs itself (the Freedom
       browser's `ant`), a Bee or ant API, a gateway. Never a default,
@@ -292,7 +294,9 @@
       path, it is transport only and trusted for nothing. What the
       embedded node guarantees (outbound only, no DNS, pinned bootnodes,
       public dials only, nothing under Tor routing) is on such a path
-      the embedder's to decide and to tell its users; the engine's
+      the embedder's to decide and to tell its users. A set path is
+      read through while Tor routing is on as well: the engine's
+      refusal under Tor is for the embedded node only. The engine's
       status names the path in use. The setting in the engine contract
       is an architecture change and gets its own sign-off with its
       design.
@@ -309,6 +313,9 @@
     through Tor, so its requests would carry the user's IP past the Tor
     setting) refuse the address history with the permanent `-32602`: never an
     empty list, never a reader of their own.
+    A Rust engine whose embedder has set another path (above) is a
+    build with a reader: the path takes the embedded node's place.
+    The Java and Go engines read nothing from Swarm on any path.
   - **What may be read**, in the spec's terms: `HeadRecord`s (the head feed's
     updates and the origin), `SliceRecord`s (slice descriptors) and
     `BucketRecord`s (buckets, inline or paged), all SOCs of the importer; and
