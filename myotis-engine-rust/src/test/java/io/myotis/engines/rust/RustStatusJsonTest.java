@@ -47,7 +47,7 @@ class RustStatusJsonTest {
             + "\"finalizedBlockNumber\":0,\"executionBlockNumber\":0,\"elHunting\":false,"
             + "\"peerHeaderRequests\":0,\"peerHeaderRequestsServed\":0,"
             + "\"peerBodyRequests\":0,\"peerBodyRequestsServed\":0,\"upgradeAdvisory\":null,\"checkpointAlarm\":null,"
-            + "\"dataUsage\":null,\"networkMetering\":\"UNKNOWN\",\"dnsDiscovery\":null,\"earlyHead\":null}";
+            + "\"dataUsage\":null,\"networkMetering\":\"UNKNOWN\",\"dnsDiscovery\":null,\"swarm\":null,\"earlyHead\":null}";
 
     /** A synthetic catching-up shape (real running numbers, incl. EL counts). */
     private static final String CATCHING_UP_JSON =
@@ -95,6 +95,40 @@ class RustStatusJsonTest {
         // Java-side accounting over pause()/resume() calls, not status parsing).
         assertEquals(0, s.pauseCount());
         assertEquals(0L, s.totalPausedMs());
+    }
+
+    @Test
+    void swarmIsTheEnginesObjectOrNothing() {
+        // No key (an older .so), null (a chain or build that reads nothing from Swarm) and
+        // anything that is not an object: no Swarm status.
+        assertEquals(null, RustChainHandle.statusFromJson("mainnet", NOT_STARTED_JSON).swarm());
+        assertEquals(null, RustChainHandle.statusFromJson("mainnet",
+                "{\"running\":true,\"network\":\"mainnet\",\"beaconState\":\"SYNCED\",\"swarm\":\"on\"}").swarm());
+        io.myotis.api.SwarmStatus w = RustChainHandle.statusFromJson("mainnet",
+                "{\"running\":true,\"network\":\"mainnet\",\"beaconState\":\"SYNCED\",\"swarm\":"
+                + "{\"state\":true,\"lightClient\":false,\"blocks\":true,\"transactions\":false,"
+                + "\"node\":\"ready\",\"peers\":24,"
+                + "\"catalog\":{\"feed\":\"0xf234bf24d08b794704a2ef11d60ffe967a904d16\",\"update\":12,\"readAt\":1798550000}}}").swarm();
+        assertEquals(new io.myotis.api.SwarmStatus(true, false, true, false, "ready", 24,
+                "0xf234bf24d08b794704a2ef11d60ffe967a904d16", 12L, 1798550000L), w);
+        assertEquals(true, w.anyOn());
+        // A member of another type than expected never fails the status: it reads as off.
+        assertEquals(new io.myotis.api.SwarmStatus(true, false, false, false, "off", 0, null, -1L, 0L),
+                RustChainHandle.statusFromJson("mainnet",
+                        "{\"running\":true,\"network\":\"mainnet\",\"beaconState\":\"SYNCED\",\"swarm\":"
+                        + "{\"state\":true,\"blocks\":\"yes\",\"node\":null,\"peers\":2.5}}").swarm());
+        // The shipped catalog (no feed), read never; and a catalog of another type.
+        assertEquals(new io.myotis.api.SwarmStatus(false, false, false, false, "off", 0, null, -1L, 0L),
+                RustChainHandle.statusFromJson("mainnet",
+                        "{\"running\":true,\"network\":\"mainnet\",\"beaconState\":\"SYNCED\",\"swarm\":"
+                        + "{\"node\":\"off\",\"catalog\":{\"feed\":null,\"update\":null,\"readAt\":null}}}").swarm());
+        assertEquals(null, RustChainHandle.statusFromJson("mainnet",
+                "{\"running\":true,\"network\":\"mainnet\",\"beaconState\":\"SYNCED\",\"swarm\":"
+                + "{\"node\":\"off\",\"catalog\":7}}").swarm().catalogFeed());
+        // A key it lacks reads as off, and a node state of a newer engine is kept.
+        assertEquals(new io.myotis.api.SwarmStatus(false, false, false, false, "resting", 0, null, -1L, 0L),
+                RustChainHandle.statusFromJson("mainnet",
+                        "{\"running\":true,\"network\":\"mainnet\",\"beaconState\":\"SYNCED\",\"swarm\":{\"node\":\"resting\"}}").swarm());
     }
 
     @Test

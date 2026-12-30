@@ -36,6 +36,7 @@ use myotis_evm::{
 };
 
 use crate::el::anchor::{ExecAnchor, FinalizedExecution, HeadState};
+use crate::el::sourcegate::File;
 use crate::el::discv4::{Discv4Config, Discv4Service};
 use crate::el::eth::session::EthConfig;
 use crate::el::feecache::{BlockRewards, BlockTips, FeeCache, Head, HistoryShape, Lookup};
@@ -566,6 +567,17 @@ pub struct VerifiedStorage {
     pub finalized: bool,
 }
 
+/// The block a [`StateSource`](crate::el::statesource::StateSource) is asked for: the
+/// anchor's own, with what labels the answer.
+struct SourcePoint {
+    number: u64,
+    root: [u8; 32],
+    timestamp: u64,
+    slot: i64,
+    bls_verified: bool,
+    hash: Option<[u8; 32]>,
+}
+
 /// A verified contract-code query result (for `eth_getCode`). The bytecode is
 /// content-addressed: `snap_get_bytecode` checks `keccak256(code) == code_hash`,
 /// and `code_hash` itself comes from the beacon-anchored, proof-verified account,
@@ -724,6 +736,35 @@ const RECEIPT_INITIAL_LOOKBACK_BLOCKS: u64 = 8;
 /// after a long polling gap only the newest this-many blocks are scanned, so one
 /// poll can't trigger a huge fetch.
 const RECEIPT_MAX_SCAN_BLOCKS_PER_POLL: u64 = 128;
+
+/// Whether a block source is asked before the peers, or after none of them served.
+#[derive(Clone, Copy)]
+enum SourceTurn {
+    First,
+    Last,
+}
+
+/// What a block source may take when it is asked before the peers, for a body or for
+/// a body with its receipts. Past it the peers are asked: a warm node reads a block's
+/// files in about a second, and a read must not wait long for a source that has none.
+const SOURCE_FIRST_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+/// What it may take where it is asked once more, after no peer served the read.
+const SOURCE_LAST_BUDGET: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// What the transaction source may take to name its candidates for a hash. It is asked
+/// only for a hash the scan did not find, which would otherwise read as not seen.
+const TX_SOURCE_BUDGET: std::time::Duration = std::time::Duration::from_secs(8);
+/// How long until the source is asked again for a hash it had nothing verifiable for:
+/// the index grows by one unit of 64 finalized blocks, about 13 minutes.
+const TX_SOURCE_AGAIN: std::time::Duration = std::time::Duration::from_secs(300);
+/// The same after a try that could not read the source, or a candidate's block.
+const TX_SOURCE_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+/// What asking the source and reading its candidates' blocks may take together, within
+/// one request's budget; a read cut here counts as one that failed.
+const TX_SOURCE_TOTAL: std::time::Duration = std::time::Duration::from_secs(30);
+/// Candidates verified for one hash, each a block read: a fingerprint of 8 bytes names
+/// a wrong block about never, so more than a few are not an index's honest answer.
+const TX_SOURCE_CANDIDATES: usize = 4;
 
 /// Idle TTL for a per-tx receipt scan cursor (the Java `RECEIPT_SCAN_TTL_MS`):
 /// an entry untouched this long is dropped by the next sweep.
@@ -1156,6 +1197,39 @@ struct TxLocation {
     tx_count: usize,
 }
 
+/// Whether the transaction source is asked for a hash now. Not for a transaction this
+/// node broadcast at a head (`broadcast_at`) the `finalized` block has not passed: the
+/// index holds finalized blocks only, so it cannot be in it. And not before `next`, the
+/// time the last try set.
+fn tx_source_due(broadcast_at: Option<u64>, finalized: u64, next: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    !broadcast_at.is_some_and(|at| at >= finalized) && next.is_none_or(|next| now >= next)
+}
+
+/// The candidates of a transaction source that are looked at: those at or below the
+/// `finalized` block, newest first, each once, at most [`TX_SOURCE_CANDIDATES`].
+fn sourced_candidates(mut candidates: Vec<(u64, u32)>, finalized: u64) -> Vec<(u64, u32)> {
+    candidates.retain(|(number, _)| *number <= finalized);
+    candidates.sort_unstable_by(|a, b| b.cmp(a));
+    candidates.dedup();
+    candidates.truncate(TX_SOURCE_CANDIDATES);
+    candidates
+}
+
+/// The location of the transaction `want` in the verified `block`, if it is the one at
+/// `position` there: the hash of that transaction's bytes, which the block's
+/// `transactionsRoot` commits to, is `want`.
+fn located_at(block: &VerifiedBlock, position: u32, want: &[u8; 32]) -> Option<TxLocation> {
+    let index = usize::try_from(position).ok()?;
+    let raw = block.raw_transactions.iter().nth(index)?;
+    (&keccak256(raw) == want).then(|| TxLocation {
+        header: block.header.clone(),
+        block_hash: block.hash,
+        index,
+        raw_tx: raw.to_vec(),
+        tx_count: block.raw_transactions.len(),
+    })
+}
+
 /// Per-tx incremental scan cursor (the Java `TxScanState`): coverage grows
 /// forward from the first poll's small lookback, so per-poll cost is roughly the
 /// number of NEW blocks.
@@ -1166,6 +1240,9 @@ struct TxScanState {
     /// header + raw-tx bytes aren't re-copied on every wallet confirm poll.
     found: Option<Arc<TxLocation>>,
     last_touched: std::time::Instant,
+    /// From when the transaction source may be asked for this hash again
+    /// ([`TX_SOURCE_AGAIN`], [`TX_SOURCE_RETRY`]); `None`: it was not asked yet.
+    source_next: Option<std::time::Instant>,
 }
 
 /// Recent blocks sampled for the `eth_maxPriorityFeePerGas` tip suggestion
@@ -2385,6 +2462,16 @@ pub struct ElReader {
     /// The activity follower's block-access-list counters since its last
     /// INFO summary ([`ACTIVITY_BAL_LOG_EVERY`]).
     activity_bal_stats: std::sync::Mutex<ActivityBalStats>,
+    /// A source of state asked before the peers ([`Self::set_state_source`]); none
+    /// unless a host installed one.
+    state_source: std::sync::OnceLock<Arc<dyn crate::el::statesource::StateSource>>,
+    /// A source of bodies and receipts, asked before the peers and again where no
+    /// peer served them
+    /// ([`Self::set_block_source`]); none unless a host installs one.
+    block_source: std::sync::OnceLock<crate::el::sourcegate::GatedBlocks>,
+    /// A source of where a transaction was mined, asked for a hash the scan of the
+    /// newest blocks did not find ([`Self::set_tx_source`]); none unless a host installs one.
+    tx_source: std::sync::OnceLock<Arc<dyn crate::el::txsource::TxSource>>,
     /// Permits for the fee computes a read left running ([`FEE_COMPUTES_MAX`]).
     fee_compute_permits: Arc<tokio::sync::Semaphore>,
     /// The pre-broadcast check's detached account reads in flight (#531;
@@ -2431,6 +2518,10 @@ impl ElReader {
 
     /// Signal active readers before waiting for any other shutdown work.
     pub fn cancel_requests(&self) { self.request_shutdown.send_replace(true); }
+
+    /// Whether this reader is being torn down ([`Self::cancel_requests`], the first
+    /// step of a pause or stop): what ran for it ends with it, whoever still holds it.
+    pub fn is_stopping(&self) -> bool { *self.request_shutdown.borrow() }
 
     /// Start a mainnet reader with a freshly-generated ephemeral node key (the
     /// CL side generates its libp2p identity per run too; a persistent EL
@@ -2643,6 +2734,9 @@ impl ElReader {
             activity_bal_task: std::sync::Mutex::new(None),
             activity_bal_liars: std::sync::Mutex::new(std::collections::HashSet::new()),
             activity_bal_stats: std::sync::Mutex::new(ActivityBalStats::default()),
+            state_source: std::sync::OnceLock::new(),
+            block_source: std::sync::OnceLock::new(),
+            tx_source: std::sync::OnceLock::new(),
             fee_compute_permits: Arc::new(tokio::sync::Semaphore::new(FEE_COMPUTES_MAX)),
             send_check_permits: Arc::new(tokio::sync::Semaphore::new(send_check::DETACHED_READS_MAX)),
             fee_stored: tokio::sync::Notify::new(),
@@ -3887,7 +3981,7 @@ impl ElReader {
         }
         let last = finalized.min(start.saturating_add(15));
         for n in start..=last {
-            let (block_hash, receipts) = match self.block_receipts_at(Some(n)).await {
+            let (block_hash, receipts) = match self.block_receipts_at(Some(n), false).await {
                 Ok(Some(r)) => r,
                 Ok(None) => return, // future/unknown under this anchor — retry next tick
                 Err(e) => {
@@ -6257,6 +6351,189 @@ impl ElReader {
         self.pool.set_fork_watch(watch);
     }
 
+    /// Install a source of state that is asked before the peers
+    /// ([`StateSource`](crate::el::statesource::StateSource)): once per reader, a
+    /// second call changes nothing. Whether it answers is the source's to decide,
+    /// read by read (a host's switch lives there). While it does not deliver, it is left
+    /// alone for longer and longer ([`crate::el::sourcegate`]).
+    pub fn set_state_source(&self, source: Arc<dyn crate::el::statesource::StateSource>) {
+        let _ = self.state_source.set(Arc::new(crate::el::sourcegate::GatedState::new(source)));
+    }
+
+    /// Whether reads of state are asked of the installed source first now
+    /// ([`StateSource::open`](crate::el::statesource::StateSource::open)).
+    pub fn state_source_open(&self) -> bool {
+        self.state_source.get().is_some_and(|source| source.open())
+    }
+
+    /// The installed state source says it holds `block` with `state_root`: a try there, if
+    /// one is due ([`StateSource::try_at`](crate::el::statesource::StateSource::try_at)).
+    pub fn try_state_source_at(&self, state_root: [u8; 32], block: u64) {
+        if let Some(source) = self.state_source.get() {
+            source.try_at(state_root, block);
+        }
+    }
+
+    /// The node or the settings behind the installed sources changed: that they did not
+    /// deliver before says nothing now.
+    pub fn sources_start_over(&self) {
+        if let Some(source) = self.state_source.get() {
+            source.start_over();
+        }
+        if let Some(source) = self.block_source.get() {
+            source.start_over();
+        }
+    }
+
+    /// Install a source of block bodies and receipts
+    /// ([`BlockSource`](crate::el::blocksource::BlockSource)), asked before the peers
+    /// for a block's: once per reader, a second call changes nothing. While it does not
+    /// deliver, it is left alone for longer and longer ([`crate::el::sourcegate`]), except
+    /// where no peer serves the block either.
+    pub fn set_block_source(&self, source: Arc<dyn crate::el::blocksource::BlockSource>) {
+        let _ = self.block_source.set(crate::el::sourcegate::GatedBlocks::new(source));
+    }
+
+    /// The installed block source, unless it is not to be asked: none installed, one
+    /// that is switched off, or Tor routing, which it does not route through.
+    fn block_source(&self) -> Option<&crate::el::sourcegate::GatedBlocks> {
+        #[cfg(feature = "tor")]
+        if crate::el::tor::is_enabled() {
+            return None;
+        }
+        self.block_source.get().filter(|source| source.on())
+    }
+
+    /// The body of the block with verified header `header` and hash `hash` from the
+    /// installed source, if it hands one over that verifies against that header
+    /// exactly as a peer's does ([`checked_source_body`]).
+    async fn sourced_body(&self, turn: SourceTurn, header: &BlockHeader, hash: [u8; 32]) -> Option<crate::el::eth::messages::BlockBody> {
+        let source = self.block_source()?;
+        match turn {
+            SourceTurn::First => {
+                let checked = header.clone();
+                source.first(File::Body, (header.number, hash, header.timestamp), move |item| checked_source_body(&checked, &item)).await
+            }
+            SourceTurn::Last => checked_source_body(header, &source.at_last(File::Body, header.number, hash).await?),
+        }
+    }
+
+    /// The receipts-trie values of that block from the installed source, if it hands
+    /// over `tx_count` receipts (the count of the block's verified body) that hash to
+    /// the header's `receiptsRoot`, exactly as a peer's must ([`checked_source_receipts`]).
+    async fn sourced_receipts(&self, turn: SourceTurn, header: &BlockHeader, hash: [u8; 32], tx_count: usize) -> Option<crate::el::eth::messages::RawList> {
+        let source = self.block_source()?;
+        match turn {
+            SourceTurn::First => {
+                let checked = header.clone();
+                source.first(File::Receipts, (header.number, hash, header.timestamp), move |item| checked_source_receipts(&checked, &item, tx_count)).await
+            }
+            SourceTurn::Last => checked_source_receipts(header, &source.at_last(File::Receipts, header.number, hash).await?, tx_count),
+        }
+    }
+
+    /// Install a source of where a transaction was mined
+    /// ([`TxSource`](crate::el::txsource::TxSource)), asked for a hash the scan of the
+    /// newest blocks did not find: once per reader, a second call changes nothing.
+    pub fn set_tx_source(&self, source: Arc<dyn crate::el::txsource::TxSource>) {
+        let _ = self.tx_source.set(source);
+    }
+
+    /// The installed transaction source, unless it is not to be asked: none installed,
+    /// one that is switched off, or Tor routing, which it does not route through.
+    fn tx_source(&self) -> Option<&Arc<dyn crate::el::txsource::TxSource>> {
+        #[cfg(feature = "tor")]
+        if crate::el::tor::is_enabled() {
+            return None;
+        }
+        self.tx_source.get().filter(|source| source.on())
+    }
+
+    /// Where the installed source says the transaction `tx_hash` was mined, if one of
+    /// its candidates holds: the block at the candidate's number, read and verified as
+    /// [`Self::get_block_by_number`] serves it, has that transaction at the candidate's
+    /// position ([`located_at`]). Only candidates at or below the finalized block are
+    /// looked at (the index holds no others, and a location there is never rechecked),
+    /// the newest [`TX_SOURCE_CANDIDATES`] of them. `Err`: the source, or a candidate's
+    /// block, could not be read now, which says nothing of the hash.
+    async fn sourced_location(&self, tx_hash: &[u8; 32]) -> Result<Option<TxLocation>, ()> {
+        let Some(source) = self.tx_source() else { return Ok(None) };
+        let finalized = self.finalized_block_number();
+        if finalized == 0 {
+            return Err(());
+        }
+        let candidates = tokio::time::timeout(TX_SOURCE_BUDGET, source.candidates(*tx_hash)).await.ok().flatten().ok_or(())?;
+        let mut unread = false;
+        for (number, position) in sourced_candidates(candidates, finalized) {
+            let depth = BlockDepth::Body { full_transactions: false };
+            match self.block_by_number(Some(number), depth).await {
+                Ok(Some(block)) => {
+                    if let Some(loc) = located_at(&block, position, tx_hash) {
+                        tracing::info!(number, "transaction located through the transaction source: the scan did not reach it");
+                        return Ok(Some(loc));
+                    }
+                }
+                _ => unread = true,
+            }
+        }
+        if unread { Err(()) } else { Ok(None) }
+    }
+
+    /// The verified header of block `target_num`, and its body if the installed source
+    /// hands one over first (the rule: Swarm first, then p2p). The header is the
+    /// peers', from their verified window, fetched once for the source and for the
+    /// peers' own body read after it; the source has [`SOURCE_FIRST_BUDGET`]. An
+    /// error is the window's: without a verified header neither can be asked.
+    async fn header_then_sourced_body(
+        &self,
+        target_num: u64,
+        top: WindowTop,
+    ) -> Result<(crate::el::eth::messages::VerifiedHeader, Option<crate::el::eth::messages::BlockBody>), PoolReadError> {
+        let window = self.anchored_header_window(target_num, top).await?;
+        let vh = window.into_iter().next().ok_or_else(|| PoolReadError::Fatal("empty header window".to_string()))?;
+        let body = tokio::time::timeout(SOURCE_FIRST_BUDGET, self.sourced_body(SourceTurn::First, &vh.header, vh.hash)).await.ok().flatten();
+        Ok((vh, body))
+    }
+
+    /// The verified header of block `target_num`, and what the installed source hands
+    /// over first of its body and its receipts: both asked for at once, each within
+    /// the one [`SOURCE_FIRST_BUDGET`], so a receipts read waits for the source no
+    /// longer than a body read does. The body is verified against the header; the
+    /// receipts are the source's bytes still, to be checked with the body's count.
+    async fn header_then_sourced_block(
+        &self,
+        target_num: u64,
+        top: WindowTop,
+    ) -> Result<(crate::el::eth::messages::VerifiedHeader, Option<crate::el::eth::messages::BlockBody>, Option<Arc<Vec<u8>>>), PoolReadError> {
+        let window = self.anchored_header_window(target_num, top).await?;
+        let vh = window.into_iter().next().ok_or_else(|| PoolReadError::Fatal("empty header window".to_string()))?;
+        let Some(source) = self.block_source() else { return Ok((vh, None, None)) };
+        // The body is asked for first: a source that starts one read only now must not
+        // start the one that nobody can check without the other.
+        let receipts = async { source.receipts_beside((vh.header.number, vh.hash, vh.header.timestamp)).await };
+        let (body, receipts) = futures::future::join(
+            tokio::time::timeout(SOURCE_FIRST_BUDGET, self.sourced_body(SourceTurn::First, &vh.header, vh.hash)),
+            tokio::time::timeout(SOURCE_FIRST_BUDGET, receipts),
+        )
+        .await;
+        Ok((vh, body.ok().flatten(), receipts.ok().flatten()))
+    }
+
+    /// The receipts of the block with verified header `vh` and verified `body` from the
+    /// installed source, built as a peer's are, within `budget`.
+    async fn sourced_block_receipts(
+        &self,
+        vh: &crate::el::eth::messages::VerifiedHeader,
+        body: &crate::el::eth::messages::BlockBody,
+        budget: std::time::Duration,
+    ) -> Option<([u8; 32], Vec<VerifiedReceipt>)> {
+        let receipts = tokio::time::timeout(budget, self.sourced_receipts(SourceTurn::Last, &vh.header, vh.hash, body.transactions.len())).await.ok()??;
+        self.remember_block_number(vh.hash, vh.header.number);
+        let built = build_block_receipts(&vh.header, vh.hash, body, &receipts).ok()?;
+        tracing::debug!(number = vh.header.number, "block receipts served by the block source");
+        Some((vh.hash, built))
+    }
+
     /// Replace the HOST-supplied EL seed pins (`myotis_set_boot_enodes`, #465):
     /// dialed like the network's own pins — a changed list at once, then by
     /// the maintainer while the pool is below target or nobody serves, and
@@ -6291,6 +6568,25 @@ impl ElReader {
         self.anchor.optimistic_block_number()
     }
 
+    /// Asks for `latest` to be served at a recent head a source of state holds
+    /// (`(number, hash, state_root)`); `None`: at the light client's head. The anchor
+    /// serves a block only if it attests it and it is no older than the limit, and
+    /// never takes `latest` back ([`ExecAnchor::serve_latest_at`]).
+    pub fn serve_latest_at(&self, pin: Option<(u64, [u8; 32], [u8; 32])>) {
+        self.anchor.serve_latest_at(pin);
+    }
+
+    /// The limit on that block's age, by its timestamp: the rule's 60 seconds at most,
+    /// 0 for never (`latest` is the light client's head). In force from this call.
+    pub fn set_latest_max_age(&self, max_age_secs: u64) {
+        self.anchor.set_latest_max_age(max_age_secs.min(crate::el::statesource::STALE_AFTER_SECS));
+    }
+
+    /// The light client's own head block number, whatever block `latest` is served at.
+    pub fn light_client_head_number(&self) -> Option<u64> {
+        self.anchor.light_client_head().map(|(number, _)| number)
+    }
+
     /// The finalized execution block number, or 0 before the anchor has one.
     pub fn finalized_block_number(&self) -> u64 {
         self.anchor.finalized_execution().map(|f| f.block_number).unwrap_or(0)
@@ -6308,8 +6604,13 @@ impl ElReader {
     /// attested block's own slot, the one a head-anchored read reports as its
     /// `matchedBeaconSlot` (#658). Like [`Self::finalized_slot`], it trails the
     /// light client while a Gloas head's header is still being resolved.
+    ///
+    /// Always the light client's own head, also while `latest` is served at a block
+    /// below it ([`ExecAnchor::serve_latest_at`]): a header walk ends at that head, so
+    /// a read a peer proved at its own head reports up to this slot, and a read at
+    /// the block served reports a slot below it.
     pub fn optimistic_slot(&self) -> u64 {
-        self.anchor.optimistic_slot()
+        self.anchor.light_client_head_slot()
     }
 
     /// Fetch + verify one account, running the full beacon-anchor ladder.
@@ -6342,7 +6643,7 @@ impl ElReader {
         anchor: ReadAnchor,
         address: [u8; 20],
     ) -> Result<VerifiedAccount, String> {
-        self.get_account_following(anchor, address, crate::el::activity::FOLLOW_MAX_LAG, None).await
+        self.get_account_following(anchor, address, crate::el::activity::FOLLOW_MAX_LAG, None, true).await
     }
 
     /// [`Self::get_account`] for a read the caller pinned to block `pin`
@@ -6355,22 +6656,34 @@ impl ElReader {
         address: [u8; 20],
         pin: Option<u64>,
     ) -> Result<VerifiedAccount, String> {
-        self.get_account_following(anchor, address, crate::el::activity::FOLLOW_MAX_LAG, pin).await
+        self.get_account_following(anchor, address, crate::el::activity::FOLLOW_MAX_LAG, pin, true).await
     }
 
     /// [`Self::get_account`], answering a followed account only at a block at
-    /// most `max_lag` below the head and not below `not_below`.
+    /// most `max_lag` below the head and not below `not_below`. `ask_source`:
+    /// whether the installed state source is asked before a proof is fetched. It
+    /// may take its own budget before it says it cannot answer, which the peers
+    /// then wait behind: a read with a deadline as short as that budget does not
+    /// ask it.
     async fn get_account_following(
         &self,
         anchor: ReadAnchor,
         address: [u8; 20],
         max_lag: u64,
         not_below: Option<u64>,
+        ask_source: bool,
     ) -> Result<VerifiedAccount, String> {
         if anchor == ReadAnchor::Head {
             if let Some(followed) = self.followed_account(address, max_lag, not_below) {
                 return Ok(followed);
             }
+        }
+        let sourced = if ask_source { self.sourced_account(anchor, address).await } else { None };
+        if let Some(sourced) = sourced {
+            if anchor == ReadAnchor::Head {
+                self.seed_followed(&sourced);
+            }
+            return Ok(sourced);
         }
         let result = self.get_account_proven(anchor, address).await?;
         if anchor == ReadAnchor::Head {
@@ -6440,6 +6753,154 @@ impl ElReader {
         })
     }
 
+    /// The installed source and the block a read anchored at `anchor` asks it for, or
+    /// `None` when the source is not to be asked: none installed, Tor routing (the source
+    /// does not route through it), an anchor that does not follow the network, or a head
+    /// too old to be the latest data.
+    fn source_point(&self, anchor: ReadAnchor) -> Option<(&Arc<dyn crate::el::statesource::StateSource>, SourcePoint)> {
+        let source = self.state_source.get().filter(|source| source.on())?;
+        #[cfg(feature = "tor")]
+        if crate::el::tor::is_enabled() {
+            return None;
+        }
+        // Only while the anchor follows the network: a head restored from a snapshot, or
+        // left from before a pause, is a block the peers have long pruned, and they
+        // answer it unverified or not at all. A source that keeps every block would
+        // answer it, verified and hours old, as the head.
+        if !self.anchor.finality_is_current() {
+            return None;
+        }
+        Some((source, match anchor {
+            ReadAnchor::Head => {
+                let (number, root, timestamp) = self.anchor.optimistic_execution()?;
+                // For the latest data, a source's block older than this is stale, and
+                // the peers answer (`.claude/agent/data-sources.md`, *Stale*). The
+                // block is the anchor's here, the same whoever answers (the block
+                // `latest` is served at, `ExecAnchor::serve_latest_at`), so this only
+                // decides who is asked; a head without a timestamp counts as stale,
+                // and with a limit of 0 the source is never asked for the latest data.
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                let limit = source.latest_max_age_secs().min(crate::el::statesource::STALE_AFTER_SECS);
+                if timestamp == 0 || limit == 0 || now.saturating_sub(timestamp) > limit {
+                    return None;
+                }
+                let attested = self.anchor.find_state_root(&root)?;
+                SourcePoint { number, root, timestamp, slot: attested.slot as i64, bls_verified: attested.bls_verified, hash: self.proven_block_hash(number, &root) }
+            }
+            ReadAnchor::Finalized => {
+                let fin = self.anchor.finalized_execution()?;
+                SourcePoint { number: fin.block_number, root: fin.state_root, timestamp: fin.timestamp, slot: fin.slot as i64, bls_verified: true, hash: Some(fin.block_hash) }
+            }
+        }))
+    }
+
+    /// The account from the installed [`StateSource`](crate::el::statesource::StateSource),
+    /// if there is one and it answers: at the block this read is anchored at (the
+    /// anchor's head, or its finalized block), under that block's attested state
+    /// root. `None` sends the read to the peers, for the same block: the source
+    /// never chooses it.
+    ///
+    /// The bar is the one a `stateRootMatch` proof clears: the root is one the
+    /// anchor attests, and the source rebuilt it from what it read. So the answer
+    /// is labelled as such a proof is (slot, BLS flag, `blockHash`), with its own
+    /// `verifyMethod`. Not under Tor: the source does not route through it.
+    async fn sourced_account(&self, anchor: ReadAnchor, address: [u8; 20]) -> Option<VerifiedAccount> {
+        let (source, at) = self.source_point(anchor)?;
+        let SourcePoint { number, root, timestamp, slot, bls_verified, hash } = at;
+        let values = source.account(root, number, address).await?;
+        let (fin_num, opt_num, synced) = self.anchor_diagnostics();
+        Some(VerifiedAccount {
+            address,
+            account_hash: keccak256(&address),
+            exists: values.exists,
+            nonce: values.nonce,
+            balance: values.balance,
+            storage_root: values.storage_root,
+            code_hash: values.code_hash,
+            block_number: number,
+            block_timestamp: (timestamp != 0).then_some(timestamp),
+            block_hash: hash,
+            peer_state_root: root,
+            // No peer's proof: the source rebuilt the attested root itself.
+            peer_proof_valid: true,
+            beacon_chain_verified: true,
+            bls_verified,
+            matched_beacon_slot: slot,
+            verify_method: Some(crate::el::statesource::VERIFY_SWARM_STATE),
+            fail_reason: None,
+            beacon_synced: synced,
+            finalized_block_number: fin_num,
+            optimistic_block_number: opt_num,
+            finalized: anchor == ReadAnchor::Finalized,
+        })
+    }
+
+    /// The slot from the installed [`StateSource`](crate::el::statesource::StateSource),
+    /// as [`Self::sourced_account`] reads an account: at the anchor's own block, under
+    /// its attested state root, or `None` for the peers to answer for the same block.
+    /// The source proves the account under that root and the slot under the account's
+    /// storage root, which is what a peer's two proofs establish.
+    async fn sourced_storage(
+        &self,
+        anchor: ReadAnchor,
+        address: [u8; 20],
+        slot: u64,
+        holder: Option<[u8; 20]>,
+        storage_key: [u8; 32],
+    ) -> Option<VerifiedStorage> {
+        let (source, at) = self.source_point(anchor)?;
+        let (account, value) = source.storage(at.root, at.number, address, storage_key).await?;
+        // `value` is empty for a slot that holds none: no leading zeros, whatever the
+        // source hands over.
+        let value: Vec<u8> = value.into_iter().skip_while(|b| *b == 0).collect();
+        let (fin_num, opt_num, synced) = self.anchor_diagnostics();
+        Some(VerifiedStorage {
+            address,
+            slot,
+            holder,
+            storage_key,
+            slot_key_hash: keccak256(&storage_key),
+            found: !value.is_empty(),
+            value,
+            storage_root: if account.exists { account.storage_root } else { EMPTY_TRIE_ROOT },
+            storage_proof_valid: true,
+            block_number: at.number,
+            peer_state_root: at.root,
+            beacon_chain_verified: true,
+            bls_verified: at.bls_verified,
+            matched_beacon_slot: at.slot,
+            verify_method: Some(crate::el::statesource::VERIFY_SWARM_STATE),
+            fail_reason: None,
+            beacon_synced: synced,
+            finalized_block_number: fin_num,
+            optimistic_block_number: opt_num,
+            finalized: anchor == ReadAnchor::Finalized,
+        })
+    }
+
+    /// The code of a verified `account` from the installed source, or `None` for the
+    /// peers to serve it. Code is content-addressed: whoever hands the bytes over, they
+    /// are the answer only if they hash to the account's verified code hash, so the
+    /// verdict stays the account's. The source is asked at the block and root the
+    /// account was verified at, and only if that account is its own answer; not under
+    /// Tor, which it does not route through.
+    async fn sourced_code(&self, account: &VerifiedAccount) -> Option<Vec<u8>> {
+        // Only for an account the source itself answered: it then holds the account
+        // proved and reads the code alone. After an account the peers answered (the
+        // source could not, or took its whole budget), it would take a second budget
+        // to prove the account again before any peer is asked for the code.
+        if account.verify_method != Some(crate::el::statesource::VERIFY_SWARM_STATE) {
+            return None;
+        }
+        let source = self.state_source.get().filter(|source| source.on())?;
+        #[cfg(feature = "tor")]
+        if crate::el::tor::is_enabled() {
+            return None;
+        }
+        let code = source.code(account.peer_state_root, account.block_number, account.address).await?;
+        (keccak256(&code) == account.code_hash).then_some(code)
+    }
+
     /// Hand a verified head proof of a watched account to the activity
     /// follower, which carries it forward from then on. Only a proof whose
     /// block the anchor vouches for by hash: the follower carries it only
@@ -6496,7 +6957,7 @@ impl ElReader {
             .hedged_read(
                 &peers,
                 HEDGE_DELAY,
-                |peer| async move { self.get_account_from(&peer, address, fin).await },
+                |peer| async move { self.get_account_from(&peer, address, fin, None).await },
                 |(r, _): &(VerifiedAccount, Duration)| {
                     r.verify_method.is_some() || is_global_fail(r.fail_reason)
                 },
@@ -6518,6 +6979,32 @@ impl ElReader {
                 snap_elapsed,
             );
         }
+        Ok(result)
+    }
+
+    /// One account, proved by the peers at the light client's own head `head`, whatever
+    /// block `latest` is served at: for the send check (#531), whose verdict needs that
+    /// head's root. No state source, no fallback to another root, no cache bookkeeping.
+    async fn account_at_own_head(&self, address: [u8; 20], head: HeadState) -> Result<VerifiedAccount, String> {
+        #[cfg(feature = "tor")]
+        if crate::el::tor::is_enabled() {
+            return Err("Tor reads are not at the anchored root".to_string());
+        }
+        let peers = self.pool.snap_peers_for(&address).await;
+        if peers.is_empty() {
+            return Err("no snap peer available".to_string());
+        }
+        let (result, _) = self
+            .hedged_read(
+                &peers,
+                HEDGE_DELAY,
+                |peer| async move { self.get_account_from(&peer, address, None, Some(head)).await },
+                |(r, _): &(VerifiedAccount, Duration)| r.verify_method.is_some() || is_global_fail(r.fail_reason),
+                |(r, _): &(VerifiedAccount, Duration)| r.verify_method.is_some(),
+                |_: &str| false,
+                "a verifiable account at the head",
+            )
+            .await?;
         Ok(result)
     }
 
@@ -6686,10 +7173,20 @@ impl ElReader {
         peer: &ManagedPeer,
         address: [u8; 20],
         fin: Option<FinalizedExecution>,
+        own_head: Option<HeadState>,
     ) -> Result<(VerifiedAccount, Duration), String> {
         let started = Instant::now();
-        let (state_root, block_number, attested_timestamp, outcome) =
-            self.snap_account_at(peer, address, fin).await?;
+        let (state_root, block_number, attested_timestamp, outcome) = match own_head {
+            // Exactly this head's root (`account_at_own_head`), or nothing.
+            Some(head) => {
+                let outcome = peer
+                    .snap_get_account(&head.state_root, &address)
+                    .await
+                    .map_err(|e| format!("head-root query failed ({e})"))?;
+                (head.state_root, head.number, proven_timestamp(head.timestamp), outcome)
+            }
+            None => self.snap_account_at(peer, address, fin).await?,
+        };
         let snap_elapsed = started.elapsed();
         // Anchor the (proof-valid) state root to the beacon chain. The anchor
         // path's root short-circuits via the stateRootMatch fast path; the
@@ -7164,6 +7661,11 @@ impl ElReader {
         storage_key: [u8; 32],
     ) -> Result<VerifiedStorage, String> {
         let fin = self.finalized_anchor_for(anchor, "a finalized storage read")?;
+        // (A sourced answer is not counted in the shadow-cache statistics below: those
+        // measure what snap round trips a cache would save.)
+        if let Some(sourced) = self.sourced_storage(anchor, address, slot, holder, storage_key).await {
+            return Ok(sourced);
+        }
         // The holder's peer order when the key names one (a token balance goes
         // where the holder's own account read goes), else the contract's
         // (punicus #253).
@@ -7570,6 +8072,10 @@ impl ElReader {
             || !account.exists
             || account.code_hash == EMPTY_CODE_HASH
         {
+            return Ok(result);
+        }
+        if let Some(code) = self.sourced_code(&account).await {
+            result.code = code;
             return Ok(result);
         }
         let started = Instant::now();
@@ -8258,7 +8764,7 @@ impl ElReader {
         finalized: bool,
         affinity: Option<[u8; 20]>,
     ) -> Result<(myotis_evm::BlockContext, EvmExecutor), String> {
-        let oracle = self.snap_oracle(what, finalized, affinity).await?;
+        let oracle = self.snap_oracle(what, finalized, affinity, self.evm_state(&ctx.state_root, ctx.block_number, finalized)).await?;
         // Bind the concrete Arc types first, then let the unsizing coercion to the
         // trait objects happen at the constructor call (a coercion directly on
         // `Arc::clone` would instead infer `Arc<dyn Trait>` and fail to type-check).
@@ -8277,21 +8783,39 @@ impl ElReader {
         what: &str,
         finalized: bool,
         affinity: Option<[u8; 20]>,
+        state: Option<(Arc<dyn crate::el::statesource::StateSource>, u64, [u8; 32])>,
     ) -> Result<Arc<PoolOracle>, String> {
         let peers = match affinity {
             Some(address) => self.pool.snap_peers_for(&address).await,
             None => self.pool.snap_peers().await,
         };
-        if peers.is_empty() {
+        // Without a peer the run still starts where a state source may answer its
+        // reads; what the source cannot answer then fails for want of a peer.
+        if peers.is_empty() && state.is_none() {
             return Err(format!("no snap peer available for {what}"));
         }
-        Ok(Arc::new(PoolOracle::new(
+        let oracle = PoolOracle::new(
             peers,
             tokio::runtime::Handle::current(),
             Some(self.pool.quality_sink()),
             Arc::clone(&self.read_stats),
             finalized,
-        )))
+        );
+        Ok(Arc::new(match state {
+            Some((source, block, state_root)) => oracle.with_state(source, block, state_root),
+            None => oracle,
+        }))
+    }
+
+    /// The installed state source for an EVM run at block `block_number` under `state_root`, if the run is at the very
+    /// block a plain read would ask the source for ([`Self::source_point`]: not under
+    /// Tor, an anchor that follows the network, a head at most 60 s old), under the
+    /// state root the anchor attests for it. Any other context (an older block, a root
+    /// that moved on meanwhile) runs on the peers alone.
+    fn evm_state(&self, state_root: &[u8; 32], block_number: u64, finalized: bool) -> Option<(Arc<dyn crate::el::statesource::StateSource>, u64, [u8; 32])> {
+        let anchor = if finalized { ReadAnchor::Finalized } else { ReadAnchor::Head };
+        let (source, at) = self.source_point(anchor)?;
+        (at.root == *state_root && at.number == block_number).then(|| (Arc::clone(source), at.number, at.root))
     }
 
     /// The EVM fixture recorder's seam (`examples/record_shield_fixture.rs`,
@@ -8312,7 +8836,7 @@ impl ElReader {
             return Err("no verified head to record against".to_string());
         };
         let ctx = block_context(&header, chain_id)?;
-        let oracle = self.snap_oracle("the fixture recorder", false, None).await?;
+        let oracle = self.snap_oracle("the fixture recorder", false, None, None).await?;
         Ok((hash, ctx, oracle))
     }
 
@@ -8693,9 +9217,31 @@ impl ElReader {
         // serve is eth-only (headers + bodies), so this is a superset of what's
         // needed. If eth peers exist but none negotiated snap, this fails closed
         // (Err → -32000), never a false "null". Reputation reuses the snap sinks.
-        let peers = self
-            .read_peers_for(target_num, top, matches!(depth, BlockDepth::Body { .. }))
-            .await?;
+        // With a block source, the body is asked of it first: the header window is
+        // fetched once (the peers', as ever), the source gets a short budget, and
+        // where it hands over nothing the peers are asked for the body alone, each
+        // judged by its own answer.
+        let mut known = None;
+        if let BlockDepth::Body { full_transactions } = depth {
+            if self.block_source().is_some() {
+                let (vh, body) = self.header_then_sourced_body(target_num, top).await?;
+                if let Some(body) = body {
+                    tracing::debug!(number = vh.header.number, "block body served by the block source");
+                    return self.block_with_body(&vh, body, full_transactions).map(Some).map_err(|e| match e {
+                        BlockFromError::Undecodable(e) | BlockFromError::Peer(e) => PoolReadError::Fatal(e),
+                    });
+                }
+                known = Some(vh);
+            }
+        }
+        let known = known.as_ref();
+        let peers = match self.read_peers_for(target_num, top, matches!(depth, BlockDepth::Body { .. })).await {
+            Ok(peers) => peers,
+            // No peer to ask for the body (a deep block none of them announces): the
+            // source is waited for, as where the peers were asked and failed.
+            Err(PoolReadError::Fatal(e)) => return self.block_from_source_at_last(depth, known, e).await,
+            Err(other) => return Err(other),
+        };
         // Each peer's coverage of the anchored head, sampled before the race
         // (see pool_race_verdict; consulted only for a head-anchored window).
         let coverage: Vec<Coverage> = peers.iter().map(|p| p.coverage()).collect();
@@ -8711,7 +9257,7 @@ impl ElReader {
             &peers,
             block_hedge_delay(span),
             |peer: std::sync::Arc<ManagedPeer>| async move {
-                match self.get_block_from(&peer, target_num, top, depth).await {
+                match self.get_block_from(&peer, target_num, top, depth, known).await {
                     Ok(block) => Ok(BlockAttempt::Block(Box::new(block))),
                     Err(BlockFromError::Undecodable(e)) => Ok(BlockAttempt::Undecodable(e)),
                     Err(BlockFromError::Peer(e)) => Err(e),
@@ -8731,12 +9277,37 @@ impl ElReader {
                 "a verifiable block",
                 "verified block fetch failed against every snap peer",
             )
-            .await?
+            .await
         {
-            BlockAttempt::Block(block) => Ok(Some(*block)),
+            Ok(BlockAttempt::Block(block)) => Ok(Some(*block)),
             // The peer served CORRECT data every peer would serve identically,
             // so this is our rendering failure — the settle credited the peer.
-            BlockAttempt::Undecodable(e) => Err(PoolReadError::Fatal(e)),
+            Ok(BlockAttempt::Undecodable(e)) => Err(PoolReadError::Fatal(e)),
+            // No peer served the body, and each was judged by its own answer: the
+            // block source once more, which may have needed longer than its first
+            // budget (tip-lag is the retry loop's).
+            Err(PoolReadError::Fatal(e)) => self.block_from_source_at_last(depth, known, e).await,
+            Err(other) => Err(other),
+        }
+    }
+
+    /// The block of the verified header `known` with its body from the block source,
+    /// waited for up to [`SOURCE_LAST_BUDGET`], where no peer could be asked for the
+    /// body or none served it; else the read's error `e`.
+    async fn block_from_source_at_last(
+        &self,
+        depth: BlockDepth,
+        known: Option<&crate::el::eth::messages::VerifiedHeader>,
+        e: String,
+    ) -> Result<Option<VerifiedBlock>, PoolReadError> {
+        let (BlockDepth::Body { full_transactions }, Some(vh)) = (depth, known) else { return Err(PoolReadError::Fatal(e)) };
+        let body = tokio::time::timeout(SOURCE_LAST_BUDGET, self.sourced_body(SourceTurn::Last, &vh.header, vh.hash)).await.ok().flatten();
+        match body.and_then(|body| self.block_with_body(vh, body, full_transactions).ok()) {
+            Some(block) => {
+                tracing::info!(number = vh.header.number, "block body served by the block source: no peer served it");
+                Ok(Some(block))
+            }
+            None => Err(PoolReadError::Fatal(e)),
         }
     }
 
@@ -8756,6 +9327,7 @@ impl ElReader {
         target_num: u64,
         top: WindowTop,
         depth: BlockDepth,
+        known: Option<&crate::el::eth::messages::VerifiedHeader>,
     ) -> Result<VerifiedBlock, BlockFromError> {
         // The contiguous forward window [target .. top]. Anchored at the head or
         // the finalized block it is one request, bounded by the caller's
@@ -8765,9 +9337,16 @@ impl ElReader {
         // deep anchor (el::deep) it is up to 1024 headers (~0.66 MB), and
         // fetch_anchored_window asks the same peer again past a response cap.
         // The common case (latest / a few blocks back) is one small response.
-        let window =
-            fetch_anchored_window(peer, target_num, top).await.map_err(BlockFromError::Peer)?;
-        let vh = &window[0];
+        // `known`: the header was verified already (a block source was asked for the
+        // body first), and only the body is this peer's to serve.
+        let window = match known {
+            Some(_) => Vec::new(),
+            None => fetch_anchored_window(peer, target_num, top).await.map_err(BlockFromError::Peer)?,
+        };
+        let vh = match known {
+            Some(vh) => vh,
+            None => &window[0],
+        };
         let full_transactions = match depth {
             BlockDepth::HeaderOnly => {
                 // The window verified the header (and its hash↔number) against
@@ -8792,6 +9371,16 @@ impl ElReader {
             .next()
             .ok_or_else(|| BlockFromError::Peer("peer returned no block body".to_string()))?;
         verify_body_transactions(&vh.header, &body).map_err(BlockFromError::Peer)?;
+        self.block_with_body(vh, body, full_transactions)
+    }
+
+    /// The block of verified header `vh` with its verified `body`.
+    fn block_with_body(
+        &self,
+        vh: &crate::el::eth::messages::VerifiedHeader,
+        body: crate::el::eth::messages::BlockBody,
+        full_transactions: bool,
+    ) -> Result<VerifiedBlock, BlockFromError> {
         let tx_hashes: Vec<[u8; 32]> = body.transactions.iter().map(|t| keccak256(t)).collect();
         // Full mode: decode every tx of the (root-verified) body. Strict, like
         // the Java buildBlockJson: found-but-unrenderable fails the serve.
@@ -8856,7 +9445,7 @@ impl ElReader {
         log_fee_summary(summary);
         self.ensure_fee_follower();
         match hit {
-            Lookup::Fresh(est) => Ok(est),
+            Lookup::Fresh(est) => Ok(est.raised_for(self.anchor.latest_below_head())),
             Lookup::Stale(est, staleness) => {
                 tracing::debug!(
                     head = head.0,
@@ -8864,7 +9453,7 @@ impl ElReader {
                     age_secs = staleness.age.as_secs(),
                     "fee estimate: serving a previous head's value while refreshing"
                 );
-                Ok(est.raised_for(staleness.behind))
+                Ok(est.raised_for(staleness.behind.saturating_add(self.anchor.latest_below_head())))
             }
             Lookup::Miss => {
                 // A compute already in flight (the follower's, or another
@@ -8873,12 +9462,12 @@ impl ElReader {
                 // its compute: no other read can take a permit and park it
                 // behind that lock in between (PR #535 review).
                 let result = match Arc::clone(&self.fee_estimate_compute).try_lock_owned() {
-                    Ok(flight) => {
-                        self.bounded_fee_compute(FEE_READ_WAIT, move |r| async move {
+                    Ok(flight) => self
+                        .bounded_fee_compute(FEE_READ_WAIT, move |r| async move {
                             r.fee_estimate_refresh_locked(head, flight).await
                         })
                         .await
-                    }
+                        .map(|est| est.raised_for(self.anchor.latest_below_head())),
                     Err(_) => self.wait_for_fee(FEE_READ_WAIT, || self.estimate_settled()).await,
                 };
                 let _ = self.with_fee_cache(|c| c.stats.missed(false, result.is_ok(), Instant::now()));
@@ -8943,11 +9532,14 @@ impl ElReader {
     /// usable one, or that its compute just failed.
     fn estimate_settled(&self) -> Option<Result<FeeEstimate, String>> {
         let head = self.anchored_head().ok()?;
+        // `latest` served below the light client's head (a source of state that is
+        // behind): the price is raised for those blocks too, as for a stale memo.
+        let below = self.anchor.latest_below_head();
         self.with_fee_cache(|c| {
             let now = Instant::now();
             match c.estimate.lookup(head, now, true) {
-                Lookup::Fresh(est) => Some(Ok(est)),
-                Lookup::Stale(est, staleness) => Some(Ok(est.raised_for(staleness.behind))),
+                Lookup::Fresh(est) => Some(Ok(est.raised_for(below))),
+                Lookup::Stale(est, staleness) => Some(Ok(est.raised_for(staleness.behind.saturating_add(below)))),
                 Lookup::Miss => c.estimate.failed_recently(head, now).then(|| Err(ESTIMATE_JUST_FAILED.to_string())),
             }
         })
@@ -10064,14 +10656,24 @@ impl ElReader {
             return PreBroadcast::Unchecked("account reads busy");
         };
         let reader = Arc::clone(self);
+        // While `latest` is served below the head, a head read is a read of that
+        // block: the verdict needs the head's own root, so the peers are asked at it.
+        let below = self.anchor.optimistic_head_state().is_none_or(|served| served.state_root != head.state_root);
         let read = tokio::spawn(async move {
             let _permit = permit;
+            if below {
+                return reader
+                    .request_with_budget(send_check::DETACHED_READ_BUDGET, reader.account_at_own_head(from, head))
+                    .await;
+            }
             reader
                 // At the head itself (no lag): the verdict needs the head's
                 // own state root.
                 .request_with_budget(
                     send_check::DETACHED_READ_BUDGET,
-                    reader.get_account_following(ReadAnchor::Head, from, 0, None),
+                    // Not from the state source: this read has two seconds in all, and a
+                    // source that tries and does not answer would leave the peers none.
+                    reader.get_account_following(ReadAnchor::Head, from, 0, None, false),
                 )
                 .await
         });
@@ -10106,7 +10708,9 @@ impl ElReader {
         if tx.chain_id.is_some_and(|id| id != self.chain_id) {
             return Err("another chain's transaction");
         }
-        let head = self.anchor.optimistic_head_state().ok_or("no verified head yet")?;
+        // The light client's own head, also while `latest` is served below it: the
+        // bound was sized for this head, and a block served below it is older.
+        let head = self.anchor.light_client_head_state().ok_or("no verified head yet")?;
         if !send_check::head_is_fresh(now_unix, head.timestamp, head.adopted.map(|at| at.elapsed()), self.block_time) {
             return Err("head not fresh");
         }
@@ -10117,7 +10721,7 @@ impl ElReader {
     /// timestamp against the wall clock, and since this node adopted it on
     /// its monotonic clock — the two freshness bounds, apart.
     fn head_ages_s(&self) -> (Option<u64>, Option<u64>) {
-        let Some(head) = self.anchor.optimistic_head_state() else {
+        let Some(head) = self.anchor.light_client_head_state() else {
             return (None, None);
         };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok();
@@ -10289,8 +10893,34 @@ impl ElReader {
         // receiptsRoot, then build the result. Receipts are re-fetched per poll
         // (only the LOCATION is cached), matching Java.
         let peers = self.pool.snap_peers().await;
+        let loc = &loc;
+        // A location from the transaction source can lie deep below the finalized
+        // block, where a peer that pruned history has no receipts and says so: as the
+        // reads by number do there, only the peers that may hold the block are asked,
+        // and a miss of that kind is no fault of the peer.
+        let deep = self.finalized_block_number().saturating_sub(loc.header.number) > BLOCK_LOOKBACK_MAX;
+        let peers = if deep { deep_read_peers(peers, loc.header.number, false, |p| p.earliest_block()) } else { peers };
+        // Where no peer serves them (none there, or all failed, each judged by its
+        // own answer): the block source, before the read fails.
+        let rescue = |e: String| async move {
+            match self.sourced_receipts(SourceTurn::Last, &loc.header, loc.block_hash, loc.tx_count).await {
+                Some(receipts) if loc.index < receipts.len() => build_verified_receipt(loc, &receipts),
+                _ => Err(e),
+            }
+        };
+        // The block source first: the location's header is verified already.
+        if let Ok(Some(receipts)) = tokio::time::timeout(SOURCE_FIRST_BUDGET, self.sourced_receipts(SourceTurn::First, &loc.header, loc.block_hash, loc.tx_count)).await {
+            if loc.index < receipts.len() {
+                if let Ok(vr) = build_verified_receipt(loc, &receipts) {
+                    self.sent_tx_watch.lock().unwrap().confirm_mined(&tx_hash);
+                    return Ok(Some(vr));
+                }
+            }
+        }
         if peers.is_empty() {
-            return Err("no snap peer available".to_string());
+            let vr = rescue("no snap peer available".to_string()).await?;
+            self.sent_tx_watch.lock().unwrap().confirm_mined(&tx_hash);
+            return Ok(Some(vr));
         }
         // Hedged: this is the wallet's post-send confirm poll, and a silent peer
         // used to hold every poll for a full request timeout. hedged_read keeps
@@ -10300,18 +10930,21 @@ impl ElReader {
         // block's receipts and no header window (locating the tx already
         // verified the header), so it hedges on HEDGE_DELAY like the other
         // interactive reads.
-        let loc = &loc;
-        let vr = self
+        let served = self
             .hedged_read(
                 &peers,
                 HEDGE_DELAY,
                 |peer| async move { self.receipt_from(&peer, loc).await },
                 |_: &VerifiedReceipt| true,
                 |_: &VerifiedReceipt| true,
-                |_: &str| false,
+                |e: &str| deep && deep_unavailable(e),
                 "verifiable receipts",
             )
-            .await?;
+            .await;
+        let vr = match served {
+            Ok(vr) => vr,
+            Err(e) => rescue(e).await?,
+        };
         // A verified receipt IS inclusion — the watch is done
         // (the Java rpcGetTransactionReceipt's confirmMined).
         self.sent_tx_watch.lock().unwrap().confirm_mined(&tx_hash);
@@ -10470,7 +11103,7 @@ impl ElReader {
         &self,
         target: Option<u64>,
     ) -> Result<Option<Vec<VerifiedReceipt>>, String> {
-        Ok(self.block_receipts_at(target).await?.map(|(_, receipts)| receipts))
+        Ok(self.block_receipts_at(target, true).await?.map(|(_, receipts)| receipts))
     }
 
     /// Verified `eth_getBlockReceipts` by block hash: resolves through the
@@ -10484,7 +11117,7 @@ impl ElReader {
         let Some(number) = self.lookup_block_number(&block_hash) else {
             return Ok(None); // not a block we've verified — unknown to us
         };
-        match self.block_receipts_at(Some(number)).await? {
+        match self.block_receipts_at(Some(number), true).await? {
             Some((served, receipts)) if served == block_hash => Ok(Some(receipts)),
             _ => Ok(None),
         }
@@ -10494,15 +11127,21 @@ impl ElReader {
     /// receipts fetched together (one round of wall-clock) and root-verified,
     /// then one pass building every receipt. Returns the SERVED block hash so
     /// the by-hash entry can re-confirm it.
+    ///
+    /// `source_first`: whether a block source is asked before the peers. Not for the
+    /// log index's own reads (its appender and its on-demand fill), which have a few
+    /// seconds for many blocks and stay with the peers until they are measured with a
+    /// source; the source is still waited for where the peers fail.
     async fn block_receipts_at(
         &self,
         target: Option<u64>,
+        source_first: bool,
     ) -> Result<Option<([u8; 32], Vec<VerifiedReceipt>)>, String> {
         // Tip-lag retry for `latest` only — same shape and rationale as
         // get_block_by_number (see TIP_LAG_RETRIES / PoolReadError).
         let mut attempt = 0;
         loop {
-            match self.block_receipts_at_inner(target).await {
+            match self.block_receipts_at_inner(target, source_first).await {
                 Err(PoolReadError::TipLag { error, failed }) => {
                     if target.is_none() && attempt < TIP_LAG_RETRIES {
                         attempt += 1;
@@ -10531,6 +11170,7 @@ impl ElReader {
     async fn block_receipts_at_inner(
         &self,
         target: Option<u64>,
+        source_first: bool,
     ) -> Result<Option<([u8; 32], Vec<VerifiedReceipt>)>, PoolReadError> {
         let (head_num, head_hash) = self.anchored_head().map_err(PoolReadError::Fatal)?;
         let target_num = target.unwrap_or(head_num);
@@ -10541,7 +11181,32 @@ impl ElReader {
             return Ok(None); // above the head, not final: future/unknown → eth null
         };
         let (top, span) = self.deep_window_top(target_num, top).await?;
-        let peers = self.read_peers_for(target_num, top, true).await?;
+        // With a block source: the header window once, then the body and the
+        // receipts from the source first, both at once and within one budget.
+        let mut known = None;
+        if source_first && self.block_source().is_some() {
+            let (vh, body, receipts) = self.header_then_sourced_block(target_num, top).await?;
+            if let (Some(body), Some(item)) = (&body, &receipts) {
+                if let Some(receipts) = checked_source_receipts(&vh.header, item, body.transactions.len()) {
+                    self.remember_block_number(vh.hash, vh.header.number);
+                    if let Ok(built) = build_block_receipts(&vh.header, vh.hash, body, &receipts) {
+                        tracing::debug!(number = vh.header.number, "block receipts served by the block source");
+                        return Ok(Some((vh.hash, built)));
+                    }
+                }
+            }
+            known = Some((vh, body));
+        }
+        // What the peers are asked for: all of it, or of a header already verified the
+        // body and the receipts, or with the body in hand the receipts alone.
+        let known_parts = known.as_ref().map(|(vh, body)| (vh, body.as_ref()));
+        let peers = match self.read_peers_for(target_num, top, true).await {
+            Ok(peers) => peers,
+            // No peer to ask (a deep block none of them announces): the source is
+            // waited for, as where the peers were asked and failed.
+            Err(PoolReadError::Fatal(e)) => return self.receipts_from_source_at_last(target_num, top, known, e).await,
+            Err(other) => return Err(other),
+        };
         let coverage: Vec<Coverage> = peers.iter().map(|p| p.coverage()).collect();
         // Hedged like get_block_by_number_inner, on the same span-scaled delay
         // and the same deferred-strike settle. It matters at least as much here:
@@ -10552,23 +11217,69 @@ impl ElReader {
             &peers,
             block_hedge_delay(span),
             |peer: std::sync::Arc<ManagedPeer>| async move {
-                self.block_receipts_from(&peer, target_num, top).await
+                self.block_receipts_from(&peer, target_num, top, known_parts).await
             },
             |_: &([u8; 32], Vec<VerifiedReceipt>)| true,
         )
         .await;
         let out = excuse_deep_misses(out, top);
-        self.settle_pool_race(
-            &peers,
-            &coverage,
-            out,
-            (target_num, span),
-            top.is_head(),
-            "verifiable block receipts",
-            "verified receipts fetch failed against every snap peer",
-        )
-        .await
-        .map(Some)
+        let settled = self
+            .settle_pool_race(
+                &peers,
+                &coverage,
+                out,
+                (target_num, span),
+                top.is_head(),
+                "verifiable block receipts",
+                "verified receipts fetch failed against every snap peer",
+            )
+            .await;
+        match settled {
+            Ok(served) => Ok(Some(served)),
+            // No peer served them, and each was judged by its own answer: the block
+            // source once more, with more time (tip-lag is the caller's retry).
+            Err(PoolReadError::Fatal(e)) => self.receipts_from_source_at_last(target_num, top, known, e).await,
+            Err(other) => Err(other),
+        }
+    }
+
+    /// A block's receipts from the block source, each of its files waited for up to
+    /// [`SOURCE_LAST_BUDGET`], where no peer could be asked or none served them; else
+    /// the read's error `e`. `known`: the header verified already and the body the
+    /// source handed over, if the source was asked first; else the header window is
+    /// fetched here, header only.
+    async fn receipts_from_source_at_last(
+        &self,
+        target_num: u64,
+        top: WindowTop,
+        known: Option<(crate::el::eth::messages::VerifiedHeader, Option<crate::el::eth::messages::BlockBody>)>,
+        e: String,
+    ) -> Result<Option<([u8; 32], Vec<VerifiedReceipt>)>, PoolReadError> {
+        if self.block_source().is_none() {
+            return Err(PoolReadError::Fatal(e));
+        }
+        let (vh, body) = match known {
+            Some(known) => known,
+            None => match self.anchored_header_window(target_num, top).await.ok().and_then(|window| window.into_iter().next()) {
+                Some(vh) => (vh, None),
+                None => return Err(PoolReadError::Fatal(e)),
+            },
+        };
+        let body = match body {
+            Some(body) => Some(body),
+            None => tokio::time::timeout(SOURCE_LAST_BUDGET, self.sourced_body(SourceTurn::Last, &vh.header, vh.hash)).await.ok().flatten(),
+        };
+        let served = match &body {
+            Some(body) => self.sourced_block_receipts(&vh, body, SOURCE_LAST_BUDGET).await,
+            None => None,
+        };
+        match served {
+            Some(served) => {
+                tracing::info!(number = vh.header.number, "block receipts served by the block source: no peer served them");
+                Ok(Some(served))
+            }
+            None => Err(PoolReadError::Fatal(e)),
+        }
     }
 
     /// One peer's block-receipts serve: anchored window, body + receipts in
@@ -10578,16 +11289,32 @@ impl ElReader {
         peer: &ManagedPeer,
         target_num: u64,
         top: WindowTop,
+        known: Option<(&crate::el::eth::messages::VerifiedHeader, Option<&crate::el::eth::messages::BlockBody>)>,
     ) -> Result<([u8; 32], Vec<VerifiedReceipt>), String> {
-        let window = fetch_anchored_window(peer, target_num, top).await?;
-        let vh = &window[0];
-        let (bodies, receipt_blocks) = futures::future::join(
-            peer.get_block_bodies(&[vh.hash]),
-            peer.get_receipts(&[vh.hash]),
-        )
-        .await;
-        let body = bodies?.into_iter().next().ok_or("peer returned no block body")?;
-        verify_body_transactions(&vh.header, &body)?;
+        // `known`: the header as in `get_block_from`, and the body if a block source
+        // handed it over verified: then only the receipts are this peer's to serve.
+        let window = match known {
+            Some(_) => Vec::new(),
+            None => fetch_anchored_window(peer, target_num, top).await?,
+        };
+        let vh = match known {
+            Some((vh, _)) => vh,
+            None => &window[0],
+        };
+        let fetched;
+        let (body, receipt_blocks) = match known.and_then(|(_, body)| body) {
+            Some(body) => (body, peer.get_receipts(&[vh.hash]).await),
+            None => {
+                let (bodies, receipt_blocks) = futures::future::join(
+                    peer.get_block_bodies(&[vh.hash]),
+                    peer.get_receipts(&[vh.hash]),
+                )
+                .await;
+                fetched = bodies?.into_iter().next().ok_or("peer returned no block body")?;
+                verify_body_transactions(&vh.header, &fetched)?;
+                (&fetched, receipt_blocks)
+            }
+        };
         let receipts = receipt_blocks?.into_iter().next().ok_or("peer returned no receipts")?;
         if receipts.len() != body.transactions.len() {
             return Err(format!(
@@ -10771,6 +11498,23 @@ impl ElReader {
             }
         }
 
+        // Not in what was scanned: the transaction source, if one is installed, at
+        // most once in TX_SOURCE_AGAIN for a hash it answered, and in TX_SOURCE_RETRY for
+        // one it could not be read for (a wallet polls every few seconds).
+        // Under the hash's lock, so that polls of one hash ask once.
+        let finalized = self.finalized_block_number();
+        let broadcast_at = self.sent_tx_watch.lock().unwrap().broadcast_head(&tx_hash);
+        if st.found.is_none() && self.tx_source().is_some() && tx_source_due(broadcast_at, finalized, st.source_next, std::time::Instant::now()) {
+            // Stamped before the read: a request dropped in the middle of it (its
+            // budget, a caller that left) must not make every later poll start it anew.
+            st.source_next = Some(std::time::Instant::now() + TX_SOURCE_RETRY);
+            let read = tokio::time::timeout(TX_SOURCE_TOTAL, self.sourced_location(&tx_hash)).await;
+            if let Ok(Ok(found)) = read {
+                st.found = found.map(Arc::new);
+                st.source_next = Some(std::time::Instant::now() + TX_SOURCE_AGAIN);
+            }
+        }
+
         // The cursor is settled; the lock releases at return, BEFORE any
         // follow-up round-trips (the Java twin's synchronized block also ends
         // at locateMinedTx).
@@ -10853,6 +11597,7 @@ impl ElReader {
                 high_scanned: None,
                 found: None,
                 last_touched: now,
+                source_next: None,
             }))
         })))
     }
@@ -11400,6 +12145,45 @@ fn build_block_receipts(
 /// execution gas; execution-specs `settle_transaction_gas`), so
 /// `gasUsed ≥ 12,000 × txs` still holds there (re-checked 2026-10-08).
 const MIN_GAS_PER_TX: u64 = 1_000;
+
+/// `item` as the payload of an eth response that carries one item: `[0, [item]]`.
+fn one_item_response(item: &[u8]) -> Vec<u8> {
+    let mut payload = myotis_core::rlp::encode_u64(0);
+    payload.extend_from_slice(&myotis_core::rlp::encode_list_payload(item));
+    myotis_core::rlp::encode_list_payload(&payload)
+}
+
+/// `item`, one body of an eth `BlockBodies` response as a block source hands it over, if
+/// it is the body of the block with verified header `header`: decoded by the wire's
+/// decoder and judged by [`verify_body_transactions`], as a peer's is.
+fn checked_source_body(header: &BlockHeader, item: &[u8]) -> Option<crate::el::eth::messages::BlockBody> {
+    let (_, bodies) = crate::el::eth::messages::decode_block_bodies(&one_item_response(item), 1).ok()?;
+    let body = bodies.into_iter().next()?;
+    verify_body_transactions(header, &body).ok()?;
+    Some(body)
+}
+
+/// `item`, one block's list of an eth/69 `Receipts` response as a block source hands it
+/// over, as the receipts-trie values of the block with verified header `header`: only
+/// if there are `tx_count` of them (refused before a bloom is recomputed) and they hash
+/// to its `receiptsRoot` ([`verify_block_receipts`]), as a peer's must.
+fn checked_source_receipts(header: &BlockHeader, item: &[u8], tx_count: usize) -> Option<crate::el::eth::messages::RawList> {
+    let (_, blocks) = crate::el::eth::messages::decode_receipts69(&one_item_response(item), 1).ok()?;
+    let canonical = blocks.into_iter().next()?.canonical(tx_count).ok()?.into_owned();
+    verify_block_receipts(header, &canonical).ok()?;
+    Some(canonical)
+}
+
+/// Whether a block source's `body` and `receipts` items are those of the block whose
+/// header RLP is `header_rlp`, by the checks the reader applies to them: for the tests of
+/// a source in another crate, which has the dataset's own encoders to check against.
+pub fn source_items_verify(header_rlp: &[u8], body: &[u8], receipts: &[u8]) -> Result<usize, String> {
+    let header = BlockHeader::decode(header_rlp).map_err(|e| e.0)?;
+    let body = checked_source_body(&header, body).ok_or("the body does not verify against the header")?;
+    let count = body.transactions.len();
+    checked_source_receipts(&header, receipts, count).ok_or("the receipts do not verify against the header")?;
+    Ok(count)
+}
 
 /// The body half of the per-block trust gate: the fetched transactions must
 /// rebuild the (already anchored) header's `transactionsRoot`, the ommers list
@@ -20132,6 +20916,255 @@ mod pre_broadcast_tests {
         }
     }
 
+    /// A source that answers for one state root, and counts what it was asked.
+    struct OneRoot {
+        root: [u8; 32],
+        values: crate::el::statesource::AccountValues,
+        asked: std::sync::Mutex<Vec<([u8; 32], u64, [u8; 20])>>,
+        /// What it says every slot holds, and every code is.
+        slot: Vec<u8>,
+        code: Vec<u8>,
+    }
+
+    impl crate::el::statesource::StateSource for OneRoot {
+        fn account(&self, state_root: [u8; 32], block: u64, address: [u8; 20]) -> crate::el::statesource::Answer<crate::el::statesource::AccountValues> {
+            self.asked.lock().unwrap().push((state_root, block, address));
+            let answer = (state_root == self.root).then(|| self.values.clone());
+            Box::pin(async move { answer })
+        }
+
+        fn storage(&self, state_root: [u8; 32], block: u64, address: [u8; 20], _position: [u8; 32]) -> crate::el::statesource::Answer<(crate::el::statesource::AccountValues, Vec<u8>)> {
+            self.asked.lock().unwrap().push((state_root, block, address));
+            let answer = (state_root == self.root).then(|| (self.values.clone(), self.slot.clone()));
+            Box::pin(async move { answer })
+        }
+
+        fn code(&self, state_root: [u8; 32], block: u64, address: [u8; 20]) -> crate::el::statesource::Answer<Vec<u8>> {
+            self.asked.lock().unwrap().push((state_root, block, address));
+            let answer = (state_root == self.root).then(|| self.code.clone());
+            Box::pin(async move { answer })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_installed_state_source_answers_before_the_peers_and_only_for_the_block_asked() {
+        use crate::el::statesource::{AccountValues, VERIFY_SWARM_STATE};
+        // Head 100 (hash [4; 32], root [2; 32]); no peers at all.
+        let reader = offline_reader(Some(now_unix())).await;
+        reader.activity.lock().unwrap().install(vec![record(99, [5; 32], [0; 32], [6; 32]), record(100, [4; 32], [5; 32], [2; 32])], 100);
+        reader.anchor.set_finality_current(true);
+        let a = [0x77; 20];
+        // No source installed: the read goes to the peers, of which there are none.
+        assert!(reader.get_account(ReadAnchor::Head, a).await.is_err());
+        let values = AccountValues { exists: true, nonce: 3, balance: vec![1, 0], storage_root: [8; 32], code_hash: [9; 32] };
+        let source = Arc::new(OneRoot { root: [2; 32], values: values.clone(), asked: Default::default(), slot: vec![], code: vec![] });
+        reader.set_state_source(source.clone());
+        let got = reader.get_account(ReadAnchor::Head, a).await.expect("answered with no peer");
+        assert_eq!(source.asked.lock().unwrap().as_slice(), &[([2; 32], 100, a)], "asked for the anchor's own head");
+        assert_eq!((got.block_number, got.peer_state_root, got.block_hash), (100, [2; 32], Some([4; 32])));
+        assert_eq!((got.exists, got.nonce, got.balance.clone(), got.storage_root, got.code_hash), (true, 3, vec![1, 0], [8; 32], [9; 32]));
+        assert_eq!(got.verify_method, Some(VERIFY_SWARM_STATE));
+        assert!(got.beacon_chain_verified && got.peer_proof_valid && !got.finalized && got.fail_reason.is_none());
+        // A source that cannot say (another root than it holds) sends the read to the
+        // peers: no answer from an older block.
+        let stale = Arc::new(OneRoot { root: [6; 32], values, asked: Default::default(), slot: vec![], code: vec![] });
+        let other = offline_reader(Some(now_unix())).await;
+        other.activity.lock().unwrap().install(vec![record(99, [5; 32], [0; 32], [6; 32]), record(100, [4; 32], [5; 32], [2; 32])], 100);
+        other.anchor.set_finality_current(true);
+        other.set_state_source(stale.clone());
+        assert!(other.get_account(ReadAnchor::Head, a).await.is_err());
+        assert_eq!(stale.asked.lock().unwrap().len(), 1);
+        // The pre-broadcast check's read (two seconds in all) does not ask it.
+        let before = source.asked.lock().unwrap().len();
+        let _ = reader.get_account_following(ReadAnchor::Head, a, 0, None, false).await;
+        assert_eq!(source.asked.lock().unwrap().len(), before, "the pre-broadcast read asked the source");
+        // An anchor that does not follow the network (restored, catching up): the
+        // source is not asked at all, whatever it holds.
+        reader.anchor.set_finality_current(false);
+        assert!(reader.get_account(ReadAnchor::Head, a).await.is_err());
+        assert_eq!(source.asked.lock().unwrap().len(), 1, "asked for a head the anchor does not vouch for as current");
+        // The finalized block: asked for under its own root, and labelled finalized.
+        reader.anchor.set_finality_current(true);
+        if let Some(fin) = reader.anchor.finalized_execution() {
+            let at_fin = Arc::new(OneRoot { root: fin.state_root, values: source.values.clone(), asked: Default::default(), slot: vec![], code: vec![] });
+            let third = offline_reader(Some(now_unix())).await;
+            third.anchor.set_finality_current(true);
+            third.set_state_source(at_fin.clone());
+            let fin3 = third.anchor.finalized_execution().expect("the offline reader has a finalized block");
+            assert_eq!(fin3.state_root, fin.state_root);
+            let got = third.get_account(ReadAnchor::Finalized, a).await.expect("answered at the finalized block");
+            assert_eq!(at_fin.asked.lock().unwrap().as_slice(), &[(fin.state_root, fin.block_number, a)]);
+            assert!(got.finalized && got.bls_verified);
+            assert_eq!((got.block_number, got.block_hash, got.verify_method), (fin.block_number, Some(fin.block_hash), Some(VERIFY_SWARM_STATE)));
+        } else {
+            panic!("the offline reader has no finalized block: the finalized case is not tested");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_state_source_answers_slots_and_code_for_the_anchors_block_and_code_only_by_its_hash() {
+        use crate::el::statesource::{AccountValues, VERIFY_SWARM_STATE};
+        let code = vec![0x60, 0x01, 0x60, 0x02];
+        let a = [0x77; 20];
+        let position = [0x05; 32];
+        let values = AccountValues { exists: true, nonce: 3, balance: vec![1], storage_root: [8; 32], code_hash: keccak256(&code) };
+        // Head 100 (hash [4; 32], root [2; 32]); no peers at all.
+        let with = |source: Arc<OneRoot>| async move {
+            let reader = offline_reader(Some(now_unix())).await;
+            reader.activity.lock().unwrap().install(vec![record(99, [5; 32], [0; 32], [6; 32]), record(100, [4; 32], [5; 32], [2; 32])], 100);
+            reader.anchor.set_finality_current(true);
+            reader.set_state_source(source);
+            reader
+        };
+        // A value with leading zeros, as no honest source hands it over: trimmed.
+        let source = Arc::new(OneRoot { root: [2; 32], values: values.clone(), asked: Default::default(), slot: vec![0, 0, 7, 9], code: code.clone() });
+        let reader = with(source.clone()).await;
+        let got = reader.get_storage_at(ReadAnchor::Head, a, position).await.expect("answered with no peer");
+        assert_eq!(source.asked.lock().unwrap().as_slice(), &[([2; 32], 100, a)], "asked for the anchor's own head");
+        assert_eq!((got.found, got.value.clone(), got.storage_root), (true, vec![7, 9], [8; 32]));
+        assert_eq!((got.storage_key, got.slot_key_hash), (position, keccak256(&position)));
+        assert_eq!((got.block_number, got.peer_state_root, got.verify_method), (100, [2; 32], Some(VERIFY_SWARM_STATE)));
+        assert!(got.storage_proof_valid && got.beacon_chain_verified && !got.finalized && got.fail_reason.is_none());
+        // The code: the account from the source, then its code, taken because it hashes
+        // to the account's code hash.
+        let got = reader.get_code(ReadAnchor::Head, a).await.expect("answered with no peer");
+        assert_eq!((got.code.clone(), got.code_hash, got.verify_method), (code.clone(), keccak256(&code), Some(VERIFY_SWARM_STATE)));
+        // An empty slot: not found, the same verdict.
+        let empty = Arc::new(OneRoot { root: [2; 32], values: values.clone(), asked: Default::default(), slot: vec![], code: vec![0xfe] });
+        let reader = with(empty.clone()).await;
+        let got = reader.get_storage_at(ReadAnchor::Head, a, position).await.expect("answered");
+        assert!(!got.found && got.value.is_empty() && got.verify_method == Some(VERIFY_SWARM_STATE));
+        // Bytes that are not the account's code are not the answer, whoever hands them
+        // over: the peers are asked, of which there are none.
+        assert!(reader.get_code(ReadAnchor::Head, a).await.is_err());
+        // A source that cannot say sends the slot to the peers as well.
+        let silent = Arc::new(OneRoot { root: [6; 32], values, asked: Default::default(), slot: vec![1], code });
+        let reader = with(silent.clone()).await;
+        assert!(reader.get_storage_at(ReadAnchor::Head, a, position).await.is_err());
+        assert_eq!(silent.asked.lock().unwrap().len(), 1);
+        // An EVM run gets the source only for the anchor's own block and root.
+        assert!(reader.evm_state(&[2; 32], 100, false).is_some());
+        assert!(reader.evm_state(&[6; 32], 99, false).is_none(), "a run at an older block");
+        assert!(reader.evm_state(&[9; 32], 100, false).is_none(), "a root the anchor does not name for its head");
+        // And an anchor that does not follow the network asks no source for a slot.
+        reader.anchor.set_finality_current(false);
+        assert!(reader.get_storage_at(ReadAnchor::Head, a, position).await.is_err());
+        assert_eq!(silent.asked.lock().unwrap().len(), 1);
+        assert!(reader.evm_state(&[2; 32], 100, false).is_none(), "an EVM run under an anchor that does not follow the network");
+    }
+
+    /// A block source that hands over these bytes for every block, and counts its asks.
+    struct FixedBlocks {
+        body: Option<Vec<u8>>,
+        receipts: Option<Vec<u8>>,
+        asked: std::sync::Mutex<Vec<(&'static str, u64, [u8; 32])>>,
+    }
+
+    impl crate::el::blocksource::BlockSource for FixedBlocks {
+        fn body(&self, number: u64, hash: [u8; 32]) -> crate::el::blocksource::Answer {
+            self.asked.lock().unwrap().push(("body", number, hash));
+            let answer = self.body.clone();
+            Box::pin(async move { answer.map(Arc::new) })
+        }
+
+        fn receipts(&self, number: u64, hash: [u8; 32]) -> crate::el::blocksource::Answer {
+            self.asked.lock().unwrap().push(("receipts", number, hash));
+            let answer = self.receipts.clone();
+            Box::pin(async move { answer.map(Arc::new) })
+        }
+    }
+
+    #[test]
+    fn a_transaction_sources_candidate_holds_only_if_the_block_has_that_hash_at_that_position() {
+        // Candidates above the finalized block are not looked at; the rest newest
+        // first, each once, a few.
+        let named = vec![(90, 1), (120, 0), (100, 2), (90, 1), (80, 0), (70, 0), (60, 0)];
+        assert_eq!(sourced_candidates(named, 100), vec![(100, 2), (90, 1), (80, 0), (70, 0)]);
+        assert!(sourced_candidates(vec![(5, 0)], 4).is_empty());
+
+        // When the source is asked: never for an own broadcast the finalized block
+        // has not passed, and not before the time the last try set.
+        let now = std::time::Instant::now();
+        assert!(tx_source_due(None, 100, None, now));
+        assert!(!tx_source_due(Some(100), 100, None, now) && !tx_source_due(Some(7), 0, None, now));
+        assert!(tx_source_due(Some(99), 100, None, now));
+        assert!(!tx_source_due(None, 100, Some(now + TX_SOURCE_RETRY), now));
+        assert!(tx_source_due(None, 100, Some(now), now + TX_SOURCE_RETRY));
+
+        let txs: Vec<Vec<u8>> = vec![vec![0x01, 0xaa], vec![0x02, 0xbb], vec![0x02, 0xcc]];
+        let mut raw = crate::el::eth::messages::RawList::new();
+        for tx in &txs {
+            raw.push(tx);
+        }
+        let block = VerifiedBlock {
+            hash: [7; 32],
+            header: BlockHeader { number: 90, ..Default::default() },
+            tx_hashes: txs.iter().map(|t| keccak256(t)).collect(),
+            full_transactions: None,
+            raw_transactions: raw,
+            withdrawals: None,
+            ommers: crate::el::eth::messages::RawList::new(),
+        };
+        let want = keccak256(&txs[1]);
+        let loc = located_at(&block, 1, &want).expect("the transaction at that position");
+        assert_eq!((loc.header.number, loc.block_hash, loc.index, loc.raw_tx.clone(), loc.tx_count), (90, [7; 32], 1, txs[1].clone(), 3));
+        // The hash is in the block, but not where the candidate says; and past its end.
+        assert!(located_at(&block, 2, &want).is_none());
+        assert!(located_at(&block, 3, &want).is_none());
+        assert!(located_at(&block, 0, &[9; 32]).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_block_sources_body_and_receipts_are_taken_only_if_they_verify_against_the_header() {
+        use crate::el::eth::messages::{decode_block_bodies, decode_receipts69};
+        // A body of three one-byte "transactions" and no ommers, and three eth/69
+        // receipts, as a peer's response carries one block's.
+        let body_item = vec![0xc5, 0xc3, 0x01, 0x01, 0x01, 0xc0];
+        let receipts_item = vec![0xcf, 0xc4, 0x80, 0x01, 0x01, 0xc0, 0xc4, 0x80, 0x01, 0x02, 0xc0, 0xc4, 0x80, 0x01, 0x03, 0xc0];
+        // The header the reader verified: its roots are those of exactly these.
+        let body = decode_block_bodies(&one_item_response(&body_item), 1).unwrap().1.remove(0);
+        let receipts = decode_receipts69(&one_item_response(&receipts_item), 1).unwrap().1.remove(0);
+        let header = BlockHeader {
+            number: 7,
+            gas_used: 3 * MIN_GAS_PER_TX,
+            transactions_root: triehash::ordered_trie_root(body.transactions.iter()),
+            ommers_hash: body.ommers_hash,
+            receipts_root: triehash::ordered_trie_root(receipts.canonical(3).unwrap().iter()),
+            ..Default::default()
+        };
+        verify_body_transactions(&header, &body).expect("the fixture's own body");
+        let hash = [9; 32];
+        let with = |body: Option<Vec<u8>>, receipts: Option<Vec<u8>>| async move {
+            let reader = offline_reader(Some(now_unix())).await;
+            let source = Arc::new(FixedBlocks { body, receipts, asked: Default::default() });
+            reader.set_block_source(source.clone());
+            (reader, source)
+        };
+        // No source: nothing.
+        let bare = offline_reader(Some(now_unix())).await;
+        assert!(bare.sourced_body(SourceTurn::First, &header, hash).await.is_none());
+        // What verifies is taken, asked for by the block's number and hash.
+        let (reader, source) = with(Some(body_item.clone()), Some(receipts_item.clone())).await;
+        let got = reader.sourced_body(SourceTurn::First, &header, hash).await.expect("the body verifies");
+        assert_eq!(got.transactions.len(), 3);
+        let got = reader.sourced_receipts(SourceTurn::First, &header, hash, 3).await.expect("the receipts verify");
+        assert_eq!(got.len(), 3);
+        assert_eq!(source.asked.lock().unwrap().as_slice(), &[("body", 7, hash), ("receipts", 7, hash)]);
+        // The same bytes for a block with other roots are not that block's.
+        let other = BlockHeader { transactions_root: [1; 32], receipts_root: [2; 32], ..header.clone() };
+        assert!(reader.sourced_body(SourceTurn::First, &other, hash).await.is_none());
+        assert!(reader.sourced_receipts(SourceTurn::First, &other, hash, 3).await.is_none());
+        // Another count than the verified body's, before anything is expanded.
+        assert!(reader.sourced_receipts(SourceTurn::First, &header, hash, 2).await.is_none());
+        // Bytes that are no body and no receipt list; and a source with nothing.
+        let (reader, _) = with(Some(vec![0x01, 0x02]), Some(vec![0xff])).await;
+        assert!(reader.sourced_body(SourceTurn::First, &header, hash).await.is_none());
+        assert!(reader.sourced_receipts(SourceTurn::First, &header, hash, 3).await.is_none());
+        let (reader, _) = with(None, None).await;
+        assert!(reader.sourced_body(SourceTurn::First, &header, hash).await.is_none());
+        assert!(reader.sourced_receipts(SourceTurn::First, &header, hash, 3).await.is_none());
+    }
+
     #[tokio::test]
     async fn a_watched_account_proven_once_is_answered_from_bals_without_a_proof() {
         use crate::el::snap::messages::BalAccountChange;
@@ -20162,7 +21195,7 @@ mod pre_broadcast_tests {
         assert_eq!(lagging.verify_method, Some(VERIFY_BLOCK_ACCESS_LIST));
         assert!(reader.followed_account(a, 0, None).is_none());
         assert!(reader.followed_account(a, 2, Some(100)).is_none());
-        let pinned = reader.get_account_following(ReadAnchor::Head, a, 2, Some(100)).await;
+        let pinned = reader.get_account_following(ReadAnchor::Head, a, 2, Some(100), true).await;
         assert!(pinned.is_err() || pinned.unwrap().verify_method != Some(VERIFY_BLOCK_ACCESS_LIST));
         // Only the lagging answer was served (and counted); the pinned read was not.
         assert_eq!(reader.activity_bal_stats.lock().unwrap().answered, 1);

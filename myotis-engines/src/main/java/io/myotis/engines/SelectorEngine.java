@@ -390,4 +390,11 @@ public final class SelectorEngine implements MyotisEngine {
     public String setAddressHistoryConfigJson(String configJson) {
         return resolve().setAddressHistoryConfigJson(configJson);
     }
+
+    /** The Swarm settings: to the engine this selector serves chains with now, as the
+     *  address history's are, so a Java or Go choice gets that engine's refusal. */
+    @Override
+    public String setSwarmSettingsJson(String settingsJson) {
+        return resolve().setSwarmSettingsJson(settingsJson);
+    }
 }

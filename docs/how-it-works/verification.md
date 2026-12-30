@@ -239,6 +239,27 @@ tied to the beacon chain. The decision logic lives in `rust/myotis-net/src/el/ve
   up to a block the beacon chain attested, whose state root is the one reported. See
   [address-activity.md](address-activity.md#answering-from-block-access-lists).
 
+- **`swarmState`** (Rust engine, account and storage reads, only where reading state
+  from Swarm is on: on mainnet by default, in an engine built with the Swarm reader; a
+  host turns it off with the engine's Swarm settings, the daemon's `-PswarmSettings` or
+  `myotis-rpcd --swarm-settings`, `{}` for the peers alone) — no proof
+  was fetched from a peer. The engine read the account's records from the state dataset
+  on Swarm (state1) and rebuilt the state root from them; the answer is given only when
+  that root is the one the beacon chain attested for the block the read is anchored at.
+  A storage slot is then proved against the storage root of the account so proved. The
+  engine picks the block as for any other read, so `latest` is the same block whoever
+  answers, and when Swarm does not have the block or does not answer within two seconds,
+  the peers are asked for it as before. The dataset's publisher and its catalog only say
+  where to look. Code is content-addressed whoever serves it: after an account answered
+  from Swarm its code is asked of Swarm too, with two seconds of its own, and the bytes
+  are the answer only if they hash to that account's code hash. Every EVM run at that
+  block (`eth_call`, `eth_estimateGas`, access lists, `debug_traceCall`,
+  `eth_simulateV1`, ENS resolution) reads its accounts, slots and code the same way,
+  Swarm first and each value proved as above. Swarm is dropped for the rest of a run by
+  the first single read it cannot answer, by a batch of reads of which it answers none,
+  or after four seconds of waiting for it in all; the peers then serve the rest, under
+  the same root. See [swarm-client-part3.md](../ideas/swarm-client-part3.md).
+
 When none of these works, the result carries a `failReason` instead (`beaconNotSynced`,
 `peerProofInvalid`, `peerBlockBehindFinalized`, `peerBlockAheadOfAnchor`,
 `headerChainGapTooLarge`, `headerChainInvalid`, …) and nothing is served as verified.

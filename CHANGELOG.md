@@ -29,6 +29,50 @@ its trust anchors and release checks.
   peer. A file above 1 MiB is now searched page by page for the one address
   asked for, with one page in memory at a time (#1016).
 
+### Added
+
+- **Ethereum mainnet is read from Swarm first**, on desktop and Android and in the
+  Android and desktop engine library, the daemon, and `myotis-rpcd` built with
+  `--features swarm` (Rust engine). Account state, storage and code, light-client
+  updates, and block bodies and receipts are asked of the Swarm network before the
+  node's peers, through the embedded Swarm light node. Every answer is
+  checked on the device against a block the light client verified, as a peer's
+  answer is. Where Swarm lacks the data, is too slow or fails the check, the
+  peers are asked; while it does not deliver, it is left alone for 5 seconds,
+  then for longer and longer up to 5 minutes. On by default. Off: in the
+  apps, Settings → Expert mode → "Read from Swarm first";
+  `-PswarmSettings='{}'` for the daemon,
+  `myotis-rpcd --swarm-settings '{}'`, `setSwarmSettingsJson("{}")` for an
+  embedder. Nothing is read from Swarm while Tor routing is on. Not on iOS, in the
+  Node.js addon, or in the Java and Go engines (#976 to #979, #981, #984, #985,
+  #987, #990 to #992, #994 to #999, #1001, #1004 to #1006, #1008, #1010, #1011,
+  #1013, #1017 to #1019).
+- What that means for users: the node connects to Swarm peers from the user's IP,
+  on mobile data too, and what it asks for narrows down which accounts the user
+  looks at, as asking a peer does (`docs/how-it-works/privacy-and-tor.md`). Its
+  traffic is not in the data usage the apps show.
+- Older transactions are found by their hash, as far back as the index on Swarm
+  reaches (block 26,570,368 in the catalog shipped): it is asked when the scan of
+  the newest blocks did not find the hash. Before, `eth_getTransactionByHash` and
+  the receipt answered `null` for them. For a transaction older than the index,
+  `null` still means not found by this node.
+- A Swarm row on the Status screen (in Expert mode), and `swarm` in `myotis_status` and the
+  daemon's `status`: what is read from Swarm, whether the node is ready, its
+  peers, and the catalog of datasets in use.
+- For embedders (engine ABI 65): `MyotisEngine.setSwarmSettingsJson`,
+  `StatusSnapshot.swarm`, and `verifyMethod` `"swarmState"` on account and storage
+  reads answered from Swarm.
+
+### Changed
+
+- `latest` is the newest block Swarm holds while that is at most 60 seconds old,
+  the same block for every method (`eth_blockNumber` included), so it can be a
+  block or two behind the light client's head; it never goes back to an older
+  block. `"latestMaxAgeSeconds"` in the Swarm settings sets a shorter limit.
+- The embedded Swarm node asks its peers for the free allowance they grant a
+  light node. Before, a peer refused after a few chunks, which could slow
+  or fail reads of the address history too.
+
 ## [0.1.27] - 2026-12-30
 
 Update now: this release closes a way for a consensus peer to hold a node's head

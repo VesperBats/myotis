@@ -936,6 +936,7 @@ private class TuningFields(settings: Settings) {
     var nativeBls by mutableStateOf(settings.nativeBlsEnabled())
     var preferJava by mutableStateOf(settings.preferJavaEngine())
     var torRouting by mutableStateOf(settings.torEnabled())
+    var swarmFirst by mutableStateOf(settings.swarmFirst())
 }
 
 /**
@@ -1081,6 +1082,41 @@ private fun NodeTuning(
                         "takes over Tor fails — it never falls back to your IP. Takes effect " +
                         "immediately — the next read or send on a running Rust-engine network routes " +
                         "over Tor (no restart needed)."
+                },
+            )
+        }
+        // Reading from Swarm first: shown only where the engine can (controller.supportsSwarm).
+        // Not under Tor routing: the Swarm node does not route through Tor, so the engine
+        // reads nothing from Swarm then.
+        if (controller.supportsSwarm) {
+            SwitchRow(
+                label = "Read from Swarm first",
+                checked = f.swarmFirst && !f.preferJava,
+                enabled = !f.preferJava,
+                // The switch shows what was applied, not what was asked for.
+                onChange = { on ->
+                    f.swarmFirst = on
+                    settings.setSwarmFirst(on)
+                    controller.applySwarmSettings { inForce -> f.swarmFirst = inForce }
+                },
+            )
+            SettingsNote(
+                if (f.preferJava) {
+                    "Turn off “Prefer Java engine” first — the Swarm reader is built into the Rust engine only."
+                } else {
+                    "Off: everything is read from the node's peers. On (default, Ethereum mainnet): " +
+                        "account, storage and contract code, light-client updates, block bodies and " +
+                        "receipts, and the lookup of older transactions are asked of the Swarm network " +
+                        "first. Every answer from Swarm is checked on this device against a block the " +
+                        "light client verified, exactly as a peer's answer is; where Swarm lacks the " +
+                        "data, is too slow or fails the check, the peers are asked, and while Swarm does " +
+                        "not deliver it is left alone for longer and longer. With it on, the " +
+                        "latest block is the newest one Swarm holds while that is at most a minute old, " +
+                        "so it can be a block or two behind the peers' head. The engine runs a Swarm " +
+                        "node for this: it connects to Swarm peers from your IP, and what it asks for " +
+                        "narrows down which accounts and transactions you look at, as asking a peer " +
+                        "does. Nothing is read from Swarm while Tor routing is on. Takes effect " +
+                        "immediately; the Status tab's Swarm row shows whether the Swarm node is ready."
                 },
             )
         }
@@ -1608,6 +1644,10 @@ private fun StatusView(s: NodeSnapshot, hostSleeps: Boolean) {
         // is a note, not a fault.
         s.dnsDiscoveryWarning?.let {
             StatusRow("DNS discovery", "off — $it", help = StatusHelp.DNS_DISCOVERY)
+        }
+        // What is read from Swarm before the peers, and whether its node can be asked.
+        s.swarm?.let {
+            StatusRow("Swarm", it, help = StatusHelp.SWARM)
         }
         // Pseudo-sleep observability: how much the node has idle-slept, and when/why it
         // last woke. Foreground (opening the app) is excluded from the "last woke" reason,
@@ -2241,6 +2281,30 @@ private fun groupDigits(s: String): String {
     val digits = s.ifEmpty { "0" }
     if (digits.length <= 3 || !digits.all { it in '0'..'9' }) return digits
     return digits.reversed().chunked(3).joinToString(",").reversed()
+}
+
+/**
+ * The API's SwarmStatus as the Status "Swarm" row shows it: which data is read from
+ * Swarm before the chain's peers, and whether the Swarm node can be asked yet. The
+ * node's own peers are named "Swarm peers", to keep them apart from the chain's.
+ */
+fun swarmLabel(state: Boolean, lightClient: Boolean, blocks: Boolean, transactions: Boolean, node: String, peers: Int): String {
+    val on = listOfNotNull(
+        "state".takeIf { state },
+        "light client".takeIf { lightClient },
+        "blocks".takeIf { blocks },
+        "transactions".takeIf { transactions },
+    )
+    if (on.isEmpty()) return "off"
+    val count = if (peers == 1) "1 Swarm peer" else "$peers Swarm peers"
+    val nodeText = when (node) {
+        "ready" -> "node ready ($count)"
+        "starting" -> "node starting ($count); the chain's peers are asked meanwhile"
+        "tor" -> "not under Tor; the chain's peers are asked"
+        "off" -> "node not running; the chain's peers are asked"
+        else -> "node $node"
+    }
+    return on.joinToString(", ") + " first; " + nodeText
 }
 
 /** The API's NetworkMetering name as the Status "Connection" row shows it. */
@@ -3001,6 +3065,11 @@ private object StatusHelp {
     const val CONNECTION = "Whether the device's current network is metered (mobile data, a " +
         "hotspot) or unmetered (Wi-Fi, Ethernet), as the app told the engine; \"unknown\" " +
         "where the host cannot tell (desktop). For debugging."
+    const val SWARM = "Which data this node reads from the Swarm network before it asks its " +
+        "peers. Everything read from Swarm is checked on this device against a block the " +
+        "light client verified, exactly as a peer's answer is; where Swarm lacks the data, is " +
+        "too slow or fails the check, the peers are asked. While the Swarm node is off or still " +
+        "finding its own peers, every read goes to the peers."
     const val DNS_DISCOVERY = "EIP-1459 peer lists come from the DNS resolver this device is " +
         "configured with — only that one, never a public resolver, so DNS-over-TLS, a VPN or " +
         "a local Tor port stay in force. A resolver that answers no TXT record (a filter, a " +

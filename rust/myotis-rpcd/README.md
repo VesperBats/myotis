@@ -18,7 +18,7 @@ There is no proxy mode.
 ## Build
 
 ```bash
-cargo build -p myotis-rpcd --release   # ../target/release/myotis-rpcd
+cargo build -p myotis-rpcd --release --features swarm   # ../target/release/myotis-rpcd
 cargo test -p myotis-rpcd
 ```
 
@@ -26,6 +26,15 @@ It is an ordinary workspace member, so it inherits the workspace release profile
 — including `panic = "abort"`, the engine's own contract (the engine is
 panic-free by construction; a panic in the daemon ends the process, and the
 data dir resumes on restart).
+
+The `swarm` feature links the embedded Swarm light node. With it, and on Ethereum
+mainnet only, the server asks the Swarm network before its peers for state, light-client
+updates, blocks and transaction lookups, by default, and checks every answer against a
+verified block ([docs/ideas/swarm-client-plan.md](../../docs/ideas/swarm-client-plan.md)).
+That is a second P2P network on the machine: outbound connections to a few dozen Swarm
+peers, no listener. `--swarm-settings '{}'` turns it off, and the node is then not started.
+Built without the feature, nothing is read from Swarm, and `--swarm-settings` with a dataset
+turned on stops the start.
 
 ## Run
 
@@ -40,6 +49,7 @@ myotis-rpcd [--network gnosis|mainnet|sepolia]     # default gnosis
             [--boot-enodes enode://…,…|@FILE]      # EL peers to dial at start
             [--discv4-port N] [--discv5-port N]    # P2P UDP ports (default 0 = OS-assigned)
             [--libp2p-port N] [--libp2p-quic-port N]  # light-client host TCP / QUIC-UDP ports
+            [--swarm-settings JSON]                # what is read from Swarm first; '{}': nothing
             [--accept-stale-anchor] [--ws-bound-periods N]
             [--log-calls FILE] [--access-log]
             [--ready-wait 90] [--workers 16]

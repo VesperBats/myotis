@@ -15,7 +15,8 @@ use myotis_consensus::ssz::{self, Root};
 use myotis_consensus::store::{BootstrapReject, LightClientProcessor, LightClientStore};
 use myotis_consensus::types::{
     BeaconBlockHeader, ExecutionPayloadHeader, HeaderExecution, LightClientBootstrap,
-    LightClientFinalityUpdate, LightClientHeader, LightClientUpdate, SyncAggregate, SyncCommittee,
+    LightClientFinalityUpdate, LightClientHeader, LightClientOptimisticUpdate, LightClientUpdate,
+    SyncAggregate, SyncCommittee,
     SYNC_COMMITTEE_SIZE,
 };
 use myotis_consensus::verify;
@@ -616,6 +617,134 @@ fn a_gloas_bootstrap_verifies_at_2945_and_2856() {
         p.verify_bootstrap(&forged),
         Err(BootstrapReject::ExecutionBranch)
     );
+}
+
+/// An optimistic update for `attested`, signed one slot later by the whole committee.
+fn optimistic(keys: &[SecretKey], attested: LightClientHeader) -> LightClientOptimisticUpdate {
+    let signature_slot = attested.beacon.slot + 1;
+    let version = schedule().version_for_signature_slot(signature_slot);
+    LightClientOptimisticUpdate { sync_aggregate: sign(keys, &attested, version), attested_header: attested, signature_slot }
+}
+
+#[test]
+fn an_optimistic_update_moves_the_optimistic_header_only_and_only_if_the_committee_signed_it() {
+    let keys = keys();
+    let mut p = processor(&keys);
+    let finalized = p.store.finalized_slot();
+
+    // Before the fork: a payload-shaped header.
+    assert!(p.process_optimistic_update(&optimistic(&keys, payload_header(G - 8, [0; 32]))));
+    assert_eq!(p.store.optimistic_slot(), G - 7);
+    // After it: the Gloas shape, its block hash at 2856.
+    let u = optimistic(&keys, gloas_header(G + 3, [0; 32], [0xab; 32]));
+    assert!(p.process_optimistic_update(&u));
+    assert_eq!(p.store.optimistic_slot(), G + 4);
+    assert_eq!(p.store.optimistic_header().unwrap().execution_block_hash(), [0xab; 32]);
+    assert_eq!(p.store.finalized_slot(), finalized, "the finalized header does not move");
+
+    // An older one verifies and moves nothing.
+    let older = optimistic(&keys, gloas_header(G + 1, [0; 32], [0xac; 32]));
+    assert!(p.process_optimistic_update(&older));
+    assert_eq!(p.store.optimistic_header().unwrap().execution_block_hash(), [0xab; 32]);
+
+    // So does an older header under a later signature slot: the slot is not signed.
+    let mut relabelled = optimistic(&keys, gloas_header(G + 2, [0; 32], [0xac; 32]));
+    relabelled.signature_slot = G + 8;
+    assert!(p.process_optimistic_update(&relabelled));
+    assert_eq!((p.store.optimistic_slot(), p.store.optimistic_header().unwrap().execution_block_hash()), (G + 4, [0xab; 32]));
+    // A header at or before the finalized slot is refused.
+    assert!(!p.process_optimistic_update(&optimistic(&keys, payload_header(finalized, [0; 32]))));
+
+    let fresh = || optimistic(&keys, gloas_header(G + 9, [0; 32], [0xad; 32]));
+    // Signed by other keys.
+    let mut forged = fresh();
+    forged.sync_aggregate = sign(&keys_from(7), &forged.attested_header, GLOAS);
+    assert!(!p.process_optimistic_update(&forged));
+    // Signed under the other fork's domain.
+    let mut other_fork = fresh();
+    other_fork.sync_aggregate = sign(&keys, &other_fork.attested_header, FULU);
+    assert!(!p.process_optimistic_update(&other_fork));
+    // Another header than the one signed.
+    let mut swapped = fresh();
+    swapped.attested_header = gloas_header(G + 9, [0; 32], [0xae; 32]);
+    assert!(!p.process_optimistic_update(&swapped));
+    // Fewer than two thirds.
+    let mut few = fresh();
+    for byte in &mut few.sync_aggregate.sync_committee_bits[..24] {
+        *byte = 0;
+    }
+    assert!(!p.process_optimistic_update(&few));
+    // Signed at the slot it attests.
+    let mut same_slot = fresh();
+    same_slot.signature_slot = same_slot.attested_header.beacon.slot;
+    assert!(!p.process_optimistic_update(&same_slot));
+    // A signature slot two periods on: no committee the store holds signs there.
+    let mut far = fresh();
+    far.signature_slot += 2 * 8192;
+    assert!(!p.process_optimistic_update(&far));
+    // The Gloas shape's proof at a pre-Gloas gindex: not this slot's.
+    assert!(!p.process_optimistic_update(&optimistic(&keys, upgraded_header(G + 9, [0xad; 32]))));
+    // The payload shape at a Gloas slot.
+    assert!(!p.process_optimistic_update(&optimistic(&keys, payload_header(G + 9, [0; 32]))));
+    assert_eq!(p.store.optimistic_slot(), G + 4, "none of them moved it");
+    assert!(p.process_optimistic_update(&fresh()));
+    assert_eq!(p.store.optimistic_slot(), G + 10);
+}
+
+#[test]
+fn a_gloas_optimistic_update_decodes_from_its_664_bytes() {
+    let keys = keys();
+    let u = optimistic(&keys, gloas_header(G + 3, [0x11; 32], [0xab; 32]));
+    let mut ssz = Vec::new();
+    ssz.extend_from_slice(&u.attested_header.beacon.encode());
+    ssz.extend_from_slice(&[0xab; 32]);
+    for node in &u.attested_header.execution_branch {
+        ssz.extend_from_slice(node);
+    }
+    ssz.extend_from_slice(&u.sync_aggregate.sync_committee_bits);
+    ssz.extend_from_slice(&u.sync_aggregate.sync_committee_signature);
+    ssz.extend_from_slice(&u.signature_slot.to_le_bytes());
+    assert_eq!(ssz.len(), LightClientOptimisticUpdate::GLOAS_SIZE);
+    let decoded = LightClientOptimisticUpdate::decode_for(LcFork::Gloas, &ssz).unwrap();
+    assert_eq!(decoded.signature_slot, G + 4);
+    assert_eq!(decoded.attested_header.beacon.hash_tree_root(), u.attested_header.beacon.hash_tree_root());
+    let mut p = processor(&keys);
+    assert!(p.process_optimistic_update(&decoded));
+    // One byte short or long, and the pre-Gloas format's reading of the same bytes.
+    assert!(LightClientOptimisticUpdate::decode_gloas(&ssz[..ssz.len() - 1]).is_err());
+    assert!(LightClientOptimisticUpdate::decode_gloas(&[&ssz[..], &[0]].concat()).is_err());
+    assert!(LightClientOptimisticUpdate::decode(&ssz).is_err());
+    assert!(LightClientOptimisticUpdate::decode(&[]).is_err());
+}
+
+/// A real mainnet update as the head dataset holds it (the reader crate's fixture):
+/// the pre-Gloas layout, pinned by bytes this crate did not assemble.
+#[test]
+fn a_mainnet_optimistic_update_decodes_from_its_wire_bytes() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../swarm-datasets/reader/testdata/lc1/optimistic-mainnet-15805532.ssz");
+    let ssz = std::fs::read(path).expect("the fixture");
+    let u = LightClientOptimisticUpdate::decode_for(LcFork::PreGloas, &ssz).expect("decodes");
+    assert_eq!((u.signature_slot, u.attested_header.beacon.slot), (15_805_532, 15_805_531));
+    let HeaderExecution::Payload(payload) = &u.attested_header.execution else { panic!("a payload-shaped header") };
+    assert_eq!(payload.block_number, 26_565_361);
+    assert!(u.sync_aggregate.count_participants() * 3 >= SYNC_COMMITTEE_SIZE * 2);
+    assert!(LightClientOptimisticUpdate::decode_gloas(&ssz).is_err());
+}
+
+/// What an optimistic update did is told by the slots attested, whatever signature slot
+/// came with the header held before.
+#[test]
+fn an_optimistic_update_that_moves_the_head_is_told_as_one_after_a_raised_signature_slot() {
+    use myotis_consensus::store::FinalityOutcome;
+    let keys = keys();
+    let mut p = processor(&keys);
+    let mut ahead = electra_finality(&keys, 256, G - 8);
+    ahead.signature_slot = G - 1;
+    assert!(p.process_finality_update(&ahead));
+    let next = optimistic(&keys, payload_header(G - 7, [0; 32]));
+    assert_eq!(p.apply_optimistic_update(&next), FinalityOutcome::Advanced);
+    assert_eq!(p.store.optimistic_header().unwrap().beacon.slot, G - 7);
+    assert_eq!(p.apply_optimistic_update(&next), FinalityOutcome::Stale);
 }
 
 /// An update's signature slot is not covered by its signature. A genuine older update

@@ -88,6 +88,9 @@ class DesktopNodeController(
 
     private val log = org.slf4j.LoggerFactory.getLogger(DesktopNodeController::class.java)
 
+    /** The engine's Swarm settings with every dataset on (`MyotisEngine.setSwarmSettingsJson`). */
+    private val SWARM_FIRST_JSON = """{"state":true,"lightClient":true,"blocks":true,"transactions":true}"""
+
     // Per-network boot stamp driving the UI uptime: stamped when a boot BEGINS (any engine,
     // Java or Rust) — uptime counts from the start request (Status button / app-launch
     // auto-start), not from when the blocking start() finished — and cleared on drop
@@ -325,7 +328,17 @@ class DesktopNodeController(
                     + " without the flag", if (settings.preferJavaEngine()) "java" else "auto")
             return
         }
-        Engines.select(if (settings.preferJavaEngine()) "java" else "auto")
+        // The Swarm settings are the engine's, and a running network keeps its engine:
+        // before the choice turns to Java, the engine that serves now is told to read
+        // nothing from Swarm (the row is disabled while Java is preferred, so the user
+        // could not stop it). The stored preference is kept, and after a turn back it
+        // is pushed again. All under the lock of the pushes, so that none of them
+        // lands on the Rust engine after the all-off.
+        synchronized(swarmApplyLock) {
+            if (settings.preferJavaEngine() && Engines.choice() != "java") pushSwarm("{}")
+            Engines.select(if (settings.preferJavaEngine()) "java" else "auto")
+            applySwarmSettings()
+        }
     }
 
     override fun applyLogIndex(network: String) {
@@ -497,6 +510,62 @@ class DesktopNodeController(
         if (applied.origins().size != asked.origins().size) {
             log.warn("[desktop] web page access: not every allowed site is an origin — asked {}, applying {}",
                 asked.origins(), applied.origins())
+        }
+    }
+
+    /** Whether the engine took the Swarm settings at the last push: see [applySwarmSettings]. */
+    @Volatile private var swarmSupported = false
+
+    override val supportsSwarm: Boolean get() = swarmSupported
+
+    /** One push at a time: the launch, a flip of the switch and a change of the engine
+     *  choice may each push, and an older value must not land last. */
+    private val swarmApplyLock = Any()
+
+    /** The engine's answer to `json`, or null when it could not be asked at all (no engine
+     *  for this launch's choice, a native library that does not load). */
+    private fun pushSwarm(json: String): String? = try {
+        engine.setSwarmSettingsJson(json)?.trim()
+    } catch (e: RuntimeException) {
+        log.warn("[desktop] the Swarm settings could not be pushed: {}", e.toString())
+        null
+    } catch (e: LinkageError) {
+        log.warn("[desktop] the Swarm settings could not be pushed: {}", e.toString())
+        null
+    }
+
+    override fun applySwarmSettings(applied: (Boolean) -> Unit) {
+        // Push the persisted "read from Swarm first" preference to the engine
+        // (docs/ideas/swarm-client-part7.md). Engine-wide and live: the readers ask the
+        // settings at every read. What is wanted is pushed as it is, never all-off
+        // first: in the engine all-off stops the Swarm node a running chain reads through.
+        synchronized(swarmApplyLock) {
+            // Not while the choice is the Java or the Go engine (the Settings toggle, or
+            // a `-Dmyotis.engine` launch): they refuse every dataset turned on, and their refusal
+            // says nothing about what the user chose. The stored preference stays for
+            // the turn back, or for a launch without the flag; the row keeps what the
+            // Rust engine answered last in this run.
+            if (Engines.choice() == "java" || Engines.choice() == "go") {
+                applied(settings.swarmFirst())
+                return
+            }
+            val on = settings.swarmFirst()
+            val answer = pushSwarm(if (on) SWARM_FIRST_JSON else "{}")
+            if (answer == "{}") {
+                swarmSupported = true
+                if (on) log.info("[desktop] reading from Swarm first is on")
+                applied(on)
+                return
+            }
+            // Refused by the Rust engine: a build without the Swarm reader, which cannot
+            // be switched on. The row is not shown. The stored preference is on unless the
+            // user turned it off, so it stays: a build that has the reader reads from
+            // Swarm again.
+            swarmSupported = false
+            if (on && answer != null) {
+                log.info("[desktop] this engine reads nothing from Swarm: {}", answer)
+            }
+            applied(false)
         }
     }
 
@@ -968,6 +1037,7 @@ class DesktopNodeController(
             networkMetering = s.networkMetering().name,
             checkpointAlarm = s.checkpointAlarm(),
             dnsDiscoveryWarning = s.dnsDiscoveryWarning(),
+            swarm = s.swarm()?.let { io.myotis.ui.swarmLabel(it.state(), it.lightClient(), it.blocks(), it.transactions(), it.node(), it.peers()) },
         )
     }
 
@@ -1087,6 +1157,9 @@ class DesktopSettings(
     // Tor verified-read routing (docs/how-it-works/privacy-and-tor.md) — experimental, Rust-engine-only,
     // off by default. Persists independently; applyTorMode() pushes it to the Rust engine.
     private var torRouting = false
+    // Read from Swarm first (docs/ideas/swarm-client-part9.md): on by default. Persists
+    // independently; applySwarmSettings() pushes it to the engine.
+    private var swarmFirst = true
     // Expert mode (Logs/Index tabs, full Status rows, advanced settings); off by default.
     private var expert = false
     // Web page access (#502): default Specific sites with none allowed — every web page
@@ -1234,6 +1307,8 @@ class DesktopSettings(
     override fun setPreferJavaEngine(v: Boolean) = mutate { preferJava = v }
     override fun torEnabled(): Boolean = synchronized(this) { torRouting }
     override fun setTorEnabled(v: Boolean) = mutate { torRouting = v }
+    override fun swarmFirst(): Boolean = synchronized(this) { swarmFirst }
+    override fun setSwarmFirst(v: Boolean) = mutate { swarmFirst = v }
     override fun supportsWebAccess(): Boolean = true   // persisted here, pushed by the controller
     override fun webAccessMode(): WebAccessMode = synchronized(this) { webAccess }
     override fun setWebAccessMode(mode: WebAccessMode) = mutate { webAccess = mode }
@@ -1279,6 +1354,7 @@ class DesktopSettings(
         p.getProperty(K_NATIVE_BLS)?.toBooleanStrictOrNull()?.let { nativeBls = it }
         p.getProperty(K_PREFER_JAVA)?.toBooleanStrictOrNull()?.let { preferJava = it }
         p.getProperty(K_TOR)?.toBooleanStrictOrNull()?.let { torRouting = it }
+        p.getProperty(K_SWARM_FIRST)?.toBooleanStrictOrNull()?.let { swarmFirst = it }
         p.getProperty(K_EXPERT)?.toBooleanStrictOrNull()?.let { expert = it }
         p.getProperty(K_APP_NAP)?.toBooleanStrictOrNull()?.let { allowNap = it }
         // An unknown mode name (a hand edit, a newer version's value) keeps the safe default.
@@ -1390,6 +1466,7 @@ class DesktopSettings(
         p.setProperty(K_NATIVE_BLS, nativeBls.toString())
         p.setProperty(K_PREFER_JAVA, preferJava.toString())
         p.setProperty(K_TOR, torRouting.toString())
+        p.setProperty(K_SWARM_FIRST, swarmFirst.toString())
         p.setProperty(K_EXPERT, expert.toString())
         p.setProperty(K_APP_NAP, allowNap.toString())
         p.setProperty(K_WEB_ACCESS, webAccess.name)
@@ -1442,6 +1519,7 @@ class DesktopSettings(
         // now (its true meant "auto", which is the default — nothing to migrate).
         const val K_PREFER_JAVA = "engine.preferJava"
         const val K_TOR = "torRouting"
+        const val K_SWARM_FIRST = "swarm.first"
         const val K_EXPERT = "expertMode"
         const val K_APP_NAP = "appNap.allow"
         const val K_WEB_ACCESS = "webAccess.mode"

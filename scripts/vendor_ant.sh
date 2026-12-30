@@ -11,8 +11,8 @@
 # is ant's own change between the two commits, reviewed like code (rust/vendor/ant/VENDORED.md).
 # Two things are not upstream's: the workspace manifest's `members` list names the vendored
 # crates instead of all of ant's, and the patch series in rust/vendor/ant-patches
-# (NNNN-<name>.patch, applied in order after the copy, each sent upstream as a PR and named
-# in VENDORED.md; owner's decision, 2026-11-24). A patch goes when upstream merges its PR:
+# (NNNN-<name>.patch, applied in order after the copy and named in VENDORED.md; owner's
+# decisions, 2026-11-24 and 2026-12-30). A patch goes when upstream has the change:
 # at the next update it no longer applies, and the script stops until it is deleted.
 set -euo pipefail
 

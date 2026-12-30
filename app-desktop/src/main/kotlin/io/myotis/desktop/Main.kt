@@ -174,6 +174,9 @@ fun main() {
         torProp != null -> io.myotis.engines.rust.Tor.select(torProp.toBoolean())
         else -> controller.applyTorMode()
     }
+    // And what is read from Swarm first (engine-wide, live), before any network starts.
+    // Never a reason not to start: a push that cannot be made is logged, and the row hidden.
+    controller.applySwarmSettings()
     val history = DesktopQueryHistory(dataDir.resolve("query-history.tsv"))
     settings.enabledNetworks().forEach(controller::startNetwork)
 

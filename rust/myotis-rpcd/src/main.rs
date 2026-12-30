@@ -64,6 +64,13 @@ struct Args {
     /// A refused config stops the start. Needs an engine built with its `swarm` feature.
     #[arg(long, value_name = "FILE")]
     address_history_config: Option<PathBuf>,
+    /// Which datasets the engine reads from Swarm before the peers, as the engine takes
+    /// them: {"state":true,"lightClient":true,"blocks":true,"transactions":true}, each
+    /// false when left out ({} : the peers alone). Without this flag all are on in an
+    /// engine built with its `swarm` feature; any other refuses a dataset turned on. A
+    /// refused value stops the start.
+    #[arg(long, value_name = "JSON")]
+    swarm_settings: Option<String>,
     /// Seconds a read is held waiting for a verified head and a serving peer
     /// before the engine is asked anyway (the JVM host's wake cap).
     #[arg(long, default_value_t = 90, value_name = "SECS")]
@@ -229,6 +236,13 @@ fn run(args: Args) -> Result<(), String> {
             "engine ABI {abi}, built against {}",
             myotis_engine::ABI_VERSION
         ));
+    }
+    if let Some(settings) = &args.swarm_settings {
+        let answer = ffi::set_swarm_settings_json(settings.clone());
+        if answer.trim() != "{}" {
+            return Err(format!("--swarm-settings: the settings were refused: {answer}"));
+        }
+        eprintln!("Swarm: datasets read before the peers: {settings}");
     }
     let mut history_settings = None;
     if let Some(p) = &args.address_history_config {

@@ -1457,6 +1457,18 @@ pub unsafe extern "C" fn myotis_set_address_history_config_json(
     into_c(crate::host::set_address_history_config_json(&read_string(config_json).unwrap_or_default()))
 }
 
+/// Which datasets the engine reads from Swarm first (see ffi::set_swarm_settings_json).
+/// Returned string must be freed with `myotis_string_free`.
+///
+/// # Safety
+/// `settings_json` must be null or a valid null-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn myotis_set_swarm_settings_json(
+    settings_json: *const std::os::raw::c_char,
+) -> *mut std::os::raw::c_char {
+    into_c(crate::host::set_swarm_settings_json(&read_string(settings_json).unwrap_or_default()))
+}
+
 /// Read-fetch shadow-cache counters JSON (see ffi::read_stats_json).
 /// Returned string must be freed with `myotis_string_free`.
 ///

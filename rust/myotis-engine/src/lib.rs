@@ -17,6 +17,20 @@
 // napi-rs Node binding in `myotis-node` calls these by Rust path — linking the
 // rlib does not reliably resolve `extern "C"` imports of no_mangle symbols).
 mod addrhist;
+#[cfg(feature = "swarm")]
+mod swarmfetch;
+#[cfg(feature = "swarm")]
+mod swarmcatalog;
+mod swarmnode;
+mod swarmsettings;
+#[cfg(feature = "swarm")]
+mod swarmstate;
+#[cfg(feature = "swarm")]
+mod swarmblocks;
+#[cfg(feature = "swarm")]
+mod swarmlc;
+#[cfg(feature = "swarm")]
+mod swarmtx;
 pub mod capi;
 pub mod catalog;
 mod eljson;
@@ -468,7 +482,25 @@ uniffi::setup_scaffolding!();
 ///      so a host that implements the port is never paired with an engine that
 ///      ignores it. `RustChainHandle` reads the key; the JVM desktop/daemon,
 ///      Android, iOS and the Node addon call the setter.
-pub const ABI_VERSION: i32 = 64;
+/// v65: `set_swarm_settings_json` (C ABI `myotis_set_swarm_settings_json`): which
+///      datasets the engine reads from Swarm before the peers, engine-wide and applied
+///      whole: `{"state", "lightClient", "blocks", "transactions"}`, each a boolean,
+///      `false` when left out; anything else is the permanent -32602, as is a dataset
+///      turned on in a build without the Swarm reader. It replaces the environment
+///      switches of the builds before it (`MYOTIS_SWARM_STATE`, `_LC`, `_BLOCKS`,
+///      `_TX`), which are no longer read. Until a host sets it all are on in a
+///      build with the Swarm reader (part 9), off in any other. An additive
+///      function, bumped so a host that sets it is never paired with an engine that
+///      lacks it. The Java and Go engines refuse it. `"latestMaxAgeSeconds"` (0 to 60,
+///      60 when left out; more is refused): with `state` on, `latest` is the newest
+///      block Swarm holds while its timestamp is no older than this, the same block
+///      for every method and for the status's `optimisticBlockNumber`, never an older
+///      one than was served before; 0: the light client's head always. The status JSON gained `swarm`:
+///      which datasets the chain reads from Swarm first and how the Swarm node is
+///      (`off`, `tor`, `starting`, `ready`, its peers), or null on a chain or in a build that
+///      reads nothing from Swarm. `RustChainHandle` reads the key into
+///      `StatusSnapshot.swarm`.
+pub const ABI_VERSION: i32 = 65;
 
 // Keep the workspace edge alive so `cargo build -p myotis-engine` type-checks the
 // consensus crate too.

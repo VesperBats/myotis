@@ -38,7 +38,11 @@ import java.util.List;
  *                              one proven at the finality {@code finalizedSlot} (unless that
  *                              head or finality moved on during the read), one matched to an
  *                              earlier root still in the window a slot below the head
- * @param verifyMethod          "stateRootMatch" / "headerChain" / null
+ * @param verifyMethod          "stateRootMatch" / "headerChain" / "swarmState" (Rust engine,
+ *                              only where state from Swarm is switched on: the account was
+ *                              rebuilt to the attested state root from the state dataset on
+ *                              Swarm and the slot proved against its storage root, with no
+ *                              peer's proof; docs/how-it-works/verification.md) / null
  * @param failReason            null when verified; otherwise a stable reason token
  * @param peerBlockNumber       block the account proof anchors to. Java engine (and
  *                              the Rust engine's Tor path): the serving peer's
@@ -59,7 +63,10 @@ import java.util.List;
  *                              against: the attested header's own slot, not the later
  *                              signature slot of the sync aggregate that attested it (#658);
  *                              0 if none. Read once the proof is in, so a head that moved on
- *                              during the read leaves {@code matchedBeaconSlot} below it. Like
+ *                              during the read leaves {@code matchedBeaconSlot} below it, and
+ *                              so does a read at a block below the head (the Rust engine
+ *                              with the Swarm state dataset on serves {@code latest} a slot
+ *                              or two below it): this slot stays the head's. Like
  *                              {@code finalizedSlot} it is the head the reads have RESOLVED:
  *                              from Gloas on, a newer head waits for its execution header, and
  *                              meanwhile this can trail {@code finalizedSlot}

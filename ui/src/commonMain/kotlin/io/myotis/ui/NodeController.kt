@@ -121,6 +121,28 @@ interface NodeController {
     fun applyTorMode() {}
 
     /**
+     * Push the persisted "read from Swarm first" preference ([Settings.swarmFirst]) to
+     * the engine (the API's `MyotisEngine.setSwarmSettingsJson`). Engine-wide and live:
+     * what is turned off is not read from the next read on. The desktop and Android
+     * actuals do it at start and on every flip of the switch; the default does nothing
+     * (iOS links no Swarm reader).
+     *
+     * Nothing is pushed while the Java engine is the choice, and the stored preference
+     * is kept, as it is when the Rust engine refuses it. [applied] is told whether the
+     * preference is in force after the push, so that the switch shows what was applied;
+     * on Android from another thread.
+     */
+    fun applySwarmSettings(applied: (Boolean) -> Unit = {}) {}
+
+    /**
+     * Whether this engine can read from Swarm at all (the Rust engine with its Swarm
+     * reader): the Settings row is shown only then, so a switch is never offered that
+     * the engine would refuse. While the Java engine is preferred the row is shown
+     * disabled, as the Tor row is.
+     */
+    val supportsSwarm: Boolean get() = false
+
+    /**
      * Push the persisted web-page access policy ([Settings.webAccessMode] +
      * [Settings.webAccessOrigins]) down to every running network's JSON-RPC listener
      * (#502). Live: the next request is judged by it, no restart. Hosts also apply it
@@ -341,7 +363,7 @@ data class AccountResult(
     val beaconChainVerified: Boolean,// peerStateRoot ties to a beacon-attested root
     val blsVerified: Boolean,        // the beacon match was BLS-signed
     val matchedBeaconSlot: Long,     // -1 when not matched
-    val verifyMethod: String?,       // "stateRootMatch" / "headerChain" / "blockAccessList" / null
+    val verifyMethod: String?,       // "stateRootMatch" / "headerChain" / "blockAccessList" / "swarmState" / null
     val failReason: String?,         // null when verified
     /** [blockNumber]'s own timestamp, unix seconds, when the engine PROVED it (the read
      *  ran against the beacon-attested block); -1 when none. The UI shows its age. */
@@ -517,6 +539,17 @@ interface Settings {
      */
     fun torEnabled(): Boolean = false
     fun setTorEnabled(v: Boolean) {}
+
+    /**
+     * "Read from Swarm first": the engine asks the Swarm network before its peers for
+     * the data it has there (state, light-client updates, blocks, transaction lookups),
+     * checks every answer as it checks a peer's, and asks the peers where Swarm lacks
+     * the data, is too slow or fails the check. On by default in the desktop and Android
+     * actuals, which persist it. Hosts that cannot support it keep the no-op
+     * getter/setter here; [NodeController.applySwarmSettings] pushes it down.
+     */
+    fun swarmFirst(): Boolean = false
+    fun setSwarmFirst(v: Boolean) {}
 
     /**
      * Web page access (#502): which browser origins may use the JSON-RPC listeners —
@@ -804,6 +837,11 @@ data class NodeSnapshot(
     // there is none) — the engine's text (the API's StatusSnapshot.dnsDiscoveryWarning).
     // Engine-wide, never a reason to stop: Status shows it as a note. null = none.
     val dnsDiscoveryWarning: String? = null,
+    // What this chain reads from Swarm before its peers and how the engine's Swarm node
+    // is, as the Status row shows it ([swarmLabel], from the API's StatusSnapshot.swarm).
+    // null = nothing can be read from Swarm here (another chain than mainnet, a build
+    // without the Swarm reader): no row.
+    val swarm: String? = null,
 )
 
 /** One network's data usage, as the hosts map it from the engine API's `DataUsage`. */

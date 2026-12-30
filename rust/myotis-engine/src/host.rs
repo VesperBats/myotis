@@ -241,7 +241,7 @@ pub fn set_tor_enabled(on: bool) -> bool {
         myotis_net::el::tor::set_enabled(on);
         if on {
             // The Swarm reader does not route through Tor: it stops at the switch.
-            crate::addrhist::tor_switched_on();
+            crate::swarmnode::stop();
         }
         true
     }
@@ -905,6 +905,17 @@ fn spin_up(handle: i64, from: SpinUpFrom) -> bool {
         if let Some(watch) = el_fork_id.and_then(|id| fork_watch_for(engine, handle, &config, id)) {
             reader.set_fork_watch(watch);
         }
+        // State and light-client updates from Swarm before the peers, where they
+        // are switched on (docs/ideas/swarm-client-part3.md, -part4.md): mainnet
+        // only, and on until a host sets otherwise (-part9.md).
+        #[cfg(feature = "swarm")]
+        crate::swarmstate::install(
+            reader,
+            engine.rt.handle(),
+            config.chain_id,
+            config.snapshot_path.as_deref().and_then(|p| p.parent()),
+            &config.lc_source,
+        );
         // Activate a portable log-index snapshot found on disk (the drop-in
         // path): its presence in the engine's own data dir is the opt-in —
         // the daemon has no settings surface at all, and hosts that do have
@@ -1090,13 +1101,23 @@ fn no_chain_running(engine: &EngineState) -> bool {
 }
 
 /// A running handle paused or stopped: if it was the last one, the Swarm reader's node stops
-/// too (`addrhist::chains_idle`). Its node has its own runtime, connections and timers, which
+/// too (`swarmnode::stop`). Its node has its own runtime, connections and timers, which
 /// the chain's teardown does not reach; left up, it would keep the radio awake on an
 /// idle-slept phone for a feature read once. The next history read (which needs a running
 /// handle) starts it again.
 fn reader_follows_chains(engine: &EngineState) {
     if no_chain_running(engine) {
-        crate::addrhist::chains_idle();
+        // No Swarm connection, ping or timer outlives the chains' networking; the next
+        // read starts a new node and pays its cold start (about 10 s to the first peer).
+        crate::swarmnode::stop();
+    }
+}
+
+/// [`reader_follows_chains`] for a node that finished starting after the last chain went.
+#[cfg(feature = "swarm")]
+pub(crate) fn stop_swarm_if_idle() {
+    if let Some(Some(engine)) = ENGINE.get() {
+        reader_follows_chains(engine);
     }
 }
 
@@ -1996,7 +2017,10 @@ pub fn get_storage_proof_json(
     // above the head's block, which no read ever matched (#658). Both move
     // up (a reorg aside), so the finality is sampled before the read and the
     // head after it: a read matched at either still lands between the two
-    // when one of them moves on meanwhile. The bracket is only as good as
+    // when one of them moves on meanwhile. The head is the light client's own,
+    // also while `latest` is served at a block below it (a state source that is
+    // behind): a header walk ends at that head, so a read a peer proved at its
+    // own head reports up to this slot. The bracket is only as good as
     // the order of the two: from Gloas on the anchor's head can trail its
     // finality while the head's header resolves (0 before any head has), and
     // a finalized read then sits above optimisticSlot. The block numbers
@@ -3458,6 +3482,14 @@ pub fn set_address_history_config_json(json: &str) -> String {
     crate::addrhist::set_config_json(json)
 }
 
+/// `set_swarm_settings_json`: which datasets the engine reads from Swarm before the
+/// peers (`swarmsettings`): `{"state", "lightClient", "blocks", "transactions"}`, each a
+/// boolean, `false` when left out. Engine-wide, applied whole or refused (-32602); a
+/// build without the Swarm reader refuses any dataset turned on.
+pub fn set_swarm_settings_json(json: &str) -> String {
+    crate::swarmsettings::set_json(json)
+}
+
 /// `nativeGetTransactionReceiptJson`: verified `eth_getTransactionReceipt` for a
 /// running handle. `tx_hash_hex` is the 0x-hex 32-byte tx hash. Returns the
 /// receipt JSON when the tx is found+verified in the scanned window, the literal
@@ -4321,6 +4353,10 @@ fn status_object(
             .map(serde_json::Value::from)
             .unwrap_or(serde_json::Value::Null),
     );
+    // Which datasets this chain reads from Swarm before the peers, and how the
+    // Swarm node is (`swarmsettings::status`); null on a chain or in a build that
+    // reads nothing from Swarm. Engine-wide settings, the chain's view of them.
+    obj.insert("swarm".into(), crate::swarmsettings::status(network));
     // Weak-subjectivity bound (periods) the engine enforces. While beaconState
     // is STALE_ANCHOR, currentPeriod is the refused anchor's period, so
     // targetPeriod - currentPeriod is the anchor age judged against this.
@@ -4450,7 +4486,7 @@ const NOT_STARTED_FALLBACK: &str = concat!(
     r#""finalizedBlockNumber":0,"executionBlockNumber":0,"elHunting":false,"#,
     r#""peerHeaderRequests":0,"peerHeaderRequestsServed":0,"#,
     r#""peerBodyRequests":0,"peerBodyRequestsServed":0,"upgradeAdvisory":null,"checkpointAlarm":null,"#,
-    r#""dataUsage":null,"networkMetering":"UNKNOWN","dnsDiscovery":null,"earlyHead":null}"#,
+    r#""dataUsage":null,"networkMetering":"UNKNOWN","dnsDiscovery":null,"swarm":null,"earlyHead":null}"#,
 );
 
 #[cfg(test)]
@@ -5117,9 +5153,15 @@ mod tests {
                   "optimisticBlockNumber", "finalizedBlockNumber", "executionBlockNumber"] {
             assert_eq!(v[k], 0, "{k} should be 0 when not started");
         }
-        // Round-trips through the fallback constant too.
+        // Round-trips through the fallback constant too. But for `swarm`, which is the
+        // engine's settings and its Swarm node, not the handle's state: an object on
+        // mainnet in a build that reads from Swarm (`swarmsettings::status`), null in
+        // the fallback.
         let fb: serde_json::Value =
             serde_json::from_str(NOT_STARTED_FALLBACK).expect("fallback valid json");
+        assert_eq!(v["swarm"].is_object(), crate::swarmsettings::reader_linked());
+        let mut v = v;
+        v["swarm"] = serde_json::Value::Null;
         assert_eq!(v, fb);
     }
 

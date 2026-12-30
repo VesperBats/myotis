@@ -10,6 +10,7 @@ use crate::spec;
 use crate::ssz::{self, Root};
 use crate::types::{
     HeaderExecution, LightClientBootstrap, LightClientFinalityUpdate, LightClientHeader,
+    LightClientOptimisticUpdate,
     LightClientUpdate, SyncCommittee,
 };
 use crate::verify;
@@ -578,6 +579,89 @@ impl LightClientProcessor {
         self.store.update_optimistic(&update.attested_header, update.signature_slot);
         self.store.apply_next_when_period_changes(finalized_slot);
         true
+    }
+
+    /// An optimistic update: the header at least two thirds of the sync committee
+    /// signed, with no finality proof. It moves the optimistic header only, and only
+    /// to a newer block: a header that attests no later slot than the one held
+    /// verifies and moves nothing, whatever signature slot it carries (that slot is
+    /// not signed, [`LightClientStore::update_optimistic`]). Nothing the finalized header or the
+    /// committees rest on is touched. The checks are
+    /// [`process_finality_update`](Self::process_finality_update)'s without the
+    /// finality branch: the committee of the signature's period (the store's own or
+    /// the next it holds), the header in its fork's wire shape, the aggregate
+    /// signature over it under the signature slot's fork (two thirds at least,
+    /// [`verify::verify_sync_aggregate`]), its execution data bound to its body; and
+    /// the spec's order: a signature after the slot it attests, which is after the
+    /// finalized slot.
+    pub fn process_optimistic_update(&mut self, update: &LightClientOptimisticUpdate) -> bool {
+        if self.store.current_sync_committee().is_none() {
+            return false;
+        }
+        if update.signature_slot <= update.attested_header.beacon.slot {
+            tracing::debug!(signature_slot = update.signature_slot,
+                attested_slot = update.attested_header.beacon.slot,
+                "optimistic update rejected: signed at or before the slot it attests");
+            return false;
+        }
+        if update.attested_header.beacon.slot <= self.store.finalized_slot() {
+            tracing::debug!(attested_slot = update.attested_header.beacon.slot,
+                finalized_slot = self.store.finalized_slot(),
+                "optimistic update rejected: attests a slot at or before the finalized one");
+            return false;
+        }
+        let store_period = self.store.current_period();
+        let sig_period = self.store.period_of(update.signature_slot);
+        let Some(committee) = self.committee_for(sig_period) else {
+            tracing::debug!(store_period, sig_period,
+                signature_slot = update.signature_slot,
+                "optimistic update rejected: not applicable to the store's period");
+            return false;
+        };
+        if !self.update_shape_ok(&update.attested_header, &update.attested_header) {
+            tracing::debug!(attested_slot = update.attested_header.beacon.slot,
+                attested_shape = ?update.attested_header.shape(),
+                "optimistic update rejected: wire shape is not the attested slot's fork's");
+            return false;
+        }
+        let fork_version = self.fork_schedule.version_for_signature_slot(update.signature_slot);
+        if !verify::verify_sync_aggregate(
+            &update.sync_aggregate,
+            committee,
+            &update.attested_header.beacon,
+            &fork_version,
+            &self.genesis_validators_root,
+        ) {
+            tracing::debug!(store_period, sig_period, used_next = sig_period != store_period,
+                signature_slot = update.signature_slot,
+                attested_slot = update.attested_header.beacon.slot,
+                fork_version = ?fork_version,
+                "optimistic update rejected: sync-aggregate BLS verification failed");
+            return false;
+        }
+        if !self.verify_header(&update.attested_header) {
+            return false;
+        }
+        // Verified. The store moves the header only if it attests a later slot than the
+        // one held.
+        self.store.update_optimistic(&update.attested_header, update.signature_slot);
+        true
+    }
+
+    /// [`process_optimistic_update`](Self::process_optimistic_update), telling an
+    /// update that moved the optimistic header from one that verified and moved
+    /// nothing ([`FinalityOutcome`], as for a finality update).
+    pub fn apply_optimistic_update(&mut self, update: &LightClientOptimisticUpdate) -> FinalityOutcome {
+        // By the slots the headers attest: the signature slot is not signed.
+        let before = self.store.optimistic_attested_slot();
+        if !self.process_optimistic_update(update) {
+            return FinalityOutcome::Rejected;
+        }
+        if self.store.optimistic_attested_slot() > before {
+            FinalityOutcome::Advanced
+        } else {
+            FinalityOutcome::Stale
+        }
     }
 
     /// [`process_finality_update`](Self::process_finality_update), telling a

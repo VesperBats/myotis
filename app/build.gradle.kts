@@ -114,6 +114,12 @@ tasks.register<JavaExec>("run") {
     // refusal stops the daemon.
     (project.findProperty("addressHistoryConfig") as? String)?.takeIf { it.isNotBlank() }
         ?.let { systemProperty("myotis.addressHistory.config", rootProject.file(it).absolutePath) }
+    // -PswarmSettings=<json> → -Dmyotis.swarm.settings: which datasets the engine reads from
+    // Swarm before the peers, e.g. '{"state":true,"lightClient":true,"blocks":true,
+    // "transactions":true}', applied at daemon start. Needs a Rust engine built with its Swarm
+    // reader for any dataset turned on; a refusal stops the daemon.
+    (project.findProperty("swarmSettings") as? String)?.takeIf { it.isNotBlank() }
+        ?.let { systemProperty("myotis.swarm.settings", it) }
     // -PwebAccess=off|all|<origin>,<origin>… → -Dmyotis.rpc.webAccess: which web
     // pages may use the daemon's JSON-RPC listener (#502). Default (absent): specific
     // sites, none — every browser page refused; wallet apps and curl are unaffected.

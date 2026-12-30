@@ -184,6 +184,17 @@ class DesktopSettingsPersistenceTest {
     }
 
     @Test
+    fun `reading from Swarm first is on by default and round-trips`(@TempDir dir: Path) {
+        val file = dir.resolve("settings.properties")
+        val first = DesktopSettings(nets, file)
+        assertTrue(first.swarmFirst(), "on until the user turns it off")
+        first.setSwarmFirst(false)
+        assertFalse(DesktopSettings(nets, file).swarmFirst())
+        first.setSwarmFirst(true)
+        assertTrue(DesktopSettings(nets, file).swarmFirst())
+    }
+
+    @Test
     fun `metered downloads round-trip per network and do not read as an enabled index`(@TempDir dir: Path) {
         val file = dir.resolve("settings.properties")
         val first = DesktopSettings(nets, file)

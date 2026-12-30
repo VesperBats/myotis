@@ -137,6 +137,7 @@ public final class NodeService extends Service {
     private static final String K_NATIVE_BLS = "nativeBls";
     private static final String K_PREFER_JAVA = "engine.preferJava";
     private static final String K_TOR_ROUTING = "tor.routing";
+    private static final String K_SWARM_FIRST = "swarm.first";
     private static final String K_IDLE_PAUSE_MIN = "idlePauseMinutes";
     private static final String K_STAY_AWAKE_CHARGING = "stayAwakeWhileCharging";
     private static final String K_EXPERT_MODE = "expertMode";
@@ -719,10 +720,23 @@ public final class NodeService extends Service {
      *  is NOT live: networks keep the engine that created them; the new choice applies on
      *  the next network (re)start. Returns the applied choice. */
     public static String applyEngineChoice(android.content.Context c) {
-        String choice = EngineGate.engineChoice(android.os.Build.VERSION.SDK_INT, preferJavaEngine(c));
-        System.setProperty(io.myotis.engines.Engines.PROP, choice);
-        io.myotis.engines.Engines.select(choice);
-        return choice;
+        // The Swarm settings are the engine's, and a running network keeps its engine:
+        // before the choice turns to Java, the engine that serves now is told to read
+        // nothing from Swarm (the Settings row is disabled while Java is preferred, so the
+        // user could not stop it). The stored preference is kept for the turn back, which
+        // the caller pushes (applySwarmSettings). The choice changes under the lock of
+        // the pushes, so that none of them lands on the Rust engine after the all-off; and the
+        // preference is read under it, so that a boot does not apply a choice that the user
+        // changed while it waited.
+        synchronized (SWARM_APPLY_LOCK) {
+            String choice = EngineGate.engineChoice(android.os.Build.VERSION.SDK_INT, preferJavaEngine(c));
+            if ("java".equals(choice) && !"java".equals(io.myotis.engines.Engines.choice())) {
+                pushSwarm("{}");
+            }
+            System.setProperty(io.myotis.engines.Engines.PROP, choice);
+            io.myotis.engines.Engines.select(choice);
+            return choice;
+        }
     }
     /** Settings toggle: route account (balance/nonce) reads and the broadcast of the wallet's
      *  own transactions over Tor (docs/how-it-works/privacy-and-tor.md). Default off. Experimental and
@@ -735,6 +749,88 @@ public final class NodeService extends Service {
     public static void setTorEnabled(android.content.Context c, boolean v) {
         prefs(c).edit().putBoolean(K_TOR_ROUTING, v).apply();
     }
+
+    /** "Read from Swarm first" (docs/ideas/swarm-client-part9.md): on by default. Applied
+     *  by {@link #applySwarmSettings}. */
+    public static boolean swarmFirst(android.content.Context c) {
+        return prefs(c).getBoolean(K_SWARM_FIRST, true);
+    }
+    public static void setSwarmFirst(android.content.Context c, boolean v) {
+        prefs(c).edit().putBoolean(K_SWARM_FIRST, v).apply();
+    }
+
+    /** The engine's Swarm settings with every dataset on. */
+    private static final String SWARM_FIRST_JSON =
+            "{\"state\":true,\"lightClient\":true,\"blocks\":true,\"transactions\":true}";
+    /** Serializes the pushes, as {@link #TOR_APPLY_LOCK} does for Tor: a boot, the
+     *  Settings switch and a change of the engine choice may push at once, and the older
+     *  value must not land last. */
+    private static final Object SWARM_APPLY_LOCK = new Object();
+
+    /** The engine's answer to {@code json}, or null when it could not be asked at all. */
+    private static String pushSwarm(String json) {
+        try {
+            String answer = ENGINE.setSwarmSettingsJson(json);
+            return answer == null ? null : answer.trim();
+        } catch (RuntimeException | LinkageError e) {
+            LogBuffer.w(TAG, "the Swarm settings could not be pushed: " + e);
+            return null;
+        }
+    }
+
+    /** Whether this APK can read from Swarm at all: its jniLibs carry the Rust engine with
+     *  the Swarm reader ({@link BuildConfig#SWARM_ENGINE}). Answered without touching the
+     *  native library. Constant for the process. */
+    public static boolean swarmSupported() {
+        return BuildConfig.SWARM_ENGINE;
+    }
+
+    /** Push the "read from Swarm first" preference to the engine. Engine-wide and live:
+     *  the readers ask the settings at every read. What is wanted is pushed as it is, never
+     *  all-off first: in the engine all-off stops the Swarm node a running chain reads
+     *  through, and this runs at every network boot.
+     *  <p>Nothing is pushed, and the stored preference is left as it is, while the engine
+     *  choice is Java or this APK has no Swarm reader: the Java engine refuses every
+     *  dataset turned on, and its refusal says nothing about what the user chose (the engine that
+     *  served before was told to read nothing when the choice turned,
+     *  {@link #applyEngineChoice}). A refusal by the Rust engine leaves it too: the
+     *  preference is on unless the user turned it off.
+     *  Returns what was applied. */
+    public static SwarmPush applySwarmSettings(android.content.Context c) {
+        synchronized (SWARM_APPLY_LOCK) {
+            boolean on = swarmFirst(c);
+            // The row is hidden or disabled in these two cases and shows what is stored.
+            if (!swarmSupported()) {
+                return new SwarmPush(on, "n/a (this build has no Swarm reader)");
+            }
+            if ("java".equals(io.myotis.engines.Engines.choice())) {
+                return new SwarmPush(on, "n/a (the Java engine reads nothing from Swarm)");
+            }
+            String answer = pushSwarm(on ? SWARM_FIRST_JSON : "{}");
+            if ("{}".equals(answer)) {
+                return new SwarmPush(on, on ? "on" : "off");
+            }
+            if (!on) {
+                return new SwarmPush(false, "n/a (this engine reads nothing from Swarm)");
+            }
+            return new SwarmPush(false, answer == null
+                    ? "not pushed (the engine could not be asked)"
+                    : "refused (" + answer + ")");
+        }
+    }
+
+    /** What {@link #applySwarmSettings} did: whether the Settings switch is to show on, and
+     *  the text for the boot log line, which nothing else reads. */
+    public static final class SwarmPush {
+        public final boolean switchOn;
+        public final String log;
+
+        SwarmPush(boolean switchOn, String log) {
+            this.switchOn = switchOn;
+            this.log = log;
+        }
+    }
+
     /** Whether this build can route over Tor at all: an APK built with {@code -PtorEngine}
      *  ({@link BuildConfig#TOR_ENGINE}) whose loaded engine library confirms it. Every other
      *  APK answers false without touching the native library. Constant for the process. */
@@ -2147,7 +2243,10 @@ public final class NodeService extends Service {
             String checkpointAlarm,
             // Why EIP-1459 DNS discovery cannot run (the resolver answers no TXT),
             // or null; engine-wide. Never a reason to stop.
-            String dnsDiscoveryWarning) {}
+            String dnsDiscoveryWarning,
+            // What is read from Swarm before the peers and how the Swarm node is, or
+            // null where nothing can be read from Swarm.
+            io.myotis.api.SwarmStatus swarm) {}
 
     /** Result of a get-account query. Mirrors the JVM daemon's JSON response shape. */
     public record AccountQueryResult(
@@ -2718,6 +2817,9 @@ public final class NodeService extends Service {
             String torMode = "java".equals(engineChoice)
                     ? "n/a (java engine has no Tor path)"
                     : applyTorMode(this);
+            // And what is read from Swarm first (engine-wide and live; see applySwarmSettings).
+            String swarmFirst = applySwarmSettings(this).log;
+            LogBuffer.i(TAG, "[" + n + "] Swarm first: " + swarmFirst);
             LogBuffer.i(TAG, "[" + n + "] booting (snap target " + snapTarget(this)
                     + ", rpc port " + rpcPort
                     + ", state-freshness " + (strictStateFreshness(this) ? "strict" : "relaxed")
@@ -3093,7 +3195,7 @@ public final class NodeService extends Service {
                     s.peerBodyRequests(), s.peerBodyRequestsServed(),
                     s.lcHunting(), s.elHunting(), s.rpcPort(), s.rpcServing(), s.wsBoundPeriods(),
                     s.upgradeAdvisory(), s.dataUsage(), s.networkMetering(), s.checkpointAlarm(),
-                    s.dnsDiscoveryWarning());
+                    s.dnsDiscoveryWarning(), s.swarm());
         }
         return new Snapshot(true, lifecycle, chainStartMs,
                 s.discoveredPeers(), s.connectedPeers(), s.readyPeers(),
@@ -3111,7 +3213,7 @@ public final class NodeService extends Service {
                 s.peerBodyRequests(), s.peerBodyRequestsServed(),
                 s.lcHunting(), s.elHunting(), s.rpcPort(), s.rpcServing(), s.wsBoundPeriods(),
                 s.upgradeAdvisory(), s.dataUsage(), s.networkMetering(), s.checkpointAlarm(),
-                s.dnsDiscoveryWarning());
+                s.dnsDiscoveryWarning(), s.swarm());
     }
 
     // ---- Failure forensics (see ProcessHealthDiag) ----
