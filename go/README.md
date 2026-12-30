@@ -138,12 +138,12 @@ policy, anchoring — is this module's own code, guided by `docs/spec/` and
    steady loop polls once per slot, and CL servers answer each poll
    freshly — the head tracks wall clock within ~1–2 slots, the same
    mechanism and bound as the twin's (there is no per-slot
-   optimistic-update poll on either engine to wait for). Its honest
-   caveat: which header counts as the head is ordered by the
-   unauthenticated `signature_slot` (#774) — one polled CL pin can
-   roll the head side back within the current committee period
-   (staleness or denial, never forgery; the guards are a three-engine
-   change and the owner's call, go/internal/lc/store.go). And no
+   optimistic-update poll on either engine to wait for). Which header
+   counts as the head is ordered by the slot the header itself attests,
+   which the committee signed (#774: it was ordered by the update's
+   `signature_slot`, which is not signed, and one polled CL pin could
+   roll the head side back within the current committee period;
+   go/internal/lc/store.go). And no
    hedged reads (sequential only; HEDGE_DELAY 3 s racing is 3c).
    Live-smoke verified 2026-11-11 from this machine: the LC finality
    poll advanced the anchor in real time (slot 15633728 → 15633856

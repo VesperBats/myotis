@@ -142,6 +142,11 @@ From then on the client follows the chain with two light-client messages over li
 header of the finality updates.) Every update goes through these checks, in this order
 (`LightClientProcessor` in `store.rs`, `verify_sync_aggregate` in `verify.rs`):
 
+0. **Slot order** — the update must be signed after the slot it attests, and attest no
+   earlier slot than it finalizes (`signature_slot > attested slot ≥ finalized slot`). The
+   signature slot is the one field of an update the committee's signature does not cover, so
+   it is only ever used where a wrong value fails a later check (the period gate and the
+   signing domain, below) and never to order updates.
 1. **Period gate** — the signature slot must fall in the store's current period (checked
    against the current committee) or the next one (checked against the next committee, if
    the store already holds it). Anything else is not applicable and is dropped before any
@@ -162,8 +167,10 @@ header of the finality updates.) Every update goes through these checks, in this
    trust is handed from one 27-hour committee to the next.
 
 The store then moves forward: the finalized header is replaced only by a later one, the
-optimistic (attested) header likewise, and the committee rotates when the finalized
-period advances. The Java engine runs the same sequence in `LightClientProcessor` and
+optimistic (attested) header only by one that attests a later slot than the header held
+(by the header's own slot, which the committee signed; never by the update's signature
+slot, which a server could raise on a genuine older update to take the head back and hold
+it there, #774), and the committee rotates when the finalized period advances. The Java engine runs the same sequence in `LightClientProcessor` and
 `SyncCommitteeVerifier`, with BLS from blst over JNI or pure-Java Milagro.
 
 ## 5. From the beacon header to the execution layer

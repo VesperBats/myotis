@@ -32,8 +32,9 @@ type Store struct {
 	Optimistic     *BeaconBlockHeader
 	OptimisticExec hash32
 	// optimisticSigSlot is the SIGNATURE slot of the update that set the
-	// optimistic header (#658, store.rs optimistic_slot) — the ledger
-	// update_optimistic compares against, so like is compared with like.
+	// optimistic header (#658, store.rs optimistic_slot). Kept beside the
+	// header; it orders nothing (#774): updateOptimistic compares the
+	// headers' own slots.
 	optimisticSigSlot uint64
 
 	// finalizedLC keeps the finalized LightClientHeader so the payload's
@@ -179,6 +180,10 @@ func (s *Store) committeeFor(sigPeriod uint64) (*SyncCommittee, error) {
 // An update that passes everything but advances nothing still returns
 // nil error; whether the finalized header moved is visible in the store.
 func (s *Store) ProcessUpdate(u *Update) error {
+	if !slotsInOrder(u.SignatureSlot, u.Attested.Beacon.Slot, u.Finalized.Beacon.Slot) {
+		return fmt.Errorf("lc: slots out of order (signature %d, attested %d, finalized %d)",
+			u.SignatureSlot, u.Attested.Beacon.Slot, u.Finalized.Beacon.Slot)
+	}
 	sigPeriod := chain.SyncCommitteePeriod(u.SignatureSlot)
 	attestedPeriod := chain.SyncCommitteePeriod(u.Attested.Beacon.Slot)
 
@@ -229,17 +234,14 @@ func (s *Store) ProcessUpdate(u *Update) error {
 		s.NextCommittee = u.NextCommittee
 	}
 
-	// Merge (store.rs:445-452): finalize, tip the optimistic head only if
-	// this update's SIGNATURE slot beats the one that set it (#658), then
-	// rotate once if the FINALIZED slot crossed a period.
+	// Merge (store.rs update_optimistic): finalize, tip the optimistic
+	// head only to a header that ATTESTS a later slot than the one held
+	// (#774), then rotate once if the FINALIZED slot crossed a period.
 	oldFinalized := s.Finalized.Slot
 	if u.Finalized.Beacon.Slot > oldFinalized {
 		s.Finalized, s.FinalizedExec, s.finalizedLC = u.Finalized.Beacon, u.Finalized.Exec, u.Finalized
 	}
-	if u.SignatureSlot > s.optimisticSigSlot {
-		s.Optimistic, s.OptimisticExec, s.optimisticSigSlot = u.Attested.Beacon, u.Attested.Exec, u.SignatureSlot
-		s.optimisticLC = u.Attested
-	}
+	s.updateOptimistic(u.Attested, u.SignatureSlot)
 	s.applyNextWhenPeriodChanges(s.Finalized.Slot)
 	return nil
 }
@@ -289,6 +291,10 @@ const (
 // period P+1 strands StorePeriod at P and the store only moves again via
 // ForceRotateIfPastPeriod).
 func (s *Store) ProcessFinalityUpdate(u *FinalityUpdate) (FinalityOutcome, error) {
+	if !slotsInOrder(u.SignatureSlot, u.Attested.Beacon.Slot, u.Finalized.Beacon.Slot) {
+		return Rejected, fmt.Errorf("lc: slots out of order (signature %d, attested %d, finalized %d)",
+			u.SignatureSlot, u.Attested.Beacon.Slot, u.Finalized.Beacon.Slot)
+	}
 	sigPeriod := chain.SyncCommitteePeriod(u.SignatureSlot)
 	committee, err := s.committeeFor(sigPeriod)
 	if err != nil {
@@ -313,51 +319,54 @@ func (s *Store) ProcessFinalityUpdate(u *FinalityUpdate) (FinalityOutcome, error
 		return Rejected, errors.New("lc: finalized execution branch does not verify")
 	}
 
-	// Merge (store.rs:528-533): update_finalized, update_optimistic under
-	// its own signature-slot guard, apply_next_when_period_changes — then
-	// the outcome is decided by comparing store slots before/after, NOT
-	// by the update's own numbers.
+	// Merge (store.rs): update_finalized, update_optimistic,
+	// apply_next_when_period_changes — then the outcome is decided by
+	// comparing the store's headers before/after, NOT by the update's own
+	// numbers.
 	//
-	// NOTE on u.SignatureSlot here and in ProcessUpdate: it is only ever
-	// used UNAUTHENTICATED, to SELECT the committee period (the gate) and
-	// the signing fork domain (Gate 4) — the BLS signature itself is
-	// verified against the ATTESTED beacon header (VerifySyncAggregate's
-	// signing root), not against the signature slot. So the three-way
-	// ordering the spec's validate_light_client_update implies between
-	// signature_slot, attested.slot and finalized.slot, and the
-	// signature_slot ≤ wall-slot bound, are NOT enforced here — they
-	// would bind the signature to signature_slot, which the ported
-	// signature scheme does not do. The practical consequence is bounded
-	// (a peer cannot forge the finalized header either way — it is
-	// Merkle-checked into the attested state, which is what the
-	// committee signed): it is a stale-update-rejection sharp edge, not
-	// a forgery path. Since head reads became the Go engine's default
-	// (PR #889) the edge reaches the OPTIMISTIC side too: one polled CL
-	// pin can replay a genuine earlier update of the CURRENT period with
-	// signature_slot rewritten to the period's last slot, and that
-	// period's honest updates cannot displace it (their real signature
-	// slots are lower) until the period rolls — staleness or denial of
-	// the default read for up to a period, never forgery, and the
-	// finalized side keeps advancing beside it. Spec-style guards
-	// (refuse signature_slot beyond wall clock; tip the optimistic
-	// header only on a higher ATTESTED slot) would close it but change
-	// all three engines' comparator, so they are the owner's call. This is deliberately IDENTICAL to the Rust twin
-	// (store.rs notes the same) and the Java engine, so a fix is a
-	// three-way coordinated change, not a Go-side patch — tracked as
-	// issue #774, not silently diverged here (PR #773 review).
-	oldFinalized, oldOptSig := s.Finalized.Slot, s.optimisticSigSlot
+	// u.SignatureSlot, here and in ProcessUpdate, is NOT covered by the
+	// signature: the BLS check is over the ATTESTED beacon header
+	// (VerifySyncAggregate's signing root). It selects the committee
+	// period (the gate) and the signing fork domain (Gate 4), where a
+	// wrong value fails the verification itself, and it must lie after
+	// the attested slot (slotsInOrder). It orders nothing: the optimistic
+	// header moves only to a header that attests a later slot than the
+	// one held. Ordering by the signature slot let one polled CL server
+	// replay a genuine earlier update of the current period with its
+	// signature slot raised: the head went back to that older block and
+	// stayed there until the clock passed the raised slot (#774). The
+	// same change in the Rust store (update_optimistic) and the Java one
+	// (LightClientStore.updateOptimistic).
+	oldFinalized, oldOptimistic := s.Finalized.Slot, s.Optimistic.Slot
 	if u.Finalized.Beacon.Slot > s.Finalized.Slot {
 		s.Finalized, s.FinalizedExec, s.finalizedLC = u.Finalized.Beacon, u.Finalized.Exec, u.Finalized
 	}
-	if u.SignatureSlot > s.optimisticSigSlot {
-		s.Optimistic, s.OptimisticExec, s.optimisticSigSlot = u.Attested.Beacon, u.Attested.Exec, u.SignatureSlot
-		s.optimisticLC = u.Attested
-	}
+	s.updateOptimistic(u.Attested, u.SignatureSlot)
 	s.applyNextWhenPeriodChanges(s.Finalized.Slot)
-	if s.Finalized.Slot > oldFinalized || s.optimisticSigSlot > oldOptSig {
+	if s.Finalized.Slot > oldFinalized || s.Optimistic.Slot > oldOptimistic {
 		return Advanced, nil
 	}
 	return Stale, nil
+}
+
+// updateOptimistic takes attested, from an update signed at signatureSlot,
+// as the optimistic header if it attests a later slot than the header
+// held (spec process_light_client_update: attested_header.beacon.slot >
+// optimistic_header.beacon.slot). The signature slot is kept beside it
+// and orders nothing (#774).
+func (s *Store) updateOptimistic(attested *lcHeader, signatureSlot uint64) {
+	if s.Optimistic == nil || attested.Beacon.Slot > s.Optimistic.Slot {
+		s.Optimistic, s.OptimisticExec, s.optimisticSigSlot = attested.Beacon, attested.Exec, signatureSlot
+		s.optimisticLC = attested
+	}
+}
+
+// slotsInOrder is the order the spec's validate_light_client_update asks
+// of an update's slots: signed after the slot it attests, which is not
+// before the slot it finalizes. An update without finality carries an
+// empty finalized header, at slot 0.
+func slotsInOrder(signatureSlot, attestedSlot, finalizedSlot uint64) bool {
+	return signatureSlot > attestedSlot && attestedSlot >= finalizedSlot
 }
 
 // ForceRotateIfPastPeriod is the catch-up rotation (store.rs:112-121):

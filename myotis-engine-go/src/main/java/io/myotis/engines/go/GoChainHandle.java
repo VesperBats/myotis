@@ -62,12 +62,10 @@ import java.util.List;
  *       poll freshly, so the head tracks wall clock within ~1–2 slots —
  *       the same mechanism and the same bound as the Rust twin's
  *       (anchor.rs); there is no per-slot optimistic-update poll on
- *       either engine to wait for. What that age does NOT claim: which
- *       attested header counts as the head is ordered by the
- *       unauthenticated {@code signature_slot} (#774) — one polled CL
- *       pin can roll the head side back within the current committee
- *       period (staleness or denial, never forgery; the guards are a
- *       three-engine change and the owner's call, go/internal/lc/store.go).</li>
+ *       either engine to wait for. Which attested header counts as the
+ *       head is ordered by the slot the header itself attests, which the
+ *       committee signed, never by the update's unsigned
+ *       {@code signature_slot} (#774; go/internal/lc/store.go).</li>
  *   <li><b>No EVM, no block/tx/receipt reads, no ENS, no log index.</b> The
  *       operator queries throw {@link EngineException} (the Rust twin's
  *       NOT_AVAILABLE rule), {@link #ens()} answers an API that throws the same

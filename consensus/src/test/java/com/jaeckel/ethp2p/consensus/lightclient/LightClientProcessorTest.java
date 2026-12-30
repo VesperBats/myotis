@@ -261,9 +261,11 @@ class LightClientProcessorTest {
         assertNotNull(store.getNextSyncCommittee(), "first update proves the next committee");
         assertTrue(p.processUpdate(boundaryUpdate(300L, BOUNDARY_SLOT + 1, NEW_FORK)));
         assertEquals(300L, store.getFinalizedSlot());
-        // Cross-signed: rejected on both sides.
-        assertFalse(p.processUpdate(boundaryUpdate(400L, BOUNDARY_SLOT, NEW_FORK)));
-        assertFalse(p.processUpdate(boundaryUpdate(400L, BOUNDARY_SLOT + 1, OLD_FORK)));
+        // Cross-signed: rejected on both sides. They finalize a slot below the one they
+        // attest (319 and 320), so that it is the signing domain that refuses them, not the
+        // order of their slots.
+        assertFalse(p.processUpdate(boundaryUpdate(310L, BOUNDARY_SLOT, NEW_FORK)));
+        assertFalse(p.processUpdate(boundaryUpdate(310L, BOUNDARY_SLOT + 1, OLD_FORK)));
         assertEquals(300L, store.getFinalizedSlot());
     }
 
@@ -366,10 +368,11 @@ class LightClientProcessorTest {
                 "P+1 is verified against committee(P+1)");
     }
 
-    /** {@link #buildUpdate(long, long, long, SyncCommittee, byte[])} attested at its signature slot,
-     *  carrying the current committee. */
+    /** {@link #buildUpdate(long, long, long, SyncCommittee, byte[])} attested at the slot before
+     *  its signature slot, carrying the current committee. */
     private LightClientUpdate buildUpdate(long finalizedSlot, long signatureSlot, byte[] forkVersion) {
-        return buildUpdate(signatureSlot, signatureSlot, finalizedSlot, syncCommittee, forkVersion);
+        // Attested at the slot before the signature, as an honest update is.
+        return buildUpdate(signatureSlot - 1, signatureSlot, finalizedSlot, syncCommittee, forkVersion);
     }
 
     /**
@@ -432,7 +435,7 @@ class LightClientProcessorTest {
         // The attested header's stateRoot is the Merkle root for the finality tree
         byte[] attestedStateRoot = finalityTree[1];
         LightClientHeader attestedHeader = TestUtil.consistentLightClientHeader(
-                signatureSlot, 0L, new byte[32], attestedStateRoot);
+                signatureSlot - 1, 0L, new byte[32], attestedStateRoot);
 
         SyncAggregate agg = buildSyncAggregate(attestedHeader.beacon(), 512, FORK_VERSION);
 
@@ -535,7 +538,7 @@ class LightClientProcessorTest {
         // The attested header's stateRoot must be the Merkle root
         byte[] attestedStateRoot = tree[1];
         LightClientHeader attestedHeader = TestUtil.consistentLightClientHeader(
-                signatureSlot, 0L, new byte[32], attestedStateRoot);
+                signatureSlot - 1, 0L, new byte[32], attestedStateRoot);
 
         SyncAggregate agg = buildSyncAggregate(attestedHeader.beacon(), participantCount, keys, forkVersion);
 

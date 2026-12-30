@@ -126,3 +126,58 @@ func TestBootstrapExecBranchFlip(t *testing.T) {
 		boot.Header.Beacon.Root())
 	requireReject(t, err, "execution branch does not verify")
 }
+
+// An update's signature slot is not covered by its signature (#774). The
+// optimistic header is ordered by the slot the header itself attests: an
+// older header under a raised signature slot neither takes the head back
+// nor keeps a newer one out.
+func TestARaisedSignatureSlotNeitherTakesTheHeadBackNorHoldsIt(t *testing.T) {
+	s := freshStore(t)
+	at := func(slot uint64) *lcHeader {
+		beacon := *s.Optimistic
+		beacon.Slot = slot
+		h := *s.optimisticLC
+		h.Beacon = &beacon
+		return &h
+	}
+	base := s.Optimistic.Slot
+	s.updateOptimistic(at(base+40), base+41)
+	if s.Optimistic.Slot != base+40 {
+		t.Fatalf("a newer header was not taken: %d", s.Optimistic.Slot)
+	}
+	// Older, "signed later": moves nothing.
+	s.updateOptimistic(at(base+10), base+500)
+	if s.Optimistic.Slot != base+40 || s.optimisticSigSlot != base+41 {
+		t.Fatalf("an older header under a raised signature slot moved the head: %d (signed %d)", s.Optimistic.Slot, s.optimisticSigSlot)
+	}
+	// The newest header under a raised signature slot is the head, and the
+	// next honest one, signed below it, still is.
+	s.updateOptimistic(at(base+41), base+500)
+	s.updateOptimistic(at(base+42), base+43)
+	if s.Optimistic.Slot != base+42 || s.optimisticSigSlot != base+43 {
+		t.Fatalf("the head was held back: %d (signed %d)", s.Optimistic.Slot, s.optimisticSigSlot)
+	}
+}
+
+func TestAnUpdateWhoseSlotsAreOutOfOrderIsRefused(t *testing.T) {
+	for _, c := range []struct {
+		signature, attested, finalized uint64
+		want                           bool
+	}{
+		{101, 100, 64, true},
+		{101, 100, 100, true},
+		{101, 100, 0, true}, // no finality: an empty finalized header
+		{100, 100, 64, false},
+		{99, 100, 64, false},
+		{101, 100, 101, false},
+	} {
+		if got := slotsInOrder(c.signature, c.attested, c.finalized); got != c.want {
+			t.Errorf("slotsInOrder(%d, %d, %d) = %v", c.signature, c.attested, c.finalized, got)
+		}
+	}
+	// Through the processor: a genuine update signed at the slot it attests.
+	s := freshStore(t)
+	u := corpusUpdate001(t)
+	u.SignatureSlot = u.Attested.Beacon.Slot
+	requireReject(t, s.ProcessUpdate(u), "slots out of order")
+}
