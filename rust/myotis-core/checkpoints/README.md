@@ -145,10 +145,26 @@ the owner's own Gnosis archive node, pinned like mainnet's.
   - No 200-entry cross-check against a second client, as before: one Gnosis execution node
     was at hand. The 561 new entries rest on the hash chain from the attested top down to
     the old last entry.
-  - **Checked by a running node.** On 2026-12-29 a `myotis-rpcd --network gnosis` built
-    from this release's branch (`8601da69`), on its embedded checkpoint, served the new top
-    (block 50,043,324), a block in the newly covered range (49,913,856) and one below the old
-    top (49,468,120), each with the hash zbox's Geth gives.
+  - The beacon block that carries the top is slot **31,916,336** (an epoch boundary), root
+    `0x4631845d0b587c359664d23fdf016e160319d689e59bcd7e838bba2ed55138a9`. Two operators,
+    gnosischain.com (`rpc-gbc`) and publicnode.com, report it finalized and canonical, with
+    execution payload block 50,043,324 and hash `0x1e14944b…51e7` (asked on 2026-12-30). The
+    pair can be checked against the beacon chain later, without an execution node. The
+    commit of the light client that first gave the top was not recorded (a release build
+    made in this worktree on 2026-12-29).
+  - **The chain under the node's head.** On 2026-12-29, minutes after the build, a
+    `myotis-rpcd --network gnosis` built from this release's branch (`8601da69`), on its
+    embedded checkpoint, served block 50,043,324 with the pin's hash. That read was within
+    512 blocks of the node's finalized block, so it was verified through that window and
+    not through the table: the chain under the node's attested head has the pin's hash at
+    the top. The same node served blocks 49,913,856 and 49,468,120 through the table, with
+    the hashes zbox's Geth gives.
+  - **Checked by a running node.** On 2026-12-30 a `myotis-rpcd --network gnosis` built
+    from this release's branch (`db08eb06`), on its embedded checkpoint, was asked for
+    block 50,043,900, above the top. Its gap walk from its attested finalized block
+    (50,047,326, `0x20614ac6…c8b0`) reached the top and found `0x1e14944b…51e7` there: its
+    kept state (`deep-anchors-gnosis.txt`) says `checked`, no alarm. The block came back
+    with the hash zbox's Geth gives.
   - Now 48,871 entries, 1,563,872 bytes, keccak256 `0xa408c450…fcb7`.
 
 ## Changing a table

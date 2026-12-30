@@ -49,10 +49,12 @@ nothing changes; the engine ABI stays 64.
 
 ### Changed
 
-- The trust checkpoints are of 2026-12-29 on all four networks (mainnet,
-  Gnosis Chain, Sepolia, Chiado). The mainnet checkpoint table reaches block
-  26,737,486, and Gnosis Chain's block 50,043,324 (it ended at 49,469,393,
-  of 2026-11-26).
+- Trust anchors: the embedded checkpoints of mainnet, Gnosis, Sepolia and
+  Chiado moved to 2026-12-29 (mainnet slot 15,978,240, Gnosis slot 31,914,144,
+  Sepolia slot 11,902,624, Chiado slot 26,633,984) in the Java and Rust
+  engines, and mainnet's in the Go engine too. The mainnet checkpoint table
+  reaches block 26,737,486, and Gnosis Chain's block 50,043,324 (it ended at
+  49,469,393, of 2026-11-26).
 
 ## [0.1.26] - 2026-12-28
 
