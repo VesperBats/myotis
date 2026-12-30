@@ -4154,7 +4154,7 @@ async fn source_catch_up(
         // A source names no fork digest: the size tells the shape, and the processor
         // checks the decoded object against the fork of its attested slot.
         let fork = config.lc_fork_of_chunk(&[], ssz.len(), LightClientUpdate::GLOAS_SIZE);
-        // Nothing signed after now: the store orders by signature slot.
+        // Nothing signed after now: no honest record is.
         match LightClientUpdate::decode_for(fork, &ssz) {
             Ok(update) if update.signature_slot <= slot_estimate => stage_chunk(&mut staged, *period, ssz, fork, SOURCE_KEY),
             Ok(_) => tracing::debug!(period, "lc source: an update signed after the clock, dropped"),
@@ -4320,7 +4320,9 @@ async fn source_optimistic(config: &ChainConfig, processor: &mut LightClientProc
     }
     let Some(source) = lc_source(config).filter(|source| source.ready()) else { return false };
     let now = config.current_slot_estimate();
-    if processor.store.optimistic_slot() + SOURCE_OPTIMISTIC_LAG_SLOTS < now {
+    // By the slot the header attests: the signature slot kept beside it is not signed,
+    // and a peer that raised it would keep the source from being asked.
+    if processor.store.optimistic_attested_slot() + SOURCE_OPTIMISTIC_LAG_SLOTS < now {
         pace.optimistic_engaged = true;
     }
     if !pace.optimistic_engaged || now < SOURCE_OPTIMISTIC_MAX_GAP || pace.optimistic_asked == Some(now) || pace.optimistic_from.is_some_and(|from| Instant::now() < from) {
@@ -7025,6 +7027,23 @@ mod tests {
         assert!(pace.optimistic_engaged);
         assert!(!source_optimistic(&config, &mut processor, &mut pace, true).await);
         assert!(!pace.optimistic_engaged);
+        // A head whose update came with a raised signature slot (it is not signed) is as
+        // old as the slot it attests: the source is asked for the next one all the same.
+        {
+            let Some((mut held, updates, _)) = corpus() else { return };
+            walk.lc_source.set(Arc::new(CorpusSource { first, updates, finality: None, asked: Default::default() }));
+            while source_catch_up(&walk, &mut held, &mut ResumeGuard::fresh(), &mut 0u64).await == SOURCE_SPAN as usize {}
+            let mut raised = LightClientFinalityUpdate::decode(&finality).expect("decodes");
+            let attested = raised.attested_header.beacon.slot;
+            raised.signature_slot += 40;
+            assert_eq!(held.apply_finality_update(&raised), myotis_consensus::store::FinalityOutcome::Advanced);
+            assert_eq!(held.store.optimistic_slot(), signed + 40);
+            let later = config_at(attested + SOURCE_OPTIMISTIC_LAG_SLOTS + 1);
+            let asked = source(vec![]);
+            later.lc_source.set(asked.clone());
+            source_optimistic(&later, &mut held, &mut SourcePace::default(), false).await;
+            assert!(!asked.asked.lock().unwrap().is_empty(), "the source is asked");
+        }
         // The store's head is current now: not asked at all.
         assert!(!source_optimistic(&config, &mut processor, &mut SourcePace::default(), false).await);
         assert_eq!(live.asked.lock().unwrap().len(), 3);
@@ -7084,7 +7103,7 @@ mod tests {
         let epoch = CORPUS_SLOT / config.slots_per_epoch;
         let before = processor.store.finalized_slot();
         // A clock one slot before the update was signed: not taken, although it would
-        // verify. (The signature slot is not signed, and the store orders by it.)
+        // verify. (The signature slot is not signed.)
         let signed = LightClientFinalityUpdate::decode(&applies).expect("decodes").signature_slot;
         let early = config_at(signed - 1);
         let early_source = source(&applies);
