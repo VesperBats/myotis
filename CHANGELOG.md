@@ -39,8 +39,9 @@ its trust anchors and release checks.
   checked on the device against a block the light client verified, as a peer's
   answer is. Where Swarm lacks the data, is too slow or fails the check, the
   peers are asked; while it does not deliver, it is left alone for 5 seconds,
-  then for longer and longer up to 5 minutes. On by default. Off: "Read from
-  Swarm first" in the apps' Settings, `-PswarmSettings='{}'` for the daemon,
+  then for longer and longer up to 5 minutes. On by default. Off: in the
+  apps, Settings → Expert mode → "Read from Swarm first";
+  `-PswarmSettings='{}'` for the daemon,
   `myotis-rpcd --swarm-settings '{}'`, `setSwarmSettingsJson("{}")` for an
   embedder. Nothing is read from Swarm while Tor routing is on. Not on iOS, in the
   Node.js addon, or in the Java and Go engines.
@@ -51,7 +52,7 @@ its trust anchors and release checks.
 - Older transactions are found by their hash through the index on Swarm:
   `eth_getTransactionByHash` and the receipt answered `null` once a transaction
   was older than the newest blocks the node scans.
-- A Swarm row on the Status screen, and `swarm` in `myotis_status` and the
+- A Swarm row on the Status screen (in Expert mode), and `swarm` in `myotis_status` and the
   daemon's `status`: what is read from Swarm, whether the node is ready, its
   peers, and the catalog of datasets in use.
 - For embedders (engine ABI 65): `MyotisEngine.setSwarmSettingsJson`,
