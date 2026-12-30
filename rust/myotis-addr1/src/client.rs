@@ -16,10 +16,10 @@
 use std::future::Future;
 
 use crate::cover::{slices_to_read, units, SliceId};
-use crate::lookup::{bucket_for, in_bucket, select, InBucket, InSlice};
+use crate::lookup::{address_hash, bucket_for, fingerprint, in_bucket, select, InBucket, InSlice};
 use crate::records::{
-    bucket_id, bucket_pages_records, check_head, check_page_boundary, check_slice, head_id,
-    origin_id, slice_id, spill_page, BucketRecord, Entry, HeadRecord, SliceRecord, MAX_FILE,
+    bucket_id, bucket_page, bucket_pages_records, check_head, check_page_boundary, check_slice, head_id,
+    origin_id, slice_id, spill_page, AddressRecord, BucketRecord, Entry, HeadRecord, SliceRecord, MAX_BUCKET_FILE,
     PAGE_SIZE, UNIT_BLOCKS,
 };
 use crate::swarm::{soc_address, verify_soc, FileChunk, Locate, MAX_SPAN};
@@ -267,11 +267,77 @@ impl<'a, S: ChunkSource> Index<'a, S> {
         Ok(Some(match in_bucket(address, slice, &bucket)? {
             InBucket::Records(r) => r,
             InBucket::Paged { pages_ref, pages, records } => {
-                let max = (pages as u64).saturating_mul(PAGE_SIZE as u64).min(MAX_FILE as u64);
-                let file = self.file(pages_ref, max, "bucket pages").await?;
-                select(address, &bucket_pages_records(slice, &file, pages, records)?)
+                self.paged(address, slice, pages_ref, pages, records).await?
             }
         }))
+    }
+
+    /// The address's records in a paged bucket: from its pages file read and checked whole
+    /// where that is small ([`MAX_BUCKET_FILE`]), else by a search over its pages.
+    async fn paged(&self, address: &[u8; 20], slice: &SliceRecord, pages_ref: [u8; 32], pages: u32, records: u32) -> ReadResult<InSlice> {
+        let stated = (pages as u64).saturating_mul(PAGE_SIZE as u64);
+        let found = if stated <= MAX_BUCKET_FILE as u64 {
+            let file = self.file(pages_ref, stated, "bucket pages").await?;
+            bucket_pages_records(slice, &file, pages, records)?
+        } else {
+            self.search_bucket_pages(address, slice, pages_ref, pages as u64).await?
+        };
+        Ok(select(address, &found))
+    }
+
+    /// The records with `address`'s fingerprint in a pages file too large to read whole
+    /// ([`MAX_BUCKET_FILE`]): a binary search over its pages, which ascend by fingerprint,
+    /// one page held at a time. Every page read is checked on its own and against the
+    /// pages read on either side of it. What a whole read would also check, the bucket's
+    /// record count and the canonical paging, is not: a record the importer hides by it
+    /// is one it could have left out, and completeness is its word anyway.
+    async fn search_bucket_pages(&self, address: &[u8; 20], slice: &SliceRecord, reference: [u8; 32], pages: u64) -> ReadResult<Vec<AddressRecord>> {
+        let what = "bucket pages";
+        let fp = fingerprint(&address_hash(address));
+        let max = pages.saturating_mul(PAGE_SIZE as u64).min(MAX_SPAN);
+        let root = FileChunk::decode_root(&self.cac(reference, what).await?, &reference, max)?;
+        let held = root.span().div_ceil(PAGE_SIZE as u64);
+        if held != pages {
+            return Err(Error(format!("pages file has {held} pages, the bucket states {pages}")).into());
+        }
+        // The first page whose last record is not below `fp`, if any: in `[lo, hi]`.
+        let (mut lo, mut hi) = (0u64, pages);
+        // The highest fingerprint read below that range, and the lowest read above it.
+        let (mut below, mut above) = ([0u8; 8], [0xffu8; 8]);
+        let mut at_hi = vec![];
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let page = bucket_page(slice, &self.leaf(&root, mid, what).await?)?;
+            let (first, last) = ends(&page)?;
+            if first < below || last > above {
+                return Err(Error("bucket pages not ascending by fingerprint".into()).into());
+            }
+            if last < fp {
+                (lo, below) = (mid + 1, last);
+            } else {
+                (hi, above, at_hi) = (mid, first, page);
+            }
+        }
+        // `at_hi` is the page at `lo` now, or empty when every record is below `fp`.
+        let mut found: Vec<AddressRecord> = vec![];
+        let mut page = at_hi;
+        for next in lo + 1.. {
+            let goes_on = page.last().is_some_and(|r| r.fp == fp) && next < pages;
+            found.extend(page.into_iter().filter(|r| r.fp == fp));
+            if !goes_on {
+                break;
+            }
+            // Records of one fingerprint are one address's, or a collision of 64 bits
+            // beside the bucket's own: pages of them are not an index.
+            if next - lo >= MAX_FP_PAGES {
+                return Err(Error("a fingerprint's records fill too many bucket pages".into()).into());
+            }
+            page = bucket_page(slice, &self.leaf(&root, next, what).await?)?;
+            if ends(&page)?.0 < fp {
+                return Err(Error("bucket pages not ascending by fingerprint".into()).into());
+            }
+        }
+        Ok(found)
     }
 
     /// A whole file of at most `max_span` bytes, every chunk checked through its parent.
@@ -517,6 +583,17 @@ impl<'a, S: ChunkSource> Index<'a, S> {
     }
 }
 
+/// The most pages of a bucket one fingerprint's records may run over in a page search.
+const MAX_FP_PAGES: u64 = 4;
+
+/// The first and the last fingerprint of a bucket page's records.
+fn ends(page: &[AddressRecord]) -> Result<([u8; 8], [u8; 8]), Error> {
+    match (page.first(), page.last()) {
+        (Some(first), Some(last)) => Ok((first.fp, last.fp)),
+        _ => Err(Error("empty bucket page".into())),
+    }
+}
+
 fn key(e: &Entry) -> (u64, u32) {
     (e.block, e.slot)
 }
@@ -539,6 +616,7 @@ fn merge_by_key(mut entries: Vec<Entry>) -> Vec<Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::records::MAX_FILE;
     use crate::swarm::file_tree;
     use std::collections::HashMap;
 
@@ -679,6 +757,104 @@ mod tests {
         let partial = Map(partial);
         let index = Index::new(&partial, 1, [0; 20]);
         assert!(matches!(block_on(index.file(root, MAX_FILE as u64, "test")), Err(ReadError::Unavailable(_))));
+    }
+
+    /// [`Map`], counting the chunks asked for.
+    struct Counted(Map, std::sync::atomic::AtomicUsize);
+
+    impl ChunkSource for Counted {
+        fn chunk(&self, address: [u8; 32], m: bool) -> impl Future<Output = Result<Option<Vec<u8>>, SourceError>> + Send {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.0.chunk(address, m)
+        }
+    }
+
+    fn fp_of(address: &[u8; 20]) -> [u8; 8] {
+        fingerprint(&address_hash(address))
+    }
+
+    /// `n` records of other addresses, spread over all fingerprints, and `mine`'s, sorted.
+    fn bucket_with(n: u64, mine: &[([u8; 20], u64)]) -> Vec<AddressRecord> {
+        let record = |fp: [u8; 8], block: u64| AddressRecord {
+            fp,
+            entries: crate::records::Entries::Inline(vec![Entry { block, slot: 0, roles: 1 }]),
+        };
+        let mut records: Vec<AddressRecord> = (0..n).map(|i| record((i * (u64::MAX / n)).to_be_bytes(), 1)).collect();
+        records.extend(mine.iter().map(|(a, block)| record(fp_of(a), *block)));
+        records.sort_by_key(|r| r.fp);
+        records
+    }
+
+    #[test]
+    fn a_large_paged_bucket_is_searched_and_not_read_whole() {
+        let (.., slice, _) = spill(3);
+        let present: Vec<([u8; 20], u64)> = (0..20u8).map(|i| ([i + 1; 20], 100 + i as u64)).collect();
+        let records = bucket_with(100_000, &present);
+        let file = crate::records::bucket_pages_file(&records, 0);
+        assert!(file.len() > MAX_BUCKET_FILE, "{}", file.len());
+        let pages = file.len().div_ceil(PAGE_SIZE) as u32;
+        let (map, root) = files(&file);
+        let source = Counted(map, Default::default());
+        let index = Index::new(&source, 1, [0; 20]);
+        let paged = |a: &[u8; 20], pages: u32| block_on(index.paged(a, &slice, root, pages, records.len() as u32));
+        for (address, block) in &present {
+            let before = source.1.load(std::sync::atomic::Ordering::Relaxed);
+            let got = paged(address, pages).unwrap();
+            assert_eq!(got.entries, [Entry { block: *block, slot: 0, roles: 1 }]);
+            // The root, and for each of a dozen pages its way down the tree.
+            let asked = source.1.load(std::sync::atomic::Ordering::Relaxed) - before;
+            assert!(asked <= 40, "{asked} chunks of {pages} pages");
+        }
+        // A page of the search that Swarm does not deliver is a gap, never "no records".
+        let probed = file.chunks(PAGE_SIZE).nth(pages as usize / 2).unwrap();
+        let mut partial = source.0.0.clone();
+        assert!(partial.remove(&crate::swarm::file_reference(probed)).is_some());
+        let partial = Map(partial);
+        let withheld = block_on(Index::new(&partial, 1, [0; 20]).paged(&present[0].0, &slice, root, pages, records.len() as u32));
+        assert!(matches!(withheld, Err(ReadError::Unavailable(_))), "{withheld:?}");
+        // An address the bucket does not have.
+        assert!(paged(&[0xee; 20], pages).unwrap().entries.is_empty());
+        // A page count that is not the file's.
+        assert!(matches!(paged(&present[0].0, pages - 1), Err(ReadError::Invalid(_))));
+        assert!(matches!(paged(&present[0].0, pages + 1), Err(ReadError::Invalid(_))));
+    }
+
+    #[test]
+    fn a_page_search_finds_records_at_the_ends_and_across_pages_and_refuses_disorder() {
+        let (.., slice, _) = spill(3);
+        let a = [7u8; 20];
+        let fp = fp_of(&a);
+        let record = |fp: [u8; 8], block: u64| AddressRecord {
+            fp,
+            entries: crate::records::Entries::Inline(vec![Entry { block, slot: 0, roles: 1 }]),
+        };
+        let search = |records: &[AddressRecord]| {
+            let file = crate::records::bucket_pages_file(records, 0);
+            let pages = file.len().div_ceil(PAGE_SIZE) as u64;
+            let (map, root) = files(&file);
+            let index = Index::new(&map, 1, [0; 20]);
+            (pages, block_on(index.search_bucket_pages(&a, &slice, root, pages)))
+        };
+        let many = |fp: [u8; 8], n: u64| (0..n).map(move |i| record(fp, 1 + i));
+        // The first and the last record of the bucket.
+        let (pages, got) = search(&[record(fp, 5)].into_iter().chain(many([0xff; 8], 2000)).collect::<Vec<_>>());
+        assert!(pages > 3);
+        assert_eq!(got.unwrap(), [record(fp, 5)]);
+        let (_, got) = search(&many([0; 8], 2000).chain([record(fp, 5)]).collect::<Vec<_>>());
+        assert_eq!(got.unwrap(), [record(fp, 5)]);
+        // Every record is below the address's, or above it.
+        assert!(search(&many([0; 8], 2000).collect::<Vec<_>>()).1.unwrap().is_empty());
+        assert!(search(&many([0xff; 8], 2000).collect::<Vec<_>>()).1.unwrap().is_empty());
+        // Records of the one fingerprint that run over a page boundary: all of them.
+        let mine: Vec<AddressRecord> = many(fp, 400).collect();
+        let (_, got) = search(&many([0; 8], 700).chain(mine.clone()).chain(many([0xff; 8], 700)).collect::<Vec<_>>());
+        assert_eq!(got.unwrap(), mine);
+        // And over more pages than any address needs.
+        let (_, got) = search(&many(fp, 5000).collect::<Vec<_>>());
+        assert!(matches!(got, Err(ReadError::Invalid(_))), "{got:?}");
+        // Pages out of order, where the search passes them.
+        let (_, got) = search(&many([0xff; 8], 1400).chain(many([0; 8], 1400)).collect::<Vec<_>>());
+        assert!(matches!(got, Err(ReadError::Invalid(_))), "{got:?}");
     }
 
     #[test]

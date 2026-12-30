@@ -19,6 +19,16 @@ its trust anchors and release checks.
 
 ## [Unreleased]
 
+### Security
+
+- **The publisher of an address index could crash the apps that read it.** The
+  address history on Swarm (off unless the user configures an importer key)
+  read a bucket's pages file of up to 256 MiB whole. A file of that size,
+  signed by the configured importer, would take an estimated 2 GB of memory and
+  so could end the app. Only the holder of that key could do it, not a Swarm
+  peer. A file above 1 MiB is now searched page by page for the one address
+  asked for, with one page in memory at a time (#1016).
+
 ### Added
 
 - **Ethereum mainnet is read from Swarm first**, on desktop and Android and in the
