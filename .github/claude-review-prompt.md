@@ -10,7 +10,9 @@ standing rules, especially:
   Trust). Flag any new code path that returns unverified data without
   saying so.
 - Data sources: devp2p, libp2p and, in the Rust engine, Swarm in
-  production; HTTP to a local client is debugging-only. No trusted-RPC
+  production; HTTP to a local client is debugging-only, except a
+  path to Swarm chunks that an embedding developer explicitly sets
+  (`.claude/agent/data-sources.md`). No trusted-RPC
   fallbacks. Data from Swarm is served only after a check against a
   block verified through a trust anchor (exceptions and limits in
   .claude/agent/data-sources.md).

@@ -85,7 +85,7 @@
   client will spin on it.
 
 ## Data sources
-- the only sources for data are devp2p, libp2p and Swarm; calling a local client via http may only be used for debugging purposes, it is not an option for production
+- the only sources for data are devp2p, libp2p and Swarm; calling a local client via http may only be used for debugging purposes, it is not an option for production (one exception, for Swarm chunks only: a path an embedding developer explicitly sets, below)
 - **Data from Swarm must be verifiable through the light client (owner's
   decision, 2026-12-26).** The Rust engine MAY answer from data it read on
   Swarm once it has checked that data, on the device, against a block its light
@@ -259,9 +259,10 @@
   this rule read again, it is not covered by it automatically.
   - **The reader is an embedded Swarm light node**: `ant`
     (https://github.com/freedom-hq/ant), linked into the engine, which reaches
-    Swarm over libp2p. By default never a separate Swarm process or a local
-    Bee/ant HTTP API (that stays the debug-only "local client over HTTP" of the
-    rule above, usable for debugging as before), and never a Swarm HTTP gateway
+    Swarm over libp2p. By default neither a separate Swarm process, nor a local
+    Bee/ant HTTP API (without the embedder's setting below it stays the
+    debug-only "local client over HTTP" of the rule above, usable for
+    debugging as before), nor a Swarm HTTP gateway
     (one operator's server, which sees every request with the user's IP).
     Shipped in the desktop and Android builds (owner's decision, 2026-11-24).
     That is the default, as decentralised as possible. An embedding
@@ -291,7 +292,11 @@
       given as it checks the embedded node's (a content-addressed chunk
       against its address, a SOC against its address and its owner's
       signature, every record by the decoder's checks), so whatever the
-      path, it is transport only and trusted for nothing. What the
+      path, it is transport only and trusted for nothing. A single path
+      can still withhold a chunk, or hold back the newer update of a
+      feed: it cannot forge, but it is then one operator and not the
+      peers asked. The limits that bound a peer doing so (the 60
+      seconds, a miss is not an answer, named gaps) bound it too. What the
       embedded node guarantees (outbound only, no DNS, pinned bootnodes,
       public dials only, nothing under Tor routing) is on such a path
       the embedder's to decide and to tell its users. A set path is
