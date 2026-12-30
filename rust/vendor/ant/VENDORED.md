@@ -30,10 +30,12 @@ repository, reviewed like code.
 
 The copy is upstream's at the commit above plus exactly these patches, applied in order by
 `scripts/vendor_ant.sh` from `rust/vendor/ant-patches/` (owner's decision, 2026-11-24: "Patch
-the vendored copy in Myotis now, and send the same changes upstream"). Each is the change of
-an upstream PR, rebased onto the commit above and limited to the vendored files. **A patch
-goes when upstream merges its PR**: the next re-vendor to a commit that contains it drops the
-patch file and its entry here (the script stops on a patch that no longer applies).
+the vendored copy in Myotis now, and send the same changes upstream", said of the first two).
+0001 to 0003 are each the change of an upstream PR, rebased onto the commit above and limited
+to the vendored files. A patch may also be carried without one: sending it upstream is an
+aspiration, and nothing is sent without the owner's word (owner's decision, 2026-12-30). **A
+patch goes when upstream has the change**: the next re-vendor to a commit that contains it
+drops the patch file and its entry here (the script stops on a patch that no longer applies).
 
 - `ant-patches/0001-outbound-only-node.patch`, freedom-hq/ant#269, upstream PR
   https://github.com/freedom-hq/ant/pull/276. `NodeConfig::outbound_only` /
@@ -65,10 +67,11 @@ patch file and its entry here (the script stops on a patch that no longer applie
   network lives on a LAN and keeps `allow_private_dials`). The PR's row in ant's
   `docs/ffi-parity-audit.md` is not vendored, so the patch leaves it out.
 
-- `ant-patches/0004-raw-chunk-accounting.patch`, not sent upstream yet (ant's `main` has the
+- `ant-patches/0004-raw-chunk-accounting.patch`, not sent upstream (ant's `main` has the
   gap at `dc2d087c`, 0.5.81). `ControlCommand::GetChunkRaw`, the one command `rust/swarm`
   uses, hands its fetcher the shared accounting mirror and the pseudosettle driver's channel,
-  as every other read does. Why: without them the debt of these reads is never recorded, so
+  as every other read does, and lets the read wait up to two seconds for credit when every
+  peer is out of it. Why: without them the debt of these reads is never recorded, so
   the free refresh is never asked for, and each peer refuses after a few chunks ("debt limit
   reached") until it disconnects. Measured on mainnet, 2026-12-30
   (docs/ideas/swarm-client-part9.md).
@@ -83,9 +86,9 @@ and scripts.
 
 ## Rules
 
-- **Never edit these files by hand.** Myotis carries no fork of ant: a fix goes upstream,
-  and until upstream merges it, it is a patch in `rust/vendor/ant-patches/` (named and
-  explained above, with its upstream PR), never an edit of the copy. `scripts/vendor_ant.sh
+- **Never edit these files by hand.** A fix is a patch in
+  `rust/vendor/ant-patches/` (named and explained above, with its upstream PR if it has
+  one), never an edit of the copy. `scripts/vendor_ant.sh
   --check` finds any change that is neither upstream's nor a listed patch's.
 - **Moving to another commit:** `scripts/vendor_ant.sh <commit>`, then let Cargo update
   `rust/swarm/Cargo.lock` (`cargo update --manifest-path rust/swarm/Cargo.toml -p ant-node`,
