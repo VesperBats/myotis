@@ -110,14 +110,15 @@ allocation. None does.
   logs), `serde_json` (the catalog), `blst`, libp2p. The engine bounds what it hands
   them (sizes, counts, a zstd window no larger than the decoded length), and the alloy
   decoders already face every devp2p peer. A panic inside one would still abort.
-  Fuzzing `ruzstd` on publisher bytes is the one worth doing before Swarm is on by
-  default; noted for part 9.
+  Fuzzing `ruzstd` on publisher bytes is the one worth doing first. It was not done
+  before the default of v0.1.28 (the owner's acceptance above) and is part of
+  VesperBats/myotis#1015.
 - **The rest of the node's `behaviour.rs`** was read by pattern only: lines 1 to 1218,
   1651 to 2069, 2379 to 3251 and 3308 to 8478 (external addresses and UPnP, which
   outbound-only turns off; the status builders; every control command but
   `GetChunkRaw`). Not read at all: `routing.rs` beyond its proximity
-  functions, `peerstore.rs`, `pullsync.rs`, the full bodies of the inbound
-  pseudosettle and swap handlers. One bound was not verified: each inbound hive or
+  functions, `peerstore.rs`, `pullsync.rs`, `swap.rs` outside lines 3034 to 3105 (the
+  inbound handlers for pricing and pseudosettle are in `sinks.rs`, which was read). One bound was not verified: each inbound hive or
   pricing stream gets a task that buffers up to 128 KiB for 15 seconds, and how many a
   peer may open rests on the yamux and libp2p-stream limits, which were not read.
 - **Whether reading is the audit the rule asks for** ("the code that `ant` runs on

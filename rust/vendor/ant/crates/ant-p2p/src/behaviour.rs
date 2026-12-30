@@ -3300,7 +3300,13 @@ fn handle_control_command(
                     builder = builder.with_accounting(acc);
                 }
                 let fetcher = builder;
-                let reply = match fetcher.fetch(reference).await {
+                // Every peer admits a few chunks before its refresh: a burst waits for
+                // the next one, as the joins do, but not for long, since this is one
+                // chunk that somebody waits for.
+                let reply = match fetcher
+                    .fetch_waiting_for_credit(reference, RAW_CREDIT_WAIT)
+                    .await
+                {
                     Ok(wire) => {
                         debug!(
                             target: "ant_p2p",
@@ -6889,6 +6895,10 @@ fn is_final_miss(e: &(dyn std::error::Error + 'static)) -> bool {
         .is_some_and(ant_retrieval::fetcher::FetchExhausted::corroborated_missing)
 }
 
+/// How long a `GetChunkRaw` read waits for free credit when every candidate peer is
+/// out of it: two of bee's one-second refreshes.
+const RAW_CREDIT_WAIT: Duration = Duration::from_secs(2);
+
 /// Terminal ack for a `/bytes` or `/bzz` retrieval that failed before
 /// its stream started, or for a single-chunk `GetChunkRaw` read (issue
 /// #146), typed off the fetcher's error behind `e` rather than its
@@ -6900,10 +6910,7 @@ fn is_final_miss(e: &(dyn std::error::Error + 'static)) -> bool {
 ///   502 that Freedom retries for ~50 s;
 /// - the last answer was a miss but the peer pool was starved →
 ///   [`ControlAck::NotReady`] (503): one cold peer's "not found" is not
-///   the network's answer (#114), so it must not read as a 404 either.
-///   `GetChunkRaw` never reaches this arm: its fetcher has no accounting
-///   attached, so no peer is overdraft-skipped and the pool is never
-///   reported starved;
+///   the network's answer (#114), so it must not read as a 404 either;
 /// - anything else → [`ControlAck::Error`], as before.
 fn pre_stream_failure_ack(message: String, e: &(dyn std::error::Error + 'static)) -> ControlAck {
     match ant_retrieval::fetcher::FetchExhausted::find(e) {

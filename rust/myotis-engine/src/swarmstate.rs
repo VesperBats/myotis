@@ -365,8 +365,9 @@ impl<S: RawChunks> SwarmState<S> {
                 let read = tokio::time::timeout(READY_LOOKUP, this.0.fetch.soc(&owner, &id, true)).await;
                 // A lookup that failed says nothing about the record: asked again soon.
                 let failed = matches!(read, Ok(Err(FetchError::Failed(_))));
-                // Nor does one the node did not make.
-                let made = ready && !matches!(read, Ok(Err(FetchError::NotReady(_) | FetchError::Stopped)));
+                // Nor does one the node did not make. (A node with peers that says it is
+                // not ready is out of free credit with all of them: that counts.)
+                let made = ready && !matches!(read, Ok(Err(FetchError::Stopped)));
                 let found = match read {
                     Ok(Ok(payload)) => Ready::decode(&payload).ok(),
                     _ => None,
@@ -973,8 +974,8 @@ pub fn settings_changed(settings: crate::swarmsettings::Settings) {
 /// Ethereum mainnet; nothing otherwise. The state, block and transaction readers on the
 /// chain's `reader`, the light-client reader in `lc`, the slot of the chain's config that
 /// its sync loop reads. Each asks the host's settings (`swarmsettings`) whenever it is
-/// asked, and reads nothing while its dataset is off; all are on unless a host turns
-/// one on. `dir`: the engine's data directory, where the catalogs read are kept.
+/// asked, and reads nothing while its dataset is off; all are on until a host sets
+/// them, in a build with the reader (`swarmsettings::Settings::INITIAL`). `dir`: the engine's data directory, where the catalogs read are kept.
 ///
 /// With them runs a keeper, for as long as that `reader` lives (a chain that pauses or stops
 /// drops its reader, and the keeper ends with it; a resume installs anew): while a
@@ -1269,11 +1270,17 @@ mod tests {
         never: Mutex<HashSet<[u8; 32]>>,
         /// Seconds a miss takes: up to half a minute on the real network.
         miss: std::sync::atomic::AtomicU64,
+        /// The peers the node says it has.
+        peers: std::sync::atomic::AtomicU32,
         /// What every read fails with instead, if set.
         refuses: Mutex<Option<fn() -> myotis_swarm::SwarmError>>,
     }
 
     impl RawChunks for Stuck {
+        fn peers(&self) -> Option<u32> {
+            Some(self.peers.load(Ordering::Relaxed))
+        }
+
         fn raw(&self, address: [u8; 32], expect_missing: bool) -> impl std::future::Future<Output = Result<Option<Vec<u8>>, myotis_swarm::SwarmError>> + Send {
             let stuck = self.never.lock().unwrap().contains(&address);
             let read = self.store.raw(address, expect_missing);
@@ -1296,7 +1303,7 @@ mod tests {
 
     /// A reader of `w`'s dataset over a store that can get stuck, with a clock in `now`.
     fn stuck_reader(w: &World, now: &Arc<std::sync::atomic::AtomicU64>) -> (SwarmState<Stuck>, Arc<Stuck>) {
-        let stuck = Arc::new(Stuck { store: Store::default(), never: Mutex::default(), miss: Default::default(), refuses: Mutex::default() });
+        let stuck = Arc::new(Stuck { store: Store::default(), never: Mutex::default(), miss: Default::default(), peers: 24.into(), refuses: Mutex::default() });
         *stuck.store.chunks.lock().unwrap() = w.store.chunks.lock().unwrap().clone();
         let source = reader(w).catalogs().lock().unwrap().clone();
         let clock = Arc::clone(now);
@@ -1399,14 +1406,16 @@ mod tests {
         let w = world(2);
         let now = Arc::new(std::sync::atomic::AtomicU64::new(NOW));
         let (state, stuck) = stuck_reader(&w, &now);
-        let refusals: [fn() -> myotis_swarm::SwarmError; 2] = [|| myotis_swarm::SwarmError::NotReady("no peers".into()), || myotis_swarm::SwarmError::Stopped];
-        for e in refusals {
-            *stuck.refuses.lock().unwrap() = Some(e);
-            paused().block_on(async {
-                follow(&state, &now, 1).await;
-                assert_eq!(state.0.reach.lock().unwrap().dry, 0);
-            });
+        let not_ready: fn() -> myotis_swarm::SwarmError = || myotis_swarm::SwarmError::NotReady("no peers".into());
+        let stopped: fn() -> myotis_swarm::SwarmError = || myotis_swarm::SwarmError::Stopped;
+        let dry = || state.0.reach.lock().unwrap().dry;
+        for (refuses, peers) in [(not_ready, 0), (stopped, 24)] {
+            *stuck.refuses.lock().unwrap() = Some(refuses);
+            stuck.peers.store(peers, Ordering::Relaxed);
+            paused().block_on(follow(&state, &now, 1));
+            assert_eq!(dry(), 0);
         }
+        stuck.peers.store(24, Ordering::Relaxed);
         *stuck.refuses.lock().unwrap() = None;
         now.store(NOW, Ordering::Relaxed);
         paused().block_on(async {

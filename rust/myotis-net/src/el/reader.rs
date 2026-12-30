@@ -6483,8 +6483,7 @@ impl ElReader {
         let window = self.anchored_header_window(target_num, top).await?;
         let vh = window.into_iter().next().ok_or_else(|| PoolReadError::Fatal("empty header window".to_string()))?;
         let Some(source) = self.block_source() else { return Ok((vh, None, None)) };
-        // The receipts' check needs the body's count: their bytes count as an answer.
-        let receipts = source.first(File::Receipts, (vh.header.number, vh.hash, vh.header.timestamp), Some);
+        let receipts = source.receipts_beside((vh.header.number, vh.hash, vh.header.timestamp));
         let (body, receipts) = futures::future::join(
             tokio::time::timeout(SOURCE_FIRST_BUDGET, self.sourced_body(SourceTurn::First, &vh.header, vh.hash)),
             tokio::time::timeout(SOURCE_FIRST_BUDGET, receipts),

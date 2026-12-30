@@ -488,7 +488,8 @@ uniffi::setup_scaffolding!();
 ///      `false` when left out; anything else is the permanent -32602, as is a dataset
 ///      turned on in a build without the Swarm reader. It replaces the environment
 ///      switches of the builds before it (`MYOTIS_SWARM_STATE`, `_LC`, `_BLOCKS`,
-///      `_TX`), which are no longer read. All off until a host sets it. An additive
+///      `_TX`), which are no longer read. Until a host sets it all are on in a
+///      build with the Swarm reader (part 9), off in any other. An additive
 ///      function, bumped so a host that sets it is never paired with an engine that
 ///      lacks it. The Java and Go engines refuse it. `"latestMaxAgeSeconds"` (0 to 60,
 ///      60 when left out; more is refused): with `state` on, `latest` is the newest

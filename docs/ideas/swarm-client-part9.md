@@ -101,4 +101,7 @@ node was ready within 75 seconds of the start. A transaction 1,000 and one 30,00
 back were found through the index in 15 to 16 seconds each; one 400,000 back was not found
 (the index does not reach it).
 
-Not tested yet: a phone, a metered or slow connection, the data used.
+Not tested yet: a phone, a metered or slow connection, the data used. Two things to look at
+there: the node is stopped at every pause and joins Swarm again from the pinned bootnodes at
+every resume (it keeps no list of peers), and what its 24 peers and the lookup in every slot
+cost in data and battery.

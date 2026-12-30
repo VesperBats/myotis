@@ -152,7 +152,9 @@ pub fn needs_dns(addr: &Multiaddr) -> bool {
 pub enum SwarmError {
     /// The node is not running (its runtime could not start, or the node stopped).
     Stopped,
-    /// The node has no usable peers yet (a cold start); worth a retry.
+    /// The node has no peer to ask: none is connected yet (a cold start), or every one
+    /// is out of free credit and two seconds of waiting freed none (a burst of reads).
+    /// Worth a retry.
     NotReady(String),
     /// Anything else ant reported, or an answer of an unexpected kind.
     Failed(String),
@@ -493,6 +495,13 @@ mod tests {
         ));
         assert!(matches!(
             err("no peers available; wait for handshakes to complete"),
+            Miss::Error(SwarmError::NotReady(_))
+        ));
+        // Out of credit with every peer after a "not found" or two: not a miss.
+        assert!(matches!(
+            classify(ControlAck::NotReady {
+                message: "retrieval: all peers failed for chunk ab after 1 attempts (last: remote: storage: not found)".into()
+            }),
             Miss::Error(SwarmError::NotReady(_))
         ));
         // A peer's own text inside an exhausted fetch is not the node's "not ready".

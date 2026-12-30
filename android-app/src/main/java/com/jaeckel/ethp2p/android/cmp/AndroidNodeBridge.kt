@@ -213,8 +213,7 @@ class AndroidNodeController(
     // the preference is in force after the push, on that thread.
     override fun applySwarmSettings(applied: (Boolean) -> Unit) {
         Thread({
-            val outcome = NodeService.applySwarmSettings(appContext)
-            applied(NodeService.swarmFirst(appContext) && !outcome.startsWith("refused"))
+            applied(NodeService.applySwarmSettings(appContext).switchOn)
         }, "swarm-settings").apply { isDaemon = true }.start()
     }
 

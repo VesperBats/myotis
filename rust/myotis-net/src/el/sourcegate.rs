@@ -312,9 +312,24 @@ impl GatedBlocks {
         (number, hash, timestamp): (u64, [u8; 32], u64),
         check: impl FnOnce(Vec<u8>) -> Option<U> + Send + 'static,
     ) -> Answer<U> {
+        through(self.gate_of(timestamp), || self.ask(file, number, hash), check)
+    }
+
+    /// The receipts' bytes for a caller that asks for the body of the same block with
+    /// [`Self::first`] at the same time, unless that goes to the peers. Their check needs
+    /// the body, so they say nothing to the gate: the body's read alone decides.
+    pub fn receipts_beside(&self, (number, hash, timestamp): (u64, [u8; 32], u64)) -> blocksource::Answer {
+        let closed = self.gate_of(timestamp).state.lock().map_or(true, |state| state.closed);
+        if closed {
+            return Box::pin(std::future::ready(None));
+        }
+        self.ask(File::Receipts, number, hash)
+    }
+
+    /// The gate of a block with `timestamp`.
+    fn gate_of(&self, timestamp: u64) -> &Arc<Gate> {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let gate = if now.saturating_sub(timestamp) < NEWEST.as_secs() { &self.newest } else { &self.older };
-        through(gate, || self.ask(file, number, hash), check)
+        if now.saturating_sub(timestamp) < NEWEST.as_secs() { &self.newest } else { &self.older }
     }
 
     /// The file from the source whatever its gates say: no peer served it.
@@ -496,6 +511,17 @@ mod tests {
         secs(2).await;
         assert_eq!(read(&blocks).await, AT_ONCE, "a trial whose file does not verify");
         assert_eq!(src.asked(), SLOW_MISSES + 1);
+        // Nor do receipts asked for beside such a body, which nobody has checked yet.
+        let (src, blocks) = source(true, 1_000);
+        let bad = || blocks.first(File::Body, (1, [0; 32], OLD), |_| None::<Vec<u8>>);
+        for _ in 0..SLOW_MISSES {
+            let (receipts, body) = futures::future::join(blocks.receipts_beside((1, [0; 32], OLD)), bad()).await;
+            assert_eq!((receipts, body), (Some(vec![1]), None));
+        }
+        assert_eq!(src.asked(), 2 * SLOW_MISSES);
+        assert_eq!(blocks.receipts_beside((1, [0; 32], OLD)).await, None);
+        assert_eq!(read(&blocks).await, AT_ONCE);
+        assert_eq!(src.asked(), 2 * SLOW_MISSES, "neither is asked for while it is closed");
     }
 
     #[tokio::test(start_paused = true)]
