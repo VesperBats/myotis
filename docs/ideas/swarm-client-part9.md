@@ -56,6 +56,14 @@ found within five minutes. Lookups of a node that has too few peers do not count
 **Light-client updates** are read by the sync loop and not by calls. They keep the fixed
 pauses of part 4 (a minute after a miss).
 
+**`latest` while the state gate is closed** is the light client's head: the peers answer
+then, and could answer nothing newer at Swarm's older block. The source is tried at the
+newest block it holds itself (`StateSource::try_at`, from the follower every three seconds,
+at the gate's waits), since reads at the head cannot be the try.
+
+**Starting over.** A new node (after a pause, Tor routing or an ended node) and any change of
+the settings open the gates and end the waits at once.
+
 **Stale is not a failure.** Whether Swarm's newest block may serve `latest` is decided for
 each read from what is known then (part 7: 60 seconds), at no cost.
 

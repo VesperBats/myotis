@@ -860,17 +860,9 @@ impl<S: RawChunks> StateSource for SwarmState<S> {
 /// once.
 pub struct EngineNode;
 
-fn mainnet_node() -> Option<Arc<myotis_swarm::SwarmNode>> {
-    match crate::swarmnode::current() {
-        Some((crate::swarmnode::Network::Mainnet, node)) => Some(node),
-        // A local network holds none of the datasets the catalog names.
-        _ => None,
-    }
-}
-
 impl RawChunks for EngineNode {
     fn raw(&self, address: [u8; 32], expect_missing: bool) -> impl std::future::Future<Output = Result<Option<Vec<u8>>, myotis_swarm::SwarmError>> + Send {
-        let node = mainnet_node();
+        let node = crate::swarmnode::mainnet();
         async move {
             match node {
                 Some(node) => node.chunk(address, expect_missing).await,
@@ -880,7 +872,7 @@ impl RawChunks for EngineNode {
     }
 
     fn peers(&self) -> Option<u32> {
-        Some(mainnet_node().map_or(0, |node| node.connected_peers()))
+        Some(crate::swarmnode::mainnet().map_or(0, |node| node.connected_peers()))
     }
 }
 
@@ -912,23 +904,31 @@ fn latest_from_swarm(settings: crate::swarmsettings::Settings) -> bool {
 }
 
 /// Tells `reader` where `latest` may be served: at the newest block the state dataset
-/// holds, while the settings allow it and the node can be asked; else at the light
-/// client's head. The reader's anchor takes that block only if it attests it, it is an
+/// holds, while the settings allow it, the node can be asked and state reads are asked
+/// of it first (its gate is open: with the peers answering, `latest` would only be older);
+/// else at the light client's head. While that gate is closed, the source is tried at its
+/// own newest block. The reader's anchor takes that block only if it attests it, it is an
 /// ancestor of its head and no older than the limit, and never takes `latest` back
 /// (`ExecAnchor::serve_latest_at`).
 fn follow_latest<S: RawChunks>(state: &SwarmState<S>, reader: &myotis_net::el::reader::ElReader) {
     let settings = crate::swarmsettings::get();
-    let asked = latest_from_swarm(settings) && !state.0.fetch.peers().is_some_and(|peers| peers < crate::swarmsettings::READY_PEERS);
+    let asked = settings.state && !crate::swarmnode::tor_on() && !state.0.fetch.peers().is_some_and(|peers| peers < crate::swarmsettings::READY_PEERS);
+    let open = reader.state_source_open();
+    // Looked for only where it is used: to serve `latest` at, or for a try.
+    let asked = asked && (latest_from_swarm(settings) || !open);
     let newest = match (asked, reader.light_client_head_number()) {
         (true, Some(head)) => state.newest(head),
         _ => None,
     };
+    if let (false, Some(ready)) = (open, &newest) {
+        reader.try_state_source_at(ready.state_root.0, ready.block);
+    }
     // Under the settings' lock, so that a change by the host is not written over with
     // what was read before it.
     crate::swarmsettings::with(|now| {
         let allowed = latest_from_swarm(now);
         reader.set_latest_max_age(if allowed { now.latest_max_age_secs } else { 0 });
-        reader.serve_latest_at(newest.filter(|_| allowed).map(|ready| (ready.block, ready.block_hash.0, ready.state_root.0)));
+        reader.serve_latest_at(newest.filter(|_| allowed && open).map(|ready| (ready.block, ready.block_hash.0, ready.state_root.0)));
     });
 }
 
@@ -942,13 +942,18 @@ pub fn catalog_in_use() -> Option<(Option<(String, u64)>, Option<u64>)> {
     Some((current.feed.map(|(owner, index)| (format!("{owner:#x}"), index)), current.at))
 }
 
-/// The host changed the settings (called while they cannot change again): the state
+/// The host set the settings, to others than before if `changed` (called while they cannot
+/// change again): the state
 /// reader's own switch follows at once, so does the block `latest` is served at, and
-/// with every dataset off the node is no longer wanted. The other readers ask the settings when they are asked; a node that
-/// is wanted again is the keeper's to start.
-pub fn settings_changed(settings: crate::swarmsettings::Settings) {
+/// with every dataset off the node is no longer wanted. The other readers ask the settings
+/// when they are asked; a node that is wanted again is the keeper's to start.
+pub fn settings_changed(settings: crate::swarmsettings::Settings, changed: bool) {
     if let Some(state) = STATE.get() {
         state.set_on(settings.state);
+        // What is on now is asked at once, however it did before.
+        if changed {
+            state.start_over();
+        }
     }
     // `latest` follows from this call: the limit in force, and the light client's head
     // again where Swarm's block may no longer be served.
@@ -975,7 +980,8 @@ pub fn settings_changed(settings: crate::swarmsettings::Settings) {
 /// chain's `reader`, the light-client reader in `lc`, the slot of the chain's config that
 /// its sync loop reads. Each asks the host's settings (`swarmsettings`) whenever it is
 /// asked, and reads nothing while its dataset is off; all are on until a host sets
-/// them, in a build with the reader (`swarmsettings::Settings::INITIAL`). `dir`: the engine's data directory, where the catalogs read are kept.
+/// them, in a build with the reader (`swarmsettings::Settings::INITIAL`). `dir`: the
+/// engine's data directory, where the catalogs read are kept.
 ///
 /// With them runs a keeper, for as long as that `reader` lives (a chain that pauses or stops
 /// drops its reader, and the keeper ends with it; a resume installs anew): while a
@@ -1040,7 +1046,7 @@ pub fn install(
                 crate::swarmnode::set_wanted(crate::swarmnode::Reader::State, wanted);
             });
             if wanted && !crate::swarmnode::tor_on() {
-                state.keep(dir.as_deref(), &running).await;
+                state.keep(dir.as_deref(), install, &running).await;
             }
             tokio::time::sleep(KEEPER_TICK).await;
         }
@@ -1068,21 +1074,44 @@ impl<S: RawChunks> SwarmState<S> {
 }
 
 impl SwarmState<EngineNode> {
+    /// Forgets what the reads through an earlier node came to: the readers' gates and the
+    /// waits between lookups of the newest block.
+    fn start_over(&self) {
+        if let Ok(mut reach) = self.0.reach.lock() {
+            reach.dry = 0;
+            reach.quiet.succeeded();
+        }
+        if let Ok(readers) = READERS.lock() {
+            for reader in readers.iter().filter_map(std::sync::Weak::upgrade) {
+                reader.sources_start_over();
+            }
+        }
+    }
+
     /// One round of the keeper: a node that runs, and a catalog that is up to date.
-    async fn keep(&self, dir: Option<&std::path::Path>, running: &(dyn Fn() -> bool + Sync)) {
+    /// `install`: the install this keeper came with.
+    async fn keep(&self, dir: Option<&std::path::Path>, install: u64, running: &(dyn Fn() -> bool + Sync)) {
         // A local Swarm network holds none of the datasets: no node is started for it.
         if crate::swarmnode::network() != crate::swarmnode::Network::Mainnet {
             return;
         }
-        if crate::swarmnode::current().is_none() {
+        // One of another network, or whose task has ended, is none for the datasets.
+        if crate::swarmnode::mainnet().is_none() {
             // Starting a node builds its runtime: not on an async worker.
             let started = tokio::task::spawn_blocking(|| crate::swarmnode::node().map(|_| ())).await;
             if let Ok(Err(e)) = started {
                 tracing::debug!(error = ?e, "state1: the Swarm node did not start");
             }
-            // The chain was paused while the node started: no node outlives it.
+            // What the reads of an earlier node came to says nothing about this one.
+            self.start_over();
             if !running() {
-                crate::swarmnode::stop();
+                // The chain was paused while the node started. No node outlives the
+                // chains; but a resume has a keeper of its own, whose node this is now,
+                // and another chain that runs may be reading its history through it.
+                if self.0.installs.load(Ordering::SeqCst) == install {
+                    crate::swarmnode::set_wanted(crate::swarmnode::Reader::State, false);
+                    crate::host::stop_swarm_if_idle();
+                }
             } else {
                 // The host turned every dataset off while it started: the readers no
                 // longer want it (under the settings' lock, as the keeper's tick).
@@ -1101,7 +1130,9 @@ impl SwarmState<EngineNode> {
         // The read runs on a copy: no lock is held across it, and reads go on meanwhile.
         let Some(mut catalogs) = self.0.catalogs.lock().ok().map(|c| c.clone()) else { return };
         let did = crate::swarmcatalog::refresh(&mut catalogs, &self.0.fetch, now, CATALOG_READ).await;
-        if did != crate::swarmcatalog::Refreshed::Asked {
+        // A read cut short by a pause, by Tor or with its node was no try: the next one
+        // is not to wait an hour for it.
+        if did != crate::swarmcatalog::Refreshed::Asked || !running() || crate::swarmnode::tor_on() || crate::swarmnode::mainnet().is_none() {
             return;
         }
         if let Ok(mut tried) = self.0.catalog_tried.lock() {

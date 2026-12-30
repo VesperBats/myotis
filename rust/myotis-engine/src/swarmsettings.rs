@@ -166,11 +166,7 @@ pub const READY_PEERS: u32 = 4;
 fn node_peers() -> Option<u32> {
     #[cfg(feature = "swarm")]
     {
-        match crate::swarmnode::current() {
-            // A node whose task has ended is not one that can be asked.
-            Some((crate::swarmnode::Network::Mainnet, node)) if node.is_running() => Some(node.connected_peers()),
-            _ => None,
-        }
+        crate::swarmnode::mainnet().map(|node| node.connected_peers())
     }
     #[cfg(not(feature = "swarm"))]
     {
@@ -244,13 +240,15 @@ pub fn set_json(json: &str) -> String {
             let Ok(mut current) = SETTINGS.lock() else {
                 return eljson::error_json("Swarm settings lock poisoned");
             };
-            if *current != settings {
+            #[cfg_attr(not(feature = "swarm"), allow(unused_variables))]
+            let changed = *current != settings;
+            if changed {
                 tracing::info!(?settings, "Swarm settings changed");
             }
             *current = settings;
             // Under the lock, so that of two changes the later one's switches stand.
             #[cfg(feature = "swarm")]
-            crate::swarmstate::settings_changed(settings);
+            crate::swarmstate::settings_changed(settings, changed);
             "{}".to_string()
         }
         Err(why) => eljson::invalid_params_json(&why),

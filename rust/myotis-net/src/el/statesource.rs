@@ -38,6 +38,22 @@ pub trait StateSource: Send + Sync + 'static {
         true
     }
 
+    /// Whether reads are asked of this source first now: not while it is switched off,
+    /// nor while it is left alone because it does not deliver
+    /// ([`sourcegate`](super::sourcegate)). `latest` is served at the source's block only
+    /// while it is.
+    fn open(&self) -> bool {
+        self.on()
+    }
+
+    /// Lets a source that is left alone try itself at `block` with `state_root`, a block it
+    /// says it holds, if a try is due. (A read of the latest data cannot be the try: it is
+    /// then at the light client's head, which a source on Swarm does not hold yet.)
+    fn try_at(&self, _state_root: [u8; 32], _block: u64) {}
+
+    /// Forgets that it did not deliver: the node or the settings behind it changed.
+    fn start_over(&self) {}
+
     /// How old, by its timestamp, the block may be that this source answers the latest
     /// data from: [`STALE_AFTER_SECS`] at most, less where the host prefers the peers'
     /// newer block, 0 for never (the peers alone answer the latest data).
