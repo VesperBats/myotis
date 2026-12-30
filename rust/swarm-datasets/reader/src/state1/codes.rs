@@ -43,7 +43,14 @@ pub fn find(
                 separators,
             } => {
                 let i = separators.partition_point(|s| s[..] <= want[..]) as u32;
-                (height - 1, first + i)
+                // The decoder refuses an index of height 0 and a child number that does not
+                // fit; checked here too, since the walk ends only as the height goes down.
+                height
+                    .checked_sub(1)
+                    .zip(first.checked_add(i))
+                    .ok_or_else(|| {
+                        CodeTreeMismatch(format!("an index of height {height} at child {first}"))
+                    })?
             }
         };
         node = CodeTree::decode(&fetch(id::at(chain, level, hash, below, i))?)?;

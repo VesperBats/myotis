@@ -4,6 +4,7 @@
 //! read at every version and must give the state's value, or zero.
 
 use super::super::account::EMPTY_ROOT;
+use super::super::history::relabelled;
 use super::super::records::Cut;
 use super::super::slice::{Reuse, Rules, Search};
 use super::super::sslice::{
@@ -555,6 +556,57 @@ fn a_gone_account_drops_its_storage() {
         .slot(&A, &lie, &pos(0), &mut |id| h.fetch(id))
         .unwrap_err();
     assert!(e.is::<StorageMismatch>(), "{e:#}");
+}
+
+/// Records whose keys all start with another nibble than their place does: refused where the
+/// read uses them, never read as an unset slot.
+#[test]
+fn a_storage_record_with_the_keys_of_another_place_is_refused() {
+    let s0 = slots(0, 400, 5);
+    let s1 = with(s0.clone(), |s| set(s, 1, 42));
+    let s2 = with(s1.clone(), |s| {
+        for p in 0..40 {
+            set(s, p, p + 1000);
+        }
+    });
+    let keys: Vec<B256> = (0..400).map(|p| slot_key(&pos(p))).collect();
+    let mut refused = 0;
+    for form in [Form::Large(3), Form::Large(6)] {
+        let mut h = History::new(
+            Cut::Mainnet,
+            one(A, [&s0, &s1, &s2].map(|s| (form, s.clone())).to_vec()),
+        );
+        let v = h.version(S + 2, &[0, 0]);
+        let acc = account(&s2);
+        for p in [1, 20, 300] {
+            let used = RefCell::new(BTreeSet::new());
+            let want = v
+                .slot(&A, &acc, &pos(p), &mut |id| {
+                    used.borrow_mut().insert(id);
+                    h.fetch(id)
+                })
+                .unwrap();
+            assert_ne!(want, U256::ZERO);
+            for bad in used.into_inner() {
+                let Some(rec) = relabelled(&h.records[&bad], &keys) else {
+                    continue;
+                };
+                let got = v.slot(&A, &acc, &pos(p), &mut |id| {
+                    if id == bad {
+                        Ok(rec.clone())
+                    } else {
+                        h.fetch(id)
+                    }
+                });
+                // A slice may hold a change of another slot alone, which this read passes by.
+                match got {
+                    Ok(got) => assert_eq!(got, want, "slot {p}"),
+                    Err(_) => refused += 1,
+                }
+            }
+        }
+    }
+    assert!(refused >= 6, "{refused}");
 }
 
 /// Any byte of any record a read uses, changed: refused, or the same value.

@@ -338,3 +338,18 @@ pub fn read_in(
     let v = OpenVersion::open(CHAIN, root, &mut fetch)?;
     v.account(key, &mut fetch)
 }
+
+/// The record `rec` with the first nibble of every key of `keys` in it changed, or `None`
+/// when it holds none. All of them change alike, so they stay in order.
+#[cfg(test)]
+pub(crate) fn relabelled(rec: &[u8], keys: &[B256]) -> Option<Vec<u8>> {
+    let mut out = rec.to_vec();
+    let mut found = false;
+    for at in 0..rec.len().saturating_sub(31) {
+        if keys.iter().any(|k| rec[at..at + 32] == k[..]) {
+            out[at] ^= 0x10;
+            found = true;
+        }
+    }
+    found.then_some(out)
+}

@@ -6504,7 +6504,7 @@ impl ElReader {
         &self,
         target_num: u64,
         top: WindowTop,
-    ) -> Result<(crate::el::eth::messages::VerifiedHeader, Option<crate::el::eth::messages::BlockBody>, Option<Vec<u8>>), PoolReadError> {
+    ) -> Result<(crate::el::eth::messages::VerifiedHeader, Option<crate::el::eth::messages::BlockBody>, Option<Arc<Vec<u8>>>), PoolReadError> {
         let window = self.anchored_header_window(target_num, top).await?;
         let vh = window.into_iter().next().ok_or_else(|| PoolReadError::Fatal("empty header window".to_string()))?;
         let Some(source) = self.block_source() else { return Ok((vh, None, None)) };
@@ -21064,13 +21064,13 @@ mod pre_broadcast_tests {
         fn body(&self, number: u64, hash: [u8; 32]) -> crate::el::blocksource::Answer {
             self.asked.lock().unwrap().push(("body", number, hash));
             let answer = self.body.clone();
-            Box::pin(async move { answer })
+            Box::pin(async move { answer.map(Arc::new) })
         }
 
         fn receipts(&self, number: u64, hash: [u8; 32]) -> crate::el::blocksource::Answer {
             self.asked.lock().unwrap().push(("receipts", number, hash));
             let answer = self.receipts.clone();
-            Box::pin(async move { answer })
+            Box::pin(async move { answer.map(Arc::new) })
         }
     }
 

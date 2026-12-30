@@ -242,7 +242,10 @@ impl OpenVersion {
         check_root(rebuilt_root, self.state_root)?;
 
         match rep {
-            Rep::Leaves(accounts) => Ok(lookup(&accounts, key)),
+            Rep::Leaves(accounts) => {
+                let bits = if cut == Cut::Mainnet { 23 } else { 0 };
+                lookup(&accounts, key, bits)
+            }
             Rep::Nodes(sources) => {
                 let (mine, top_path) = match cut {
                     Cut::Mainnet => ((k[5] & 1) as usize, k[..6].to_vec()),
@@ -471,7 +474,7 @@ impl OpenVersion {
                         rebuilt(&accounts, child.len())? == expect,
                         "state1: node record's accounts do not rebuild the node its parent names"
                     );
-                    return Ok(lookup(&accounts, &pack(k)));
+                    return lookup(&accounts, &pack(k), 4 * child.len());
                 }
                 Held::Node(n, mask) => {
                     ensure!(

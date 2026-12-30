@@ -183,7 +183,7 @@ impl<S: RawChunks> SwarmBlocks<S> {
         };
         Box::pin(async move {
             let ended = result.wait_for(Option::is_some).await.ok()?.clone();
-            ended.and_then(|(file, _)| file).map(|file| file.as_ref().clone())
+            ended.and_then(|(file, _)| file)
         })
     }
 
@@ -340,12 +340,15 @@ mod tests {
         let tip = TipRecord { header: new.clone(), body: files.0, receipts: files.1 };
         store.add_soc(&key, &tip_id(1, &new.hash_slow()), &tip.encode().unwrap());
         rt().block_on(async {
-            assert_eq!(blocks.body(2_000, old.hash_slow().0).await, Some(body.clone()));
-            assert_eq!(blocks.receipts(2_000, old.hash_slow().0).await, Some(receipts.clone()));
-            assert_eq!(blocks.body(3_000, new.hash_slow().0).await, Some(body.clone()));
+            assert_eq!(blocks.body(2_000, old.hash_slow().0).await, Some(Arc::new(body.clone())));
+            // Whoever asks gets the kept file itself, not a copy of its own.
+            let (one, two) = (blocks.body(2_000, old.hash_slow().0).await, blocks.body(2_000, old.hash_slow().0).await);
+            assert!(Arc::ptr_eq(&one.unwrap(), &two.unwrap()));
+            assert_eq!(blocks.receipts(2_000, old.hash_slow().0).await, Some(Arc::new(receipts.clone())));
+            assert_eq!(blocks.body(3_000, new.hash_slow().0).await, Some(Arc::new(body.clone())));
             // The record of a block is asked for once.
             let asked = store.asked.lock().unwrap().len();
-            assert_eq!(blocks.receipts(3_000, new.hash_slow().0).await, Some(receipts.clone()));
+            assert_eq!(blocks.receipts(3_000, new.hash_slow().0).await, Some(Arc::new(receipts.clone())));
             assert_eq!(store.asked.lock().unwrap().len(), asked + 1, "the file's one chunk, not the record again");
             // Another block of that number (a fork, or a publisher's other chain): the
             // header record is not this hash's, and no tip record is.
@@ -356,7 +359,7 @@ mod tests {
             // Neither a file just read nor a block just missed is asked for again.
             let asked = store.asked.lock().unwrap().len();
             assert_eq!(blocks.body(2_001, header(2_001).hash_slow().0).await, None);
-            assert_eq!(blocks.body(3_000, new.hash_slow().0).await, Some(body.clone()));
+            assert_eq!(blocks.body(3_000, new.hash_slow().0).await, Some(Arc::new(body.clone())));
             assert_eq!(store.asked.lock().unwrap().len(), asked);
             // A read goes on when the one who asked stops waiting, and serves the next.
             let late = header(2_500);
@@ -370,7 +373,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             let asked = store.asked.lock().unwrap().len();
-            assert_eq!(blocks.receipts(2_500, late.hash_slow().0).await, Some(receipts.clone()));
+            assert_eq!(blocks.receipts(2_500, late.hash_slow().0).await, Some(Arc::new(receipts.clone())));
             assert_eq!(store.asked.lock().unwrap().len(), asked);
             // Misses do not push a file out: after more blocks the dataset lacks than
             // reads are kept, the file read first is still there.
@@ -378,7 +381,7 @@ mod tests {
                 assert_eq!(blocks.body(4_000 + n, header(4_000 + n).hash_slow().0).await, None);
             }
             let asked = store.asked.lock().unwrap().len();
-            assert_eq!(blocks.receipts(2_500, late.hash_slow().0).await, Some(receipts.clone()));
+            assert_eq!(blocks.receipts(2_500, late.hash_slow().0).await, Some(Arc::new(receipts.clone())));
             assert_eq!(store.asked.lock().unwrap().len(), asked);
             // No more reads at once than the bound: one more is not started, and is no miss.
             let held: Vec<_> = (0..AT_ONCE).map(|_| Arc::clone(&blocks.permits).try_acquire_owned().unwrap()).collect();

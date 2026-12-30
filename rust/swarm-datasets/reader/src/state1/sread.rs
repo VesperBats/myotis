@@ -138,10 +138,10 @@ pub(super) fn leaves(slots: &[Slot]) -> Result<Vec<(B256, Vec<u8>)>> {
         .collect()
 }
 
-pub(super) fn lookup(slots: &[Slot], key: &B256) -> U256 {
-    slots
-        .binary_search_by(|(k, _)| k.cmp(key))
-        .map_or(U256::ZERO, |i| slots[i].1)
+/// The value of slot `key` in a record that covers the slots with `key`'s first `bits` bits:
+/// 0 when it holds none, a refusal when it holds one outside that range (`read::lookup`).
+pub(super) fn lookup(slots: &[Slot], key: &B256, bits: usize) -> Result<U256> {
+    Ok(super::read::lookup(slots, key, bits)?.unwrap_or_default())
 }
 
 /// The entry of the contract `key` in the companions of the base at block `s`: `None` when
@@ -431,7 +431,7 @@ impl Base {
         // Path and bucket together: a failure here cannot say which record is wrong.
         check_large_root(path.groups, &tops, first, &k, storage_root)?;
         match bucket.body {
-            SBody::Slots(slots) => Ok(lookup(&slots, &sk)),
+            SBody::Slots(slots) => lookup(&slots, &sk, b as usize),
             SBody::Nodes(nodes) => {
                 let node = &nodes[k[d - 1] as usize - first];
                 if node.is_empty() {
@@ -541,7 +541,7 @@ impl Base {
                     "state1: storage node record's slots do not rebuild the node its parent \
                      names"
                 );
-                Ok(lookup(&slots, &super::read::pack(k)))
+                lookup(&slots, &super::read::pack(k), 4 * path.len())
             }
             SBody::Nodes(nodes) => {
                 let [node] = &nodes[..] else {
@@ -987,6 +987,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Records whose keys all start with another nibble than their place does hash to the
+    /// same nodes, and miss the slot asked for: refused, never read as an unset slot.
+    #[test]
+    fn a_base_record_with_the_keys_of_another_place_is_refused() {
+        // Buckets of 7 bits (two whole nibbles after the first is known), leaf form and split.
+        let mut changed_records = 0;
+        for (n, b, max) in [(600, 7, 85), (600, 7, 3), (600, 8, 1)] {
+            let (base, a, account, _, records) = large_base(n, b, max);
+            let keys: Vec<B256> = (0..n).map(|i| slot_key(&slot(i))).collect();
+            for i in (0..n).step_by(37) {
+                let mut asked = Vec::new();
+                base.slot(&a, &account, &slot(i), &mut |id| {
+                    asked.push(id);
+                    fetcher(&records)(id)
+                })
+                .unwrap();
+                for id in asked {
+                    let Some(rec) = super::super::history::relabelled(&records[&id], &keys) else {
+                        continue;
+                    };
+                    changed_records += 1;
+                    let mut changed = records.clone();
+                    changed.insert(id, rec);
+                    let got = base.slot(&a, &account, &slot(i), &mut fetcher(&changed));
+                    assert!(got.is_err(), "b {b} max {max} slot {i}: {got:?}");
+                }
+            }
+        }
+        assert!(changed_records > 20, "{changed_records}");
     }
 
     #[test]

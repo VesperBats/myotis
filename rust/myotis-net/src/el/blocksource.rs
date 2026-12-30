@@ -16,9 +16,12 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
-/// The bytes, or `None`: not available from this source, ask the peers.
-pub type Answer = Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send>>;
+/// The bytes, or `None`: not available from this source, ask the peers. Shared with the
+/// source and whoever else asked for them: nobody has checked them yet, so they are held
+/// once, however many wait.
+pub type Answer = Pin<Box<dyn Future<Output = Option<Arc<Vec<u8>>>> + Send>>;
 
 pub trait BlockSource: Send + Sync + 'static {
     /// Whether the source is to be asked now: a host's switch lives in the source.

@@ -229,6 +229,57 @@ fn an_off_grid_base_reads_through_aligned_covers() {
     run_at(Cut::Mainnet, 99, states);
 }
 
+/// A bucket, a slice's group or a node record whose keys all start with another nibble than
+/// its place does rebuilds the same root, and misses the account asked for: refused, never
+/// read as an account that does not exist.
+#[test]
+fn a_record_with_the_keys_of_another_place_is_refused() {
+    let a = keccak256(b"a");
+    let ka = keys_under(&a, 23, 8, 1);
+    let kb = keys_under(&keccak256(b"big"), 23, 200, 2);
+    let s0: State = ka
+        .iter()
+        .chain(&kb)
+        .enumerate()
+        .map(|(i, k)| (*k, account(i as u64)))
+        .collect();
+    let s1 = with(
+        &s0,
+        &[(ka[2], Some(account(500))), (kb[4], Some(account(501)))],
+    );
+    let s2 = with(&s1, &[(ka[3], None), (kb[9], Some(account(502)))]);
+    let mut h = History::new(Cut::Mainnet, vec![s0, s1, s2]);
+    let keys: Vec<B256> = ka.iter().chain(&kb).copied().collect();
+    let mut changed_records = 0;
+    for (block, cover) in [(S, vec![]), (S + 2, vec![(0, S + 2), (0, S + 1)])] {
+        let root = h.version(block, &cover);
+        for key in [ka[2], ka[5], kb[4], kb[9], kb[70]] {
+            let mut asked = Vec::new();
+            let mut fetch = |id: B256| {
+                asked.push(id);
+                h.records
+                    .get(&id)
+                    .cloned()
+                    .ok_or_else(|| anyhow!("no record {id}"))
+            };
+            let v = OpenVersion::open(CHAIN, root, &mut fetch).unwrap();
+            assert!(v.account(&key, &mut fetch).unwrap().is_some());
+            for id in asked {
+                let orig = h.records[&id].clone();
+                let Some(rec) = relabelled(&orig, &keys) else {
+                    continue;
+                };
+                changed_records += 1;
+                h.records.insert(id, rec);
+                let got = h.read(root, &key);
+                assert!(got.is_err(), "{key} at {block}: {got:?}");
+                h.records.insert(id, orig);
+            }
+        }
+    }
+    assert!(changed_records >= 10, "{changed_records}");
+}
+
 #[test]
 fn a_changed_record_fails_the_read() {
     let a = keccak256(b"a");

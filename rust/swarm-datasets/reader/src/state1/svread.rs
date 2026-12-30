@@ -488,6 +488,11 @@ impl OpenVersion {
                     "state1: storage path record {} for {qp}",
                     path.prefix
                 );
+                ensure!(
+                    path.groups.len() == d,
+                    "state1: a storage path record of {} groups at depth {d}",
+                    path.groups.len()
+                );
                 groups = path.groups;
             }
         }
@@ -587,7 +592,10 @@ impl OpenVersion {
             (k[d - 1] as usize - first, k[..d].to_vec())
         };
         match rep {
-            Rep::Slots(slots) => Ok(slots.get(sk).copied().unwrap_or_default()),
+            Rep::Slots(slots) => {
+                let slots: Vec<_> = slots.into_iter().collect();
+                lookup(&slots, sk, b as usize)
+            }
             Rep::Nodes(sources) => {
                 // The decoders read as many top nodes as the bucket spreads over;
                 // checked here before one is taken out by its index.
@@ -817,7 +825,7 @@ impl OpenVersion {
                         !ext || nibbles(&slots[0].0)[at] != nibbles(&slots[slots.len() - 1].0)[at],
                         "state1: an extension to a storage node that is not a branch"
                     );
-                    return Ok(lookup(&slots, key));
+                    return lookup(&slots, key, 4 * at);
                 }
                 Some(Held::Node(n, _)) => {
                     if keccak256(&n) != expect {

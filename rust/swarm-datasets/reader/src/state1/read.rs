@@ -153,7 +153,7 @@ impl Base {
         match bucket.body {
             Body::Leaves(accounts) => {
                 check_root(Ok(root_of(rebuilt(&accounts, 0)?)), state_root)?;
-                Ok(lookup(&accounts, key))
+                lookup(&accounts, key, 0)
             }
             Body::Nodes(nodes) => {
                 let [node] = &nodes[..] else {
@@ -215,7 +215,7 @@ impl Base {
         }
         check_root(upward(&self.crown, k, t, path.groups, tops), state_root)?;
         Ok(match bucket.body {
-            Body::Leaves(accounts) => lookup(&accounts, key),
+            Body::Leaves(accounts) => lookup(&accounts, key, 23)?,
             Body::Nodes(nodes) => {
                 let node = &nodes[mine];
                 if node.is_empty() {
@@ -305,7 +305,7 @@ impl Base {
                     rebuilt(&accounts, path.len())? == expect,
                     "state1: node record's accounts do not rebuild the node its parent names"
                 );
-                Ok(lookup(&accounts, &pack(k)))
+                lookup(&accounts, &pack(k), 4 * path.len())
             }
             Body::Nodes(nodes) => {
                 let [node] = &nodes[..] else {
@@ -372,9 +372,55 @@ pub(crate) fn pack(k: &[u8; 64]) -> B256 {
     B256::new(std::array::from_fn(|i| (k[2 * i] << 4) | k[2 * i + 1]))
 }
 
-pub(crate) fn lookup(accounts: &[(B256, Account)], key: &B256) -> Option<Account> {
-    accounts
+/// The entry of `key` among the sorted `entries` of a record that covers the keys with
+/// `key`'s first `bits` bits, `None` when it holds none. An entry outside that range is
+/// refused: the root check hashes only what of a key is below the record's place, so a
+/// record with other keys there rebuilds the same root, and a miss in it proves nothing.
+/// (The decoders refuse such a record too.)
+pub(crate) fn lookup<T: Clone>(
+    entries: &[(B256, T)],
+    key: &B256,
+    bits: usize,
+) -> Result<Option<T>> {
+    ensure!(
+        entries.iter().all(|(k, _)| same_bits(k, key, bits)),
+        "state1: a record's key outside its place"
+    );
+    Ok(entries
         .binary_search_by(|(k, _)| k.cmp(key))
         .ok()
-        .map(|i| accounts[i].1.clone())
+        .map(|i| entries[i].1.clone()))
+}
+
+/// Whether the first `bits` bits of two keys are the same.
+fn same_bits(a: &B256, b: &B256, bits: usize) -> bool {
+    let (whole, rest) = (bits / 8, bits % 8);
+    a[..whole] == b[..whole] && (rest == 0 || (a[whole] ^ b[whole]) >> (8 - rest) == 0)
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::*;
+
+    #[test]
+    fn a_key_outside_the_records_place_is_refused() {
+        let key = B256::repeat_byte(0x5a);
+        // Its bit `i` flipped.
+        let flip = |i: usize| {
+            let mut k = key;
+            k.0[i / 8] ^= 0x80 >> (i % 8);
+            k
+        };
+        for bits in [0, 1, 4, 8, 23, 24, 28, 255, 256] {
+            for i in 0..256 {
+                let got = lookup(&[(flip(i), 7u8)], &key, bits);
+                if i < bits {
+                    assert!(got.is_err(), "bit {i} of {bits}");
+                } else {
+                    assert_eq!(got.unwrap(), None, "bit {i} of {bits}");
+                }
+            }
+            assert_eq!(lookup(&[(key, 7u8)], &key, bits).unwrap(), Some(7));
+        }
+    }
 }

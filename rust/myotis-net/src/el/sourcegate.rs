@@ -382,7 +382,7 @@ impl GatedBlocks {
         &self,
         file: File,
         (number, hash, timestamp): (u64, [u8; 32], u64),
-        check: impl FnOnce(Vec<u8>) -> Option<U> + Send + 'static,
+        check: impl FnOnce(Arc<Vec<u8>>) -> Option<U> + Send + 'static,
     ) -> Answer<U> {
         through(self.gate_of(timestamp), || self.ask(file, number, hash), check)
     }
@@ -437,7 +437,7 @@ mod tests {
             let (up, takes) = (self.up.load(Ordering::Relaxed), self.takes.load(Ordering::Relaxed));
             Box::pin(async move {
                 tokio::time::sleep(Duration::from_millis(takes)).await;
-                up.then(|| vec![1])
+                up.then(|| Arc::new(vec![1]))
             })
         }
 
@@ -587,7 +587,7 @@ mod tests {
         let bad = || blocks.first(File::Body, (1, [0; 32], OLD), |_| None::<Vec<u8>>);
         for _ in 0..SLOW_MISSES {
             let (receipts, body) = futures::future::join(blocks.receipts_beside((1, [0; 32], OLD)), bad()).await;
-            assert_eq!((receipts, body), (Some(vec![1]), None));
+            assert_eq!((receipts, body), (Some(Arc::new(vec![1])), None));
         }
         assert_eq!(src.asked(), 2 * SLOW_MISSES);
         assert_eq!(blocks.receipts_beside((1, [0; 32], OLD)).await, None);
