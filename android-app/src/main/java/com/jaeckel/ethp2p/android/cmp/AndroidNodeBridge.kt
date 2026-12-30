@@ -201,8 +201,28 @@ class AndroidNodeController(
         return true
     }
     override fun applyBlsBackend() { NodeService.applyBlsBackend(appContext) }
-    override fun applyEngineChoice() { NodeService.applyEngineChoice(appContext) }
+    override fun applyEngineChoice() {
+        // After a turn back from Java the stored Swarm preference is pushed again at once
+        // (the Rust engine was told to read nothing when the choice turned to Java), so
+        // that the switch and the engine agree before the next network boot.
+        if (NodeService.applyEngineChoice(appContext) != "java") applySwarmSettings {}
+    }
     override fun applyTorMode() { NodeService.applyTorMode(appContext) }
+    // Off the UI thread: the push takes the lock a network boot may hold, and turning
+    // everything off stops the Swarm node inside the call. `applied` is told the stored
+    // preference as it stands after the push, on that thread.
+    override fun applySwarmSettings(applied: (Boolean) -> Unit) {
+        Thread({
+            NodeService.applySwarmSettings(appContext)
+            applied(NodeService.swarmFirst(appContext))
+        }, "swarm-settings").apply { isDaemon = true }.start()
+    }
+
+    // Whether this APK's engine library carries the Rust engine with the Swarm reader
+    // (BuildConfig.SWARM_ENGINE), answered without loading it: the row is not offered
+    // in an APK whose engine would refuse it. While the Java engine is preferred the
+    // row is shown disabled, as the Tor row is.
+    override val supportsSwarm: Boolean get() = NodeService.swarmSupported()
 
     // Only a -PtorEngine APK links Arti into libmyotis_engine.so (docs/how-it-works/privacy-and-tor.md).
     // Every other APK answers from BuildConfig and never loads the engine library on this
@@ -521,6 +541,8 @@ class AndroidSettings(private val ctx: Context) : Settings {
     override fun setPreferJavaEngine(v: Boolean) = NodeService.setPreferJavaEngine(ctx, v)
     override fun torEnabled(): Boolean = NodeService.torEnabled(ctx)
     override fun setTorEnabled(v: Boolean) = NodeService.setTorEnabled(ctx, v)
+    override fun swarmFirst(): Boolean = NodeService.swarmFirst(ctx)
+    override fun setSwarmFirst(v: Boolean) = NodeService.setSwarmFirst(ctx, v)
     override fun javaEngineUnavailableReason(): String? = NodeService.javaEngineUnavailableReason()
 
     override fun idlePauseMinutes(): Int = NodeService.idlePauseMinutes(ctx)

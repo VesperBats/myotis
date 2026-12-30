@@ -1,8 +1,8 @@
 # The Swarm client, part 7: the API
 
-Status: 2026-12-29. Built: the settings (PR 1 below) and the status field (PR 2).
-the 60-second rule with the single `latest` (PR 3). Not built: a control in the apps,
-the source on results. Part of [swarm-client-plan.md](swarm-client-plan.md).
+Status: 2026-12-29. Built: the settings (PR 1 below) and the status field (PR 2),
+the 60-second rule with the single `latest` (PR 3), the switch in the desktop and
+Android apps (PR 4). Not built: the source on results. Part of [swarm-client-plan.md](swarm-client-plan.md).
 
 ## The settings (PR 1)
 
@@ -57,8 +57,8 @@ data" says; the status field of PR 2 will say so per chain.
 | Daemon | `-Dmyotis.swarm.settings=<json>` (Gradle `-PswarmSettings`), a refusal stops the start |
 | `myotis-rpcd` | `--swarm-settings <json>`, a refusal stops the start |
 
-Not yet: a control in the desktop, Android and iOS apps (with the status field, PR 2;
-iOS links no Swarm reader and will refuse a dataset turned on), and the Node addon.
+The control in the desktop and Android apps is PR 4 below. Not yet: the Node addon
+(iOS links no Swarm reader and will refuse a dataset turned on).
 
 ## The status (PR 2)
 
@@ -103,8 +103,8 @@ on results (PR 3).
 
 Same ABI 65 as the settings (neither is in a release). Not yet: the row on iOS (its
 engine links no reader and reports null), the catalog in the apps' row (the status
-and the RPC carry it), and a control to change the settings from the apps (its own
-PR, with the persisted choice).
+and the RPC carry it). The control to change the settings from the apps is PR 4
+below.
 
 ## The 60-second rule, and one `latest` (PR 3)
 
@@ -203,6 +203,51 @@ running node (part 9's live tests).
 Not in it: the `eth_getLogs` exception of the rule (the log index's top for `latest`
 while at most 4 blocks behind) is unchanged and now measured against the block served.
 
+## The switch in the apps (PR 4)
+
+One preference, "Read from Swarm first (experimental)", in Settings (expert mode) on
+desktop and Android, off by default. On: all four datasets, with the rule's 60-second
+limit. Off: none.
+
+- **Shared UI** (`ui`): `Settings.swarmFirst` / `setSwarmFirst`,
+  `NodeController.applySwarmSettings` and `supportsSwarm`, all with defaults that do
+  nothing, so iOS and the test fakes are untouched; a `SwitchRow` with its note in
+  `NodeTuning`, disabled while the Java engine is preferred.
+- **Desktop** (`DesktopSettings`, key `swarm.first` in `settings.properties`;
+  `DesktopNodeController.applySwarmSettings`, called from `Main.kt` before any network
+  starts and on every flip).
+- **Android** (`NodeService`, key `swarm.first` in the app's preferences;
+  `applySwarmSettings` on every network boot, under its own lock, and on every flip).
+- **What is pushed:** the preference as it is, all four datasets or none; never
+  all-off first as a probe, since in the engine all-off stops the Swarm node a running
+  chain reads through. One push at a time, under a lock. A push that cannot be made (no
+  engine for the launch's choice, a library that does not load) is logged and never a
+  reason not to start.
+- **A refusal** of the datasets by the Rust engine (a build without the reader)
+  switches the stored preference off again and is logged, so that it does not come
+  back unseen in a build that has the reader. The switch shows what was applied:
+  `applySwarmSettings` tells the row the stored preference after the push.
+- **Under the Java or Go engine nothing is pushed** and the stored preference is left
+  as it is (the Settings toggle, or a launch with `-Dmyotis.engine`): those engines
+  refuse every value, and their refusal says nothing about what the user chose. A
+  look at the Java engine does not cost the preference.
+- **Where the row is shown:** on desktop, where the Rust engine took the last push of
+  this run; on Android, in an APK whose engine library carries the Rust engine with
+  the reader (`BuildConfig.SWARM_ENGINE`, from `-PswarmEngine` and `-PskipRustEngine`,
+  answered without loading the library). While the Java engine is preferred the row
+  is shown disabled, as the Tor row is.
+- **The engine choice.** The settings are the engine's, and a running network keeps its
+  engine. Before the choice turns to Java, the engine that serves now is told to read
+  nothing from Swarm (the row is disabled while Java is preferred, so the user could
+  not stop it otherwise); after a turn back, the kept preference is pushed again at
+  once, on desktop and on Android. The choice changes under the lock of the pushes, so
+  that none of them lands on the Rust engine after the all-off.
+- **Not on iOS:** its engine links no Swarm reader.
+
+One switch and not four: a user decides whether the node talks to Swarm at all (its
+own peers, its own disclosure), not which dataset. The four keys stay in the engine
+setting for the daemon, `myotis-rpcd` and library users.
+
 ## Decisions made here, for the owner
 
 - One setting per group of datasets a user can reason about, not one per dataset
@@ -212,6 +257,13 @@ while at most 4 blocks behind) is unchanged and now measured against the block s
   parser, and a host only sets what a user chose.
 - The environment switches are removed without a fallback, and a variable still set
   is not warned about (they were never in a release).
+- The apps have one switch for all four datasets, not four (reasons under PR 4).
+- The apps have no control for the staleness limit: the rule's 60 seconds apply. The
+  engine setting `latestMaxAgeSeconds` stays for the daemon, `myotis-rpcd` and library
+  users.
+- When the Rust engine refuses the datasets (a build without the reader), the stored
+  preference is switched off with a log line and the switch follows; the user is not
+  told in a dialog.
 - No changelog entry yet, although from the status part on a build shows something
   new: a "Swarm" row reading "off" on mainnet (desktop, Android, Rust engine) and a
   `swarm` key in `myotis_status` and the daemon's `status`. The entry is written with
