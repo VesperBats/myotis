@@ -43,7 +43,7 @@ use crate::el::rlpx::transport::{
 use crate::el::snap::fetch::{self, AccountOutcome};
 use crate::el::snap::messages as snap;
 use crate::el::verify::Verdict;
-use crate::observe::{hex_id, Layer, PeerGuard};
+use crate::observe::{Layer, NodeId, PeerGuard};
 
 /// How long one request may wait for its response. Crate-visible because the
 /// log index sizes its candidate chunks to finish well inside it
@@ -419,7 +419,7 @@ impl ManagedPeer {
         let (mut reader, mut writer, peer_pubkey) = conn.split();
         reader.set_eth_version(eth_version);
         writer.set_eth_version(eth_version);
-        let observed = PeerGuard::connected(Layer::El, addr, hex_id(&peer_pubkey));
+        let observed = PeerGuard::connected(Layer::El, addr, NodeId(peer_pubkey));
         let snap_codes = snap_version.map(|v| snap::SnapCodes::negotiated(eth_version, v));
         let writer = Arc::new(Mutex::new(GuardedWriter { inner: Some(writer), torn: false }));
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));

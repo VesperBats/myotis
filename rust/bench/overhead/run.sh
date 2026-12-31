@@ -81,9 +81,15 @@ starts() {
   done
 }
 steady() {
+  local a b failed=0
   run steady-default default 3600 wallet "$(fresh steady-default)" "$PORT" &
+  a=$!
   run steady-p2p p2p 3600 wallet "$(fresh steady-p2p)" "$((PORT + 10))" &
-  wait
+  b=$!
+  # One by one: a bare `wait` hides that a run failed.
+  wait "$a" || failed=1
+  wait "$b" || failed=1
+  return "$failed"
 }
 
 case "$WHAT" in

@@ -3,8 +3,8 @@
 //!
 //! [`crate::traffic`] answers "how many bytes", per layer, for every host. This module
 //! answers "for what", and only for a program that asks: [`set`] installs one observer for the
-//! process, which a measuring tool does (`myotis-engine/examples/p2p_overhead.rs`) and no
-//! release host. Without one, a message costs one atomic load.
+//! process, which the measuring build does (`myotis-engine/src/measure.rs`, feature `measure`) and
+//! no release host. Without one, a message costs one atomic load.
 //!
 //! The observer is called on the network tasks: it must be quick and must not block.
 
@@ -81,9 +81,14 @@ pub(crate) fn peer(layer: Layer, addr: &dyn std::fmt::Display, id: &dyn std::fmt
     }
 }
 
-/// A node's public key as its enode id.
-pub(crate) fn hex_id(key: &[u8]) -> String {
-    key.iter().map(|b| format!("{b:02x}")).collect()
+/// A node's public key, shown as its enode id: formatted only if an observer asks.
+#[derive(Clone, Copy)]
+pub(crate) struct NodeId(pub(crate) [u8; 64]);
+
+impl std::fmt::Display for NodeId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+    }
 }
 
 /// Reports a peer as connected now, and as gone when dropped: held by whatever lives exactly
@@ -91,11 +96,11 @@ pub(crate) fn hex_id(key: &[u8]) -> String {
 pub(crate) struct PeerGuard {
     layer: Layer,
     addr: std::net::SocketAddr,
-    id: String,
+    id: NodeId,
 }
 
 impl PeerGuard {
-    pub(crate) fn connected(layer: Layer, addr: std::net::SocketAddr, id: String) -> PeerGuard {
+    pub(crate) fn connected(layer: Layer, addr: std::net::SocketAddr, id: NodeId) -> PeerGuard {
         peer(layer, &addr, &id, PeerChange::Connected);
         PeerGuard { layer, addr, id }
     }

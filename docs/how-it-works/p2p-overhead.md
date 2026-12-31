@@ -83,7 +83,7 @@ second.
 | `started`, `pausing`, `paused`, `resumed`, `stopped` | the handle's lifecycle. `pausing` and `stopped` are written before the peers are let go, so that `analyse.py` does not count them as having left |
 | `peer` | `layer` (`el`, `cl`), `change` (`connected`, `dialfailed`, `unusable`, `disconnected`), `addr`, `id` |
 | `chunk` | a Swarm read: `addr`, `bytes` (null: not delivered), `took` ms, `notReady`, `cached` |
-| `read` | a read the host made: `name` (`account`, `storage`, `call`, `block`, `fees`, `receipt`; never its arguments), `ok`, `took` ms, `answerBytes`. The first with `ok` is the first verified answer |
+| `read` | a read the host made: `name` (`account`, `storage`, `call`, `block`, `fees`, `receipt`; never its arguments), `ok`, `took` ms, `answerBytes`, `verifyMethod` and `failReason` (the engine's fixed words), `error` (whether there was one, not its text). The first with `ok` is the first verified answer |
 | `sample` | `status`, `kinds` (since the start, per message: messages in, messages out, bytes in, bytes out), `net` (sockets; null without the shim). Every second for three minutes after a start or resume, then every ten; none while paused |
 
 `analyse.py` reads these files too. Without the shim it has no packet headers, CL has only its
@@ -103,5 +103,6 @@ messages (no framing, no discv5) and Swarm only its chunks and hive gossip.
 - `discovery` for Swarm is hive gossip alone. Dials to peers it named are `upkeep`.
 - A computer's connection is not a phone's: byte counts carry over, times do not (a mobile
   network adds round-trip time, and its NAT drops idle UDP mappings sooner).
+- `ms` stands still while a phone is suspended, so times and session lengths leave that out.
 - The gateway comparison is a measurement only. No release reads from a gateway, and whether
   one may is a rule (`.claude/agent/data-sources.md`).

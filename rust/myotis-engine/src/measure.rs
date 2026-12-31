@@ -62,8 +62,11 @@ fn with_tap(f: impl FnOnce(&mut Tap)) {
 }
 
 impl Tap {
+    /// `v` is an object; anything else is written as it is, without a time.
     fn line(&mut self, mut v: Value) {
-        v["ms"] = json!(self.start.elapsed().as_millis() as u64);
+        if let Some(o) = v.as_object_mut() {
+            o.insert("ms".into(), json!(self.start.elapsed().as_millis() as u64));
+        }
         let _ = writeln!(self.out, "{v}");
     }
 
@@ -78,6 +81,10 @@ impl Tap {
 /// Starts the record in `path`. `about` goes into its first line. False if one runs already
 /// or the file cannot be made.
 pub fn start(path: &Path, mut about: Value) -> bool {
+    // Before the file is made: that would empty the one of a record that runs.
+    if TAP.get().is_some() {
+        return false;
+    }
     let Ok(file) = File::create(path) else { return false };
     let tap = Tap {
         out: BufWriter::new(file),
@@ -91,15 +98,16 @@ pub fn start(path: &Path, mut about: Value) -> bool {
     if TAP.set(Mutex::new(tap)).is_err() {
         return false;
     }
-    about["e"] = json!("start");
-    about["unixMs"] = json!(unix_ms());
-    about["abi"] = json!(crate::ABI_VERSION);
+    if let Some(o) = about.as_object_mut() {
+        o.insert("e".into(), json!("start"));
+        o.insert("unixMs".into(), json!(unix_ms()));
+        o.insert("abi".into(), json!(crate::ABI_VERSION));
+    }
     emit(about);
     observe::set(on_event);
     #[cfg(feature = "swarm")]
     myotis_swarm::observe_reads(on_chunk);
-    std::thread::spawn(sampler);
-    true
+    std::thread::Builder::new().name("measure".into()).spawn(sampler).is_ok()
 }
 
 fn unix_ms() -> u64 {
@@ -205,10 +213,11 @@ pub(crate) fn read(name: &str, f: impl FnOnce() -> String) -> String {
     let asked = Instant::now();
     let answer = f();
     let v: Value = serde_json::from_str(&answer).unwrap_or(Value::Null);
-    let error = v.get("error").filter(|e| !e.is_null()).map(|e| e.to_string());
+    // That there was one, not its text: it can name what the caller asked for.
+    let error = v.get("error").is_some_and(|e| !e.is_null());
     let method = v.get("verifyMethod").cloned().unwrap_or(Value::Null);
     // An account or slot answer without a verdict proves nothing yet.
-    let ok = v.is_object() && error.is_none() && (v.get("verifyMethod").is_none() || !method.is_null());
+    let ok = v.is_object() && !error && (v.get("verifyMethod").is_none() || !method.is_null());
     emit(json!({
         "e": "read", "name": name, "ok": ok, "took": asked.elapsed().as_millis() as u64,
         "verifyMethod": method, "failReason": v.get("failReason"), "error": error,

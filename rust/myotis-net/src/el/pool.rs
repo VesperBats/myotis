@@ -42,7 +42,7 @@ use crate::el::served::{ServeContext, ServeStats, ServedHeaders};
 use crate::el::peercache::{CachedElPeer, ElPeerCache, SnapQuality};
 use crate::el::torreserve::{tor_reserve_target, Reserved, TorReserve};
 use crate::el::rlpx::transport::RlpxConnection;
-use crate::observe::{self, hex_id, Layer, PeerChange};
+use crate::observe::{self, Layer, NodeId, PeerChange};
 
 /// Wrong-chain peers: don't retry the address for a long while (Java's
 /// `BACKOFF_INCOMPATIBLE_MS`).
@@ -1661,7 +1661,7 @@ impl PoolInner {
                 // offline device can't count a failure against every cached
                 // peer per cycle and decimate its own cache.
                 tracing::debug!(%addr, error = %e, "el dial: transport failed");
-                observe::peer(Layer::El, &addr, &hex_id(&pubkey), PeerChange::DialFailed);
+                observe::peer(Layer::El, &addr, &NodeId(pubkey), PeerChange::DialFailed);
                 if self.likely_online().await {
                     let mut cache = self.cache.lock().await;
                     cache.record_connect_failure(addr);
@@ -1682,7 +1682,7 @@ impl PoolInner {
                 .await;
 
         if !matches!(&result, Ok(session) if session.snap) {
-            observe::peer(Layer::El, &addr, &hex_id(&pubkey), PeerChange::Unusable);
+            observe::peer(Layer::El, &addr, &NodeId(pubkey), PeerChange::Unusable);
         }
 
         let now = Instant::now();
@@ -1727,7 +1727,7 @@ impl PoolInner {
                     // The hunt's one extra slot is taken, or is not for this
                     // peer. A usable snap peer still: cached as one, cooled off.
                     tracing::debug!(%addr, len, can_bal, "el dial: not pooling the BAL hunt's dial past the target");
-                    observe::peer(Layer::El, &addr, &hex_id(&pubkey), PeerChange::Unusable);
+                    observe::peer(Layer::El, &addr, &NodeId(pubkey), PeerChange::Unusable);
                     {
                         let mut cache = self.cache.lock().await;
                         cache.record_connect_success(addr);
@@ -1749,7 +1749,7 @@ impl PoolInner {
                 if let Some(lag) = refusing_lag(session.peer_status.latest_block, anchored) {
                     tracing::info!(%addr, lag, eth = session.eth_version,
                         "el dial: peer announces a head far behind the anchored one — not pooling");
-                    observe::peer(Layer::El, &addr, &hex_id(&pubkey), PeerChange::Unusable);
+                    observe::peer(Layer::El, &addr, &NodeId(pubkey), PeerChange::Unusable);
                     {
                         // Reachable — clear any connect-failure streak, as the
                         // no-snap arm does. Not `add`ed: it proved nothing
