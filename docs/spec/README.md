@@ -231,8 +231,9 @@ accept a made-up child — both engines walked that way until #611
 transaction and receipt reads prove the header itself by hash — `headerChain` only, on a
 window topped by the finalized block (target at or below finality) or the optimistic head —
 because a matching state root proves the root, not the rest of the header. Once the beacon
-client is `SYNCED`, CLAUDE.md's integration checks expect `"verifyMethod":"headerChain"` — the
-Java engine's usual verdict, since it reads at the peer's head. The Rust engine reads at the
+client is `SYNCED`, CLAUDE.md's integration checks accept `"verifyMethod":"headerChain"` — the
+Java engine's usual verdict, since it reads at the peer's head — `"stateRootMatch"` and, on
+mainnet, `"swarmState"` (state read from Swarm). The Rust engine reads at the
 attested head's own root, so its ordinary verdict is `stateRootMatch`, and `headerChain` shows
 only when a peer cannot prove at that root and the read falls back to the peer's head.
 

@@ -408,7 +408,8 @@ an error (Java-engine operator queries), and `get-transactions` is Java-engine +
 
 The integration tests key off `beacon-status` → `"state":"SYNCED"`, then `get-account` /
 `get-storage` returning `"verifyMethod":"headerChain"` — on the Java engine; the Rust engine
-reads at the attested head's root and so normally answers `"stateRootMatch"` (README §3).
+reads at the attested head's root and so normally answers `"stateRootMatch"`, or `"swarmState"`
+on mainnet where Swarm answered (README §3).
 
 ### 5.4 Verification metadata (the trust model, surfaced)
 

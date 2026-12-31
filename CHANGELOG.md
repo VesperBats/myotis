@@ -57,6 +57,10 @@ from their peers where Swarm does not deliver. The engine ABI is 65.
   on mobile data too, and what it asks for narrows down which accounts the user
   looks at, as asking a peer does (`docs/how-it-works/privacy-and-tor.md`). Its
   traffic is not in the data usage the apps show.
+- What the default rests on: a review, by reading, of the code the embedded Swarm
+  node (`ant`) runs on what a Swarm peer sends. It found no panic that a peer can
+  cause. A full audit is still to come (#1015); a panic there would end the app, or
+  an embedder's process.
 - Older transactions are found by their hash, as far back as the index on Swarm
   reaches (block 26,570,368 in the catalog shipped): it is asked when the scan of
   the newest blocks did not find the hash. Before, `eth_getTransactionByHash` and
