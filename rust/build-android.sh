@@ -29,6 +29,9 @@
 # the address history (`--features myotis-engine/swarm`; .claude/agent/data-sources.md, the
 # Swarm carve-out), as every shipped build does (owner's decision, 2026-11-24). 0 builds an
 # engine without it, which refuses the history; Gradle sets it from `-PswarmEngine`.
+#
+# MYOTIS_MEASURE_ENGINE=1 adds the recorder of the P2P overhead measurement
+# (docs/how-it-works/p2p-overhead.md). Never in a release; Gradle sets it for `-PmeasureEngine`.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -64,6 +67,14 @@ case "${MYOTIS_SWARM_ENGINE:-1}" in
         echo "building with the Swarm reader (myotis-engine/swarm)"
         ;;
     *) echo "MYOTIS_SWARM_ENGINE must be 0 or 1 (got '${MYOTIS_SWARM_ENGINE}')" >&2; exit 1 ;;
+esac
+case "${MYOTIS_MEASURE_ENGINE:-0}" in
+    0) ;;
+    1)
+        features="${features:+$features,}myotis-engine/measure"
+        echo "building with the measurement recorder (myotis-engine/measure): not for a release"
+        ;;
+    *) echo "MYOTIS_MEASURE_ENGINE must be 0 or 1 (got '${MYOTIS_MEASURE_ENGINE}')" >&2; exit 1 ;;
 esac
 feature_args=""
 [ -z "$features" ] || feature_args="--features $features"

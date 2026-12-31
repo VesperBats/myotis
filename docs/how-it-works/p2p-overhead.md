@@ -52,10 +52,25 @@ and on Swarm also pricing, settlement and the requests themselves.
 
 ## In an app
 
-An app is measured with its own code unchanged: build the engine with `--features measure` and
+An app is measured with its own code unchanged: build the engine with `--features measure`
+(Gradle: `-PmeasureEngine`, for the host, Android and iOS libraries alike) and
 put an empty file `measure.on` into the data directory of the network to measure. The next
 handle created there is recorded to `measure-<unix ms>.jsonl` beside it. One network at a time:
 messages are observed process-wide.
+
+The Android app, built apart from the installed ones (`com.jaeckel.ethp2p.android.measure`):
+
+```bash
+./gradlew :android-app:assembleDebug -PmeasureEngine
+app=com.jaeckel.ethp2p.android.measure
+adb install android-app/build/outputs/apk/debug/android-app-debug.apk
+adb shell run-as $app mkdir -p cache              # where Myotis keeps the engine's state
+adb shell run-as $app touch cache/measure.on      # before the first start: a cold one
+adb exec-out run-as $app cat cache/measure-<unix ms>.jsonl > phone-cold-1.jsonl
+```
+
+An app that embeds the engine takes it from `./gradlew publishToMavenLocal -PmeasureEngine`; a
+release (`-PpublishRelease`) refuses the flag.
 
 One JSON object a line, `e` its kind and `ms` the milliseconds since the record began (a
 monotonic clock; `unixMs` in the first line is the wall clock). The file is flushed every
