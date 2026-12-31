@@ -272,7 +272,7 @@ pub fn resume_handle(handle: i64) -> bool {
 /// (`anchor`).
 #[uniffi::export]
 pub fn request_account_json(handle: i64, address: String, block: String) -> String {
-    crate::host::request_account_json(handle, &address, &block)
+    crate::measure::read("account", || crate::host::request_account_json(handle, &address, &block))
 }
 
 /// Verified storage-slot query (`StorageProofResult` shape). A non-None `holder`
@@ -303,7 +303,7 @@ pub fn get_storage_at_json(
     position: String,
     block: String,
 ) -> String {
-    crate::host::get_storage_at_json(handle, &address, &position, &block)
+    crate::measure::read("storage", || crate::host::get_storage_at_json(handle, &address, &position, &block))
 }
 
 /// `eth_getProof` (EIP-1186, ABI ≥ 46): the result object, `{"error"}`, or
@@ -334,7 +334,7 @@ pub fn eth_call_json(
     value: String,
     block: String,
 ) -> String {
-    crate::host::eth_call_json(handle, &from, &to, &data, &value, &block)
+    crate::measure::read("call", || crate::host::eth_call_json(handle, &from, &to, &data, &value, &block))
 }
 
 /// [`eth_call_json`] with an `eth_call` STATE OVERRIDE object (the JSON-RPC
@@ -390,7 +390,7 @@ pub fn estimate_gas_tx_json(
 /// permanent `{"error","code":-32602}` envelope.
 #[uniffi::export]
 pub fn eth_call_tx_json(handle: i64, tx: String, block: String, state_overrides: String) -> String {
-    crate::host::eth_call_tx_json(handle, &tx, &block, &state_overrides)
+    crate::measure::read("call", || crate::host::eth_call_tx_json(handle, &tx, &block, &state_overrides))
 }
 
 /// Verified `eth_createAccessList` for the FULL JSON-RPC transaction object
@@ -422,13 +422,13 @@ pub fn ens_record_json(handle: i64, params_json: String) -> String {
 /// `{"error": ...}`.
 #[uniffi::export]
 pub fn get_block_by_number_json(handle: i64, block_tag: String, full_transactions: bool) -> String {
-    crate::host::get_block_by_number_json(handle, &block_tag, full_transactions)
+    crate::measure::read("block", || crate::host::get_block_by_number_json(handle, &block_tag, full_transactions))
 }
 
 /// Verified fee suggestion (`eth_gasPrice` + `eth_maxPriorityFeePerGas`).
 #[uniffi::export]
 pub fn fee_estimate_json(handle: i64) -> String {
-    crate::host::fee_estimate_json(handle)
+    crate::measure::read("fees", || crate::host::fee_estimate_json(handle))
 }
 
 /// Gossip a signed raw transaction; `{"txHash":"0x…"}`, `{"status":"rejected","reason"}` (ABI ≥ 36: refused before broadcast, nothing sent; the reason is geth's txpool verdict) or `{"error": ...}`.
@@ -447,7 +447,7 @@ pub fn check_raw_transaction_json(raw_tx_hex: String) -> String {
 /// `"null"` (verified "not seen"), or `{"error": ...}`.
 #[uniffi::export]
 pub fn get_transaction_receipt_json(handle: i64, tx_hash_hex: String) -> String {
-    crate::host::get_transaction_receipt_json(handle, &tx_hash_hex)
+    crate::measure::read("receipt", || crate::host::get_transaction_receipt_json(handle, &tx_hash_hex))
 }
 
 /// The "pending" nonce overlay; negative only for malformed input / a missing

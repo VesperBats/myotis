@@ -18,7 +18,7 @@ PORT="${PORT:-42300}"
 BIN="$HERE/../../target/release/examples/p2p_overhead"
 
 cc -O2 -shared -fPIC -o "$OUT/netshim.so" "$HERE/netshim.c" -ldl -lpthread
-(cd "$HERE/../.." && cargo build --locked --release -p myotis-engine --features swarm --example p2p_overhead)
+(cd "$HERE/../.." && cargo build --locked --release -p myotis-engine --features swarm,measure --example p2p_overhead)
 
 # run NAME MODE SECONDS READS DATADIR PORT [more arguments]
 run() {

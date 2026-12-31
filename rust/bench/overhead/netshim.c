@@ -160,7 +160,7 @@ static void report(int fd, sock_t *s, int closing) {
     }
   }
   pthread_mutex_lock(&loglock);
-  fprintf(logf_,
+  if (logf_) fprintf(logf_,
           "{\"t\":%lld,\"e\":\"%s\",\"fd\":%d,\"owner\":\"%s\",\"kind\":\"%s\",\"inbound\":%s,"
           "\"peer\":\"%s\",\"lport\":%s,\"opened\":%lld,\"firstRx\":%lld,\"rx\":%llu,\"tx\":%llu,"
           "\"segIn\":%llu,\"segOut\":%llu,\"retrans\":%u,\"rttUs\":%u,\"up\":%s}\n",
@@ -183,13 +183,17 @@ void netshim_totals(uint64_t out[20]) {
     for (int k = 0; k < 2; k++) out[i++] = opened[o][k];
 }
 
-/* Writes a line for every open socket: call before the program ends. */
+/* Writes a line for every open socket, and no line after that: call once, before the program
+ * closes them, so that each socket has one line. */
 void netshim_dump(void) {
   for (int fd = 0; fd < MAXFD; fd++) {
     sock_t *s = get(fd);
     if (s) report(fd, s, 0);
   }
-  if (logf_) fflush(logf_);
+  pthread_mutex_lock(&loglock);
+  if (logf_) fclose(logf_);
+  logf_ = NULL;
+  pthread_mutex_unlock(&loglock);
 }
 
 int socket(int domain, int type, int protocol) {

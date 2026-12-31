@@ -63,7 +63,8 @@ def analyse(path):
     for v in rows(path):
         e = v["e"]
         if e == "start":
-            run.update(mode=v["mode"], warm=v["warm"], wallet=v["wallet"], port=v["port"], unixMs=v["unixMs"])
+            run.update(mode=v["mode"], warm=v["warm"], wallet=v.get("wallet"), port=v.get("port"),
+                       unixMs=v["unixMs"])
         elif e == "peer":
             peers.append(v)
             if v["change"] == "connected":
@@ -74,10 +75,12 @@ def analyse(path):
                 first.setdefault("swarmChunk", v["ms"])
         elif e == "read":
             reads.append(v)
-        elif e == "firstAnswer":
-            first["answer"] = v["ms"]
+            if v["ok"]:
+                first.setdefault("answer", v["ms"])
         elif e == "swarmPeers" and v["peers"]:
             first.setdefault("swarmPeer", v["ms"])
+        elif e == "end":
+            break  # what follows is our own shutdown: peers that left then did not leave us
         elif e == "sample":
             samples.append(v)
             s = v["status"]
@@ -195,7 +198,7 @@ def analyse(path):
         run["reads"][name] = {"asked": sum(r["name"] == name for r in reads), "ok": len(took),
                               "medianMs": statistics.median(took) if took else None}
     if chunks:
-        got = [c["took"] for c in chunks if c["bytes"]]
+        got = [c["took"] for c in chunks if c["bytes"] and not c["cached"]]
         run["chunks"] = {"got": len(got), "missed": sum(not c["bytes"] and not c["notReady"] for c in chunks),
                          "medianMs": statistics.median(got) if got else None}
 

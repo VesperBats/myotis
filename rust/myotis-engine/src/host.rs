@@ -405,7 +405,9 @@ pub fn create(network_name: &str, data_dir: &str) -> i64 {
             return ANCHOR_MISMATCH;
         }
     }
-    register(engine, config)
+    let id = register(engine, config);
+    crate::measure::created(id, data_dir);
+    id
 }
 
 /// Like [`create`], but the light client bootstraps from the CALLER's beacon
@@ -769,7 +771,11 @@ enum SpinUpFrom {
 /// success; false for an unknown id, an already-running/paused handle, or a
 /// start error.
 pub fn start(handle: i64) -> bool {
-    spin_up(handle, SpinUpFrom::Created)
+    let started = spin_up(handle, SpinUpFrom::Created);
+    if started {
+        crate::measure::mark(handle, "started");
+    }
+    started
 }
 
 /// `nativeResume`: rebuild networking for a paused handle (the ChainHandle
@@ -778,7 +784,11 @@ pub fn start(handle: i64) -> bool {
 /// handle Paused → Running; the idempotent already-running semantics live on
 /// the Java side, which owns the sleep accounting.
 pub fn resume(handle: i64) -> bool {
-    spin_up(handle, SpinUpFrom::Paused)
+    let resumed = spin_up(handle, SpinUpFrom::Paused);
+    if resumed {
+        crate::measure::mark(handle, "resumed");
+    }
+    resumed
 }
 
 /// The shared start/resume path: build the sync loop + EL reader for a handle
@@ -1087,6 +1097,7 @@ pub fn pause(handle: i64) -> bool {
     }
     tracing::info!(handle, "paused (networking torn down; warm state persisted)");
     reader_follows_chains(engine);
+    crate::measure::mark(handle, "paused");
     true
 }
 
@@ -1380,6 +1391,7 @@ pub fn stop(handle: i64) {
     let Some(engine) = engine() else {
         return;
     };
+    crate::measure::mark(handle, "stopped");
     // Remove under the lock, then await shutdown OUTSIDE it (shutdown is async
     // and can take a moment; holding the map lock across it would serialize all
     // other natives needlessly).

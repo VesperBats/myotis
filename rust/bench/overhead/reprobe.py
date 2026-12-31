@@ -17,6 +17,13 @@ import os
 import time
 
 
+def parsed(line):
+    try:
+        return json.loads(line)
+    except ValueError:
+        return None  # cut off: the run still writes, or was killed
+
+
 def peers(out):
     """address -> (layer, when last connected)."""
     el = set()
@@ -25,14 +32,15 @@ def peers(out):
             continue
         with open(path) as f:
             for line in f:
-                if '"e":"peer"' in line and '"layer":"el"' in line:
-                    el.add(json.loads(line)["addr"])
+                v = parsed(line)
+                if v and v["e"] == "peer" and v["layer"] == "el":
+                    el.add(v["addr"])
     seen = {}
     for path in glob.glob(out + "/*.net.jsonl"):
         with open(path) as f:
             for line in f:
-                v = json.loads(line)
-                if v["kind"] != "tcp" or v["inbound"] or not v["up"] or not v["rx"]:
+                v = parsed(line)
+                if not v or v["kind"] != "tcp" or v["inbound"] or not v["up"] or not v["rx"]:
                     continue
                 layer = "swarm" if v["owner"] == "swarm" else "el" if v["peer"] in el else "cl"
                 last = v["t"] / 1000

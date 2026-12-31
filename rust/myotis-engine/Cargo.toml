@@ -28,6 +28,9 @@ tor = ["myotis-net/tor"]
 # unless -PswarmEngine=false, the iOS archive never. ant's open items are in
 # rust/swarm/src/lib.rs. Without it the history is refused (-32602).
 swarm = ["dep:myotis-swarm", "dep:myotis-swarm-reader"]
+# The recorder of the P2P overhead measurement (docs/how-it-works/p2p-overhead.md). OFF in every
+# release build: it writes which peers and chunks a device talked to into a file.
+measure = []
 
 [dependencies]
 myotis-consensus = { path = "../myotis-consensus" }
@@ -73,7 +76,7 @@ libc = "0.2"
 # The P2P overhead measurement (docs/how-it-works/p2p-overhead.md) starts the Swarm node too.
 [[example]]
 name = "p2p_overhead"
-required-features = ["swarm"]
+required-features = ["swarm", "measure"]
 
 [dev-dependencies]
 # The block/header types (re-exported through myotis-net) are constructed directly

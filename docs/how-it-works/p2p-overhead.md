@@ -5,6 +5,10 @@ peers come and go. [data-usage.md](data-usage.md) counts how many bytes each lay
 in every host; this page is about a **measuring tool** that says what they were for. No release
 host runs any of it.
 
+The recorder (`rust/myotis-engine/src/measure.rs`) is part of the engine library behind the
+cargo feature `measure`, which is off in every release build: its file names the peers and
+chunks a device talked to.
+
 ## Running it
 
 Linux with glibc, a C compiler and the Rust toolchain, on a network that lets a process reach
@@ -13,7 +17,7 @@ peers (any TCP port, and UDP):
 ```bash
 rust/bench/overhead/run.sh ~/overhead pilot     # 5 minutes: does everything get through?
 rust/bench/overhead/run.sh ~/overhead all       # about two hours
-rust/bench/overhead/reprobe.py ~/overhead       # churn: a day, in rounds; let it run beside
+rust/bench/overhead/reprobe.py ~/overhead       # churn: a day, in rounds; start it after the runs
 rust/bench/overhead/gateway.py ~/overhead/cold-default-1.jsonl --gateway https://…
 rust/bench/overhead/analyse.py ~/overhead > summary.json
 ```
@@ -33,9 +37,8 @@ first moment on, twice a second, so its time is the time to a usable answer.
 ## What is counted, and where
 
 - **By message**: `myotis_net::observe` hands every EL message (discv4 packet, RLPx frame) and
-  CL message (req/resp, gossip) to one observer, which only the measuring program
-  (`rust/myotis-engine/examples/p2p_overhead.rs`) installs. Without one it costs an atomic load
-  per message. It also reports each peer that connects, fails or leaves.
+  CL message (req/resp, gossip) to one observer, which only the recorder installs. Without one
+  it costs an atomic load per message. It also reports each peer that connects, fails or leaves.
   `myotis_swarm::observe_reads` does the same for chunk reads.
 - **By socket**: `rust/bench/overhead/netshim.c`, preloaded, counts every byte and packet of
   every socket. That covers what the engine cannot see: the vendored Swarm node, QUIC below its
@@ -47,12 +50,40 @@ first moment on, twice a second, so its time is the time to a usable answer.
 beyond the messages counted: handshakes, encryption and multiplexer framing, identify, pings,
 and on Swarm also pricing, settlement and the requests themselves.
 
+## In an app
+
+An app is measured with its own code unchanged: build the engine with `--features measure` and
+put an empty file `measure.on` into the data directory of the network to measure. The next
+handle created there is recorded to `measure-<unix ms>.jsonl` beside it. One network at a time:
+messages are observed process-wide.
+
+One JSON object a line, `e` its kind and `ms` the milliseconds since the record began (a
+monotonic clock; `unixMs` in the first line is the wall clock). The file is flushed every
+second.
+
+| `e` | Fields |
+|---|---|
+| `start` | `mode` (`app` in an app), `warm` (the directory held a peer cache), `unixMs`, `abi` |
+| `started`, `paused`, `resumed`, `stopped` | the handle's lifecycle |
+| `peer` | `layer` (`el`, `cl`), `change` (`connected`, `dialfailed`, `unusable`, `disconnected`), `addr`, `id` |
+| `chunk` | a Swarm read: `addr`, `bytes` (null: not delivered), `took` ms, `notReady`, `cached` |
+| `read` | a read the host made: `name` (`account`, `storage`, `call`, `block`, `fees`, `receipt`; never its arguments), `ok`, `took` ms, `answerBytes`. The first with `ok` is the first verified answer |
+| `sample` | `status`, `kinds` (since the start, per message: messages in, messages out, bytes in, bytes out), `net` (sockets; null without the shim). Every second for three minutes after a start or resume, then every ten; none while paused |
+
+`analyse.py` reads these files too. Without the shim it has no packet headers, CL has only its
+messages (no framing, no discv5) and Swarm only its chunks and hive gossip.
+
 ## Limits
 
 - A peer's session length is known only for sessions that ended within a run; of the others,
   only a minimum.
 - `reprobe.py` asks whether a peer's TCP port still accepts. A node that is full still counts as
   there, and one that moved to another address counts as gone.
+- Gossip is counted once per message: libp2p drops further copies before anyone sees them, so
+  their bytes are in CL `upkeep`. The engine subscribes to no topic by default (the early head
+  is off), so this matters only with it on.
+- A chunk delivered twice in a run is taken for a hit in the Swarm node's memory and counted
+  once.
 - `discovery` for Swarm is hive gossip alone. Dials to peers it named are `upkeep`.
 - A computer's connection is not a phone's: byte counts carry over, times do not (a mobile
   network adds round-trip time, and its NAT drops idle UDP mappings sooner).

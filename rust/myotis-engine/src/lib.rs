@@ -37,6 +37,10 @@ mod eljson;
 pub mod ffi;
 mod host;
 mod usage;
+#[cfg(feature = "measure")]
+pub mod measure;
+#[cfg(not(feature = "measure"))]
+mod measure;
 pub mod ringlog;
 
 // UniFFI scaffolding (checksums, FFI glue) for the `ffi` exports; must be invoked

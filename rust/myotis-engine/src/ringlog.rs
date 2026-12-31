@@ -39,6 +39,11 @@ pub fn init() {
             "info,discv5=warn,libp2p=warn,libp2p_swarm=warn,libp2p_identify=warn,\
              yamux=warn,multistream_select=warn,netlink_proto=warn",
         ));
+    #[cfg(feature = "measure")]
+    let filter = crate::measure::LOG_TARGETS
+        .split(',')
+        .filter_map(|d| d.parse().ok())
+        .fold(filter, tracing_subscriber::EnvFilter::add_directive);
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(|| RingWriter)
@@ -78,6 +83,10 @@ impl Write for RingWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let line = String::from_utf8_lossy(buf);
         let trimmed = line.trim_end();
+        #[cfg(feature = "measure")]
+        if crate::measure::log_line(trimmed) {
+            return Ok(buf.len());
+        }
         if !trimmed.is_empty() {
             if let Ok(mut ring) = ring().lock() {
                 if ring.len() >= CAPACITY {
