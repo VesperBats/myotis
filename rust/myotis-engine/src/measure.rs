@@ -25,7 +25,7 @@ pub(crate) use off::*;
 
 #[cfg(feature = "measure")]
 mod on {
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -46,7 +46,8 @@ struct Tap {
     start: Instant,
     kinds: BTreeMap<String, Counts>,
     /// Chunks delivered so far: one that comes again came from the node's own memory.
-    chunks: HashSet<[u8; 32]>,
+    #[cfg(feature = "swarm")]
+    chunks: std::collections::HashSet<[u8; 32]>,
     /// The handle sampled, and since when it runs (`None`: created or paused).
     handle: Option<i64>,
     running: Option<Instant>,
@@ -82,7 +83,8 @@ pub fn start(path: &Path, mut about: Value) -> bool {
         out: BufWriter::new(file),
         start: Instant::now(),
         kinds: BTreeMap::new(),
-        chunks: HashSet::new(),
+        #[cfg(feature = "swarm")]
+        chunks: std::collections::HashSet::new(),
         handle: None,
         running: None,
     };
@@ -137,7 +139,7 @@ pub(crate) fn created(handle: i64, data_dir: &str) {
     });
 }
 
-/// The recorded handle started, paused, resumed or stopped.
+/// The recorded handle started, is about to pause, paused, resumed or is about to stop.
 pub(crate) fn mark(handle: i64, what: &str) {
     if !TAP.get().is_some_and(|t| t.lock().unwrap_or_else(|e| e.into_inner()).handle == Some(handle)) {
         return;

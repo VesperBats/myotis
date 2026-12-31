@@ -69,6 +69,9 @@ def analyse(path):
             peers.append(v)
             if v["change"] == "connected":
                 first.setdefault(v["layer"] + "Peer", v["ms"])
+        elif e in ("pausing", "stopped"):
+            # We leave every peer. The disconnects that follow are ours, and CL reports none.
+            peers.append({"layer": None, "change": "weLeft", "ms": v["ms"]})
         elif e == "chunk":
             chunks.append(v)
             if v["bytes"]:
@@ -210,21 +213,25 @@ def analyse(path):
         run["chunks"] = {"got": len(got), "missed": sum(not c["bytes"] and not c["notReady"] for c in chunks),
                          "medianMs": statistics.median(got) if got else None}
 
-    # Sessions: how long a peer stayed. Of those still up at the end only a minimum is known.
+    # Sessions: how long a peer stayed. Of those still up at the end, or when the app paused or
+    # stopped the engine, only a minimum is known.
     end = last["ms"]
     sessions = {}
     for layer in ("el", "cl"):
-        open_, done = {}, []
+        open_, done, kept = {}, [], []
         failed = sum(p["layer"] == layer and p["change"] == "dialfailed" for p in peers)
         unusable = sum(p["layer"] == layer and p["change"] == "unusable" for p in peers)
         for p in peers:
+            if p["change"] == "weLeft":
+                kept += [(p["ms"] - t) / 1000 for t in open_.values()]
+                open_ = {}
             if p["layer"] != layer:
                 continue
             if p["change"] == "connected":
                 open_[p["id"]] = p["ms"]
             elif p["change"] == "disconnected" and p["id"] in open_:
                 done.append((p["ms"] - open_.pop(p["id"])) / 1000)
-        kept = [(end - t) / 1000 for t in open_.values()]
+        kept += [(end - t) / 1000 for t in open_.values()]
         sessions[layer] = {"ended": done, "open": kept, "dialFailed": failed, "unusable": unusable}
     sw = [c for c in conns if c["layer"] == "swarm"]
     sessions["swarm"] = {"ended": [(c["to"] - c["from"]) / 1000 for c in sw if c["up"] and c["closed"]],

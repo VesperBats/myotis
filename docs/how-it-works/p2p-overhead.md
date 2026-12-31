@@ -70,7 +70,8 @@ adb exec-out run-as $app cat cache/measure-<unix ms>.jsonl > phone-cold-1.jsonl
 ```
 
 An app that embeds the engine takes it from `./gradlew publishToMavenLocal -PmeasureEngine`; a
-release (`-PpublishRelease`) refuses the flag.
+release (`-PpublishRelease`), the Android app's release build, the desktop installers and the iOS
+release framework refuse the flag. A library built with it and staged by hand is not caught.
 
 One JSON object a line, `e` its kind and `ms` the milliseconds since the record began (a
 monotonic clock; `unixMs` in the first line is the wall clock). The file is flushed every
@@ -79,7 +80,7 @@ second.
 | `e` | Fields |
 |---|---|
 | `start` | `mode` (`app` in an app), `warm` (the directory held a peer cache), `unixMs`, `abi` |
-| `started`, `paused`, `resumed`, `stopped` | the handle's lifecycle |
+| `started`, `pausing`, `paused`, `resumed`, `stopped` | the handle's lifecycle. `pausing` and `stopped` are written before the peers are let go, so that `analyse.py` does not count them as having left |
 | `peer` | `layer` (`el`, `cl`), `change` (`connected`, `dialfailed`, `unusable`, `disconnected`), `addr`, `id` |
 | `chunk` | a Swarm read: `addr`, `bytes` (null: not delivered), `took` ms, `notReady`, `cached` |
 | `read` | a read the host made: `name` (`account`, `storage`, `call`, `block`, `fees`, `receipt`; never its arguments), `ok`, `took` ms, `answerBytes`. The first with `ok` is the first verified answer |

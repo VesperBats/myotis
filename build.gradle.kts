@@ -1078,7 +1078,9 @@ extra["swarmEngine"] = swarmEngine
 // The recorder of the P2P overhead measurement (docs/how-it-works/p2p-overhead.md, "In an app"):
 // builds myotis-engine with `--features measure` into the host library, the Android jniLibs and
 // the iOS archives. OFF by default and never in a release: it can write the peers a device talked
-// to into a file, so it refuses -PpublishRelease and the app's release build type.
+// to into a file, so it refuses -PpublishRelease, the Android app's release build, the desktop
+// installers and the iOS release framework. Not caught: a cargoBuildHost library that a later
+// build stages through -PengineNativesDir.
 val measureEngine = project.hasProperty("measureEngine") &&
     (project.property("measureEngine") as? String).let {
         when (it?.trim()?.lowercase()) {
@@ -1092,8 +1094,17 @@ extra["measureEngine"] = measureEngine
 if (measureEngine) {
     check(!project.hasProperty("publishRelease")) { "-PmeasureEngine never goes into a published release" }
     gradle.taskGraph.whenReady {
-        check(allTasks.none { it.path.startsWith(":android-app:") && it.name in setOf("packageRelease", "packageReleaseBundle") }) {
-            "-PmeasureEngine is for the debug app only (./gradlew :android-app:assembleDebug -PmeasureEngine)"
+        val shipped = allTasks.filter {
+            when (it.project.path) {
+                ":android-app" -> it.name in setOf("packageRelease", "packageReleaseBundle")
+                ":app-desktop" -> it.name.startsWith("package")
+                ":app-ios" -> it.name.startsWith("linkRelease") || it.name.endsWith("ReleaseXCFramework")
+                else -> false
+            }
+        }
+        check(shipped.isEmpty()) {
+            "-PmeasureEngine never goes into something that ships: ${shipped.joinToString { it.path }}. " +
+                "Measure with a debug build, such as :android-app:assembleDebug"
         }
     }
 }

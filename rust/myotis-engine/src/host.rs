@@ -1083,6 +1083,8 @@ pub fn pause(handle: i64) -> bool {
             None => return false, // unknown id
         }
     };
+    // Before the teardown: the peers it closes did not leave us.
+    crate::measure::mark(handle, "pausing");
     // Await the async teardown outside the map lock, like stop().
     engine.rt.block_on(async move {
         if let Some(reader) = &reader { reader.cancel_requests(); }
