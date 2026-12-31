@@ -16,7 +16,7 @@ peers (any TCP port, and UDP):
 
 ```bash
 rust/bench/overhead/run.sh ~/overhead pilot     # 5 minutes: does everything get through?
-rust/bench/overhead/run.sh ~/overhead all       # about two hours
+rust/bench/overhead/run.sh ~/overhead all       # about two and a half hours
 rust/bench/overhead/reprobe.py ~/overhead       # churn: a day, in rounds; start it after the runs
 rust/bench/overhead/gateway.py ~/overhead/cold-default-1.jsonl --gateway https://…
 rust/bench/overhead/analyse.py ~/overhead > summary.json

@@ -145,6 +145,8 @@ def analyse(path):
     # The sockets: what the engine cannot see itself, and the packet counts.
     el_addr = {p["addr"] for p in peers if p["layer"] == "el"}
     discv5 = {"rx": 0, "tx": 0}
+    # CL's sockets apart, and the bytes and packets of TCP dials that nobody answered.
+    apart = {"quic": [0, 0, 0, 0], "clTcp": [0, 0, 0, 0]}
     conns = []
     net_path = path[: -len(".jsonl")] + ".net.jsonl"
     if net and os.path.exists(net_path):
@@ -156,10 +158,16 @@ def analyse(path):
                     discv5["rx"] += c["rx"]
                     discv5["tx"] += c["tx"]
                     count["cl"]["discovery"] += c["segIn"] + c["segOut"]
+                elif layer == "cl":
+                    for i, f in enumerate(("rx", "tx", "segIn", "segOut")):
+                        apart["quic"][i] += c[f]
                 per = UDP_HEADERS
             else:
                 layer = "swarm" if c["owner"] == "swarm" else "el" if c["peer"] in el_addr else "cl"
                 per = TCP_HEADERS
+                if layer == "cl":
+                    for i, f in enumerate(("rx", "tx", "segIn", "segOut")):
+                        apart["clTcp"][i] += c[f]
                 if c["peer"] and not c["inbound"]:
                     count[layer]["dials"] += 1
                     conns.append({"layer": layer, "peer": c["peer"], "up": c["up"], "closed": c["e"] == "close",
@@ -179,7 +187,7 @@ def analyse(path):
             # What the engine's own EL + CL meter missed (QUIC's packets, mainly).
             usage = last["status"].get("dataUsage") or {}
             run.setdefault("meterVsSockets", {})[d] = [usage.get("bytesIn" if d == "rx" else "bytesOut"), eth]
-    run["layers"], run["count"] = layers, count
+    run["layers"], run["count"], run["apart"] = layers, count, apart
 
     series = []
     for v in samples:

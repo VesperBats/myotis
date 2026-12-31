@@ -2,10 +2,11 @@
 # The P2P overhead series (docs/how-it-works/p2p-overhead.md). Linux; needs a C compiler and
 # a network that lets a process dial peers (UDP and any TCP port).
 #
-#   rust/bench/overhead/run.sh OUTDIR [pilot|cold|steady|all]
+#   rust/bench/overhead/run.sh OUTDIR [pilot|cold|starts|steady|all]
 #
 #   pilot   one short run of each kind, about 5 minutes: does everything get through?
 #   cold    cold and warm starts, one after the other, about 45 minutes
+#   starts  eight short cold starts of each kind, for the times, about 25 minutes
 #   steady  an hour of each mode side by side, with a wallet's reads
 #
 # Nothing outside OUTDIR is written, but for the cargo target directory.
@@ -71,6 +72,14 @@ cold() {
     swarm_alone "swarm-$i" 60
   done
 }
+starts() {
+  local i
+  for i in 1 2 3 4 5 6 7 8; do
+    run "start-default-$i" default 75 idle "$(fresh "start-default-$i")" "$PORT"
+    run "start-p2p-$i" p2p 75 idle "$(fresh "start-p2p-$i")" "$PORT"
+    swarm_alone "start-swarm-$i" 30
+  done
+}
 steady() {
   run steady-default default 3600 wallet "$(fresh steady-default)" "$PORT" &
   run steady-p2p p2p 3600 wallet "$(fresh steady-p2p)" "$((PORT + 10))" &
@@ -78,7 +87,7 @@ steady() {
 }
 
 case "$WHAT" in
-  pilot | cold | steady) "$WHAT" ;;
-  all) pilot; cold; steady ;;
+  pilot | cold | starts | steady) "$WHAT" ;;
+  all) pilot; cold; starts; steady ;;
   *) echo "unknown series $WHAT" >&2; exit 2 ;;
 esac
