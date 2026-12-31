@@ -265,7 +265,7 @@ fn kind(proto: Proto<'_>) -> String {
         Proto::Rlpx { code, eth_version } => {
             let snap_base = match eth_version {
                 0 => u64::MAX,
-                ..=68 => 0x21,
+                1..=68 => 0x21,
                 69 | 70 => 0x22,
                 _ => 0x24,
             };

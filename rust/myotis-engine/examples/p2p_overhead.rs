@@ -136,9 +136,11 @@ fn main() -> Result<(), String> {
             while !account(h) {
                 std::thread::sleep(Duration::from_millis(500));
             }
-            while wallet {
-                wallet_reads(h);
-                std::thread::sleep(Duration::from_secs(30));
+            if wallet {
+                loop {
+                    wallet_reads(h);
+                    std::thread::sleep(Duration::from_secs(30));
+                }
             }
         });
         handle = Some(h);
