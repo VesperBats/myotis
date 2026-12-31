@@ -42,6 +42,7 @@ use crate::el::served::{ServeContext, ServeStats, ServedHeaders};
 use crate::el::peercache::{CachedElPeer, ElPeerCache, SnapQuality};
 use crate::el::torreserve::{tor_reserve_target, Reserved, TorReserve};
 use crate::el::rlpx::transport::RlpxConnection;
+use crate::observe::{self, hex_id, Layer, PeerChange};
 
 /// Wrong-chain peers: don't retry the address for a long while (Java's
 /// `BACKOFF_INCOMPATIBLE_MS`).
@@ -1660,6 +1661,7 @@ impl PoolInner {
                 // offline device can't count a failure against every cached
                 // peer per cycle and decimate its own cache.
                 tracing::debug!(%addr, error = %e, "el dial: transport failed");
+                observe::peer(Layer::El, &addr, &hex_id(&pubkey), PeerChange::DialFailed);
                 if self.likely_online().await {
                     let mut cache = self.cache.lock().await;
                     cache.record_connect_failure(addr);
@@ -1678,6 +1680,10 @@ impl PoolInner {
         let result =
             EthSession::handshake(conn, &self.local_pubkey, &self.cfg, self.served.advertise())
                 .await;
+
+        if !matches!(&result, Ok(session) if session.snap) {
+            observe::peer(Layer::El, &addr, &hex_id(&pubkey), PeerChange::Unusable);
+        }
 
         let now = Instant::now();
         // Any COMPATIBLE completed session (snap or not) proves the peer is on

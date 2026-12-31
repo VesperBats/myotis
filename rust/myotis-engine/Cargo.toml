@@ -70,6 +70,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 libc = "0.2"
 
 
+# The P2P overhead measurement (docs/how-it-works/p2p-overhead.md) starts the Swarm node too.
+[[example]]
+name = "p2p_overhead"
+required-features = ["swarm"]
+
 [dev-dependencies]
 # The block/header types (re-exported through myotis-net) are constructed directly
 # in the block_json golden test; myotis-core is otherwise transitive via myotis-net.

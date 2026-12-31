@@ -234,6 +234,26 @@ impl SwarmConfig {
     }
 }
 
+/// One chunk read as it ended, for a program that measures them ([`observe_reads`]).
+#[derive(Debug, Clone, Copy)]
+pub struct ChunkRead {
+    pub address: [u8; 32],
+    /// The delivered chunk's length in wire form; `None` when nothing was delivered.
+    pub bytes: Option<usize>,
+    /// The node had no peer to ask ([`SwarmError::NotReady`]).
+    pub not_ready: bool,
+    pub took: Duration,
+}
+
+static READS: std::sync::OnceLock<fn(ChunkRead)> = std::sync::OnceLock::new();
+
+/// Installs the process's observer of chunk reads (a measuring tool's; no release host has
+/// one). False if there is one already: it stays. It is called on the reading task and must
+/// not block.
+pub fn observe_reads(observer: fn(ChunkRead)) -> bool {
+    READS.set(observer).is_ok()
+}
+
 /// A running embedded node, on its own runtime.
 pub struct SwarmNode {
     commands: mpsc::Sender<ControlCommand>,
@@ -338,9 +358,19 @@ impl SwarmNode {
                 },
             }
         };
-        tokio::time::timeout(self.chunk_timeout, read)
+        let asked = Instant::now();
+        let result = tokio::time::timeout(self.chunk_timeout, read)
             .await
-            .unwrap_or(Err(SwarmError::Timeout))
+            .unwrap_or(Err(SwarmError::Timeout));
+        if let Some(observer) = READS.get() {
+            observer(ChunkRead {
+                address,
+                bytes: result.as_ref().ok().and_then(|c| c.as_ref().map(Vec::len)),
+                not_ready: matches!(result, Err(SwarmError::NotReady(_))),
+                took: asked.elapsed(),
+            });
+        }
+        result
     }
 
     /// [`Self::chunk`] with the error the addr1 reader's

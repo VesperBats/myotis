@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex};
 use myotis_core::keccak::keccak256;
 use myotis_core::nodekey::NodeKey;
 use crate::el::enrfilter::{decode_enr, local_enr_rlp, ForkFilter, Verdict};
+use crate::observe;
 
 // The packet codec moved to `myotis-wire` (myotis#505); re-exported at its old path.
 pub use myotis_wire::discv4::*;
@@ -796,6 +797,7 @@ impl ServiceLoop {
                     // sent to and what peers advertise.
                     let sender = canonical_addr(sender);
                     self.traffic.el.add_rx(n);
+                    observe::message(observe::Proto::Discv4(packet_type(&buf[..n])), false, n);
                     match parse(&buf[..n]) {
                         Ok(parsed) => self.handle(parsed, sender).await,
                         Err(e) => tracing::debug!(bytes = n, %sender, "discv4 unparseable: {}", e.0),
@@ -1439,8 +1441,14 @@ impl ServiceLoop {
         };
         let sent = self.socket.send_to(packet, dest).await?;
         self.traffic.el.add_tx(sent);
+        observe::message(observe::Proto::Discv4(packet_type(packet)), true, sent);
         Ok(sent)
     }
+}
+
+/// A datagram's packet type, behind its hash and signature; 0 for one too short to have one.
+fn packet_type(packet: &[u8]) -> u8 {
+    packet.get(97).copied().unwrap_or(0)
 }
 
 fn expiry_now() -> u64 {

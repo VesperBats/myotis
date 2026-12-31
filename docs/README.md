@@ -29,6 +29,7 @@ that gets built moves to `design-history/`, and its user-facing behaviour gets a
 - [readiness-and-verified-head-age.md](how-it-works/readiness-and-verified-head-age.md): when a node counts as synced and ready, and what "verified head age" means.
 - [status-screen.md](how-it-works/status-screen.md): every item on the Status screen explained.
 - [data-usage.md](how-it-works/data-usage.md): the per-network data meter and the metered/unmetered split.
+- [p2p-overhead.md](how-it-works/p2p-overhead.md): measuring what the P2P traffic is spent on, cold-start times and peer churn (a tool, in no release host).
 - [disk-and-network-usage.md](how-it-works/disk-and-network-usage.md): expected disk and network use (preliminary numbers).
 - [read-stats.md](how-it-works/read-stats.md): read statistics, measuring what a state-read cache would save.
 - [web-page-access.md](how-it-works/web-page-access.md): which browser origins may use the JSON-RPC listener.

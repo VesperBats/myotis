@@ -41,6 +41,7 @@ pub mod https;
 pub mod known_peers;
 pub mod lcsource;
 pub mod el;
+pub mod observe;
 pub mod protocols;
 pub mod reqresp;
 pub mod status;
