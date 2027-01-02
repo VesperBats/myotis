@@ -500,6 +500,13 @@ fn a_setting_is_applied_in_full_or_refused() {
     for s in &no {
         assert!(Source::parse(s).is_err(), "{s}");
     }
+    // A dataset the format names and no reader here reads, for that and not for its kinds.
+    let control = with(&|c| {
+        c["datasets"][0] = entry("control1", 1, "live", json!({"first": 100}));
+        c["datasets"][0]["kinds"] = json!([50, 51, 52]);
+    });
+    let e = format!("{:#}", Source::parse(&control).unwrap_err());
+    assert!(e.contains("no reader here reads control1"), "{e}");
 }
 
 /// Entries of chain 1; `more` is what the dataset adds.

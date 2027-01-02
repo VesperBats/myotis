@@ -86,6 +86,10 @@ fn given(v: &Value) -> Result<super::Catalog> {
 }
 
 fn entry(v: &Value, e: &Entry) -> Result<()> {
+    ensure!(
+        e.dataset != Dataset::Control1,
+        "no reader here reads control1"
+    );
     let mut fields = vec![
         "dataset",
         "chain",
@@ -97,6 +101,7 @@ fn entry(v: &Value, e: &Entry) -> Result<()> {
         "batches",
     ];
     fields.extend(match e.dataset {
+        // control1 was refused above.
         Dataset::Blocks1 | Dataset::Tx1 | Dataset::Addr1 | Dataset::Control1 => {
             &["first", "last"][..]
         }

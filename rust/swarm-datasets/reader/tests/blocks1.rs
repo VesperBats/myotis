@@ -606,6 +606,25 @@ fn the_last_block_of_a_gloas_period_is_walked_to_while_the_next_period_is_open()
     assert_eq!(t.route_child(n, &rec, &child).unwrap(), stale);
 }
 
+/// The next block is the first of a group: the walk ends on it and asks for no group, whose
+/// record a dataset that starts at that block does not have.
+#[test]
+fn a_walk_to_a_periods_last_block_needs_no_group_below_the_next_one() {
+    let n = 24_000_063;
+    let last = header(n, GLOAS0 + SLOTS_PER_PERIOD - 1, B256::ZERO);
+    let next = header(n + 1, GLOAS0 + SLOTS_PER_PERIOD, last.hash_slow());
+    let top = header(n + 2, GLOAS0 + SLOTS_PER_PERIOD + 1, next.hash_slow());
+    let trusted = (n + 2, top.hash_slow());
+    let eras = BeaconEras::mainnet();
+    let mut t = Trusted::new(eras, trusted, &record(&top), false, FIRST).unwrap();
+    let rec = |h: &Header| HeaderRecord::decode(&record(h), h.number).unwrap();
+    let (last, child) = (rec(&last), record(&next));
+    assert_eq!(t.route_child(n, &last, &child).unwrap(), Route::Walk);
+    assert_eq!(t.walk_child(&last, &child).unwrap(), Need::Header(n + 1));
+    t.feed_header(n + 1, &child).unwrap();
+    assert_eq!(t.walk_child(&last, &child).unwrap(), Need::Done);
+}
+
 /// The fork is at a period's first slot: the last block before it keeps its own slot's entry.
 #[test]
 fn the_last_block_before_gloas_is_proven_by_its_own_slot() {

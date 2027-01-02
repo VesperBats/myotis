@@ -510,19 +510,22 @@ impl Trusted {
     /// unless [`Trusted::route`] says [`Route::Walk`] for it, which bounds the walk.
     pub fn walk(&mut self, rec: &HeaderRecord) -> Result<Need> {
         let route = self.route(rec.header.number, rec)?;
-        self.walk_by(rec, route)
+        self.walk_by(rec, route, false)
     }
 
     /// As [`Trusted::walk`], for a Gloas block that [`Trusted::route_child`] said to walk to:
     /// the last one of a closed period, whose next block (`child`, its header record's
-    /// payload) is in the trusted block's. Refused unless it says so still.
+    /// payload) is in the trusted block's. Refused unless it says so still. The walk ends on
+    /// that next block, whose parent the block is, so it asks for no record below it: where a
+    /// newer dataset starts there, its records are enough.
     pub fn walk_child(&mut self, rec: &HeaderRecord, child: &[u8]) -> Result<Need> {
         let route = self.route_child(rec.header.number, rec, child)?;
-        self.walk_by(rec, route)
+        self.walk_by(rec, route, true)
     }
 
-    /// The walk's next step, if `route` is a walk.
-    fn walk_by(&mut self, rec: &HeaderRecord, route: Route) -> Result<Need> {
+    /// The walk's next step, if `route` is a walk. `to_child`: it ends on the next block also
+    /// where that one is the first of a group, instead of reading the block's group.
+    fn walk_by(&mut self, rec: &HeaderRecord, route: Route, to_child: bool) -> Result<Need> {
         let n = rec.header.number;
         ensure!(
             route == Route::Walk,
@@ -541,7 +544,7 @@ impl Trusted {
             .context("no verified header above the block: the trusted block was evicted")?;
         let chain = if at == n {
             hash
-        } else if !at.is_multiple_of(GROUP_BLOCKS) && at - 1 == n {
+        } else if (to_child || !at.is_multiple_of(GROUP_BLOCKS)) && at - 1 == n {
             // Block `n`'s own record is the caller's: compared, not read again.
             at_parent
         } else if at.is_multiple_of(GROUP_BLOCKS) {
