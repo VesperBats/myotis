@@ -5,6 +5,9 @@
 //! myotis-swarm-wasm` rewrites.
 
 use super::*;
+
+mod gloas;
+
 use k256::ecdsa::SigningKey;
 use myotis_swarm_reader::alloy_primitives::eip191_hash_message;
 use myotis_swarm_reader::bmt::cac_address;
@@ -33,15 +36,23 @@ fn key() -> SigningKey {
 }
 
 fn owner() -> Address {
-    let point = key().verifying_key().to_encoded_point(false);
+    owner_of(&key())
+}
+
+fn owner_of(key: &SigningKey) -> Address {
+    let point = key.verifying_key().to_encoded_point(false);
     Address::from_slice(&keccak256(&point.as_bytes()[1..])[12..])
 }
 
 /// A SOC in wire form, signed as Bee expects (EIP-191 over `keccak256(id ‖ cac)`).
 fn sign(id: B256, payload: &[u8]) -> Vec<u8> {
+    sign_by(&key(), id, payload)
+}
+
+fn sign_by(key: &SigningKey, id: B256, payload: &[u8]) -> Vec<u8> {
     let cac = cac_address(payload.len() as u64, payload);
     let digest = eip191_hash_message(soc::signing_digest(&id, &cac));
-    let (sig, recid) = key().sign_prehash_recoverable(digest.as_slice()).unwrap();
+    let (sig, recid) = key.sign_prehash_recoverable(digest.as_slice()).unwrap();
     let mut wire = id.to_vec();
     wire.extend_from_slice(&sig.to_bytes());
     wire.push(27 + recid.to_byte());
@@ -321,6 +332,8 @@ fn chain_table_and_file_chunks() {
     assert_eq!(m["slotsPerPeriod"], 8192);
     assert_eq!(m["capellaPeriod"], 758);
     assert_eq!(m["weakSubjectivityPeriods"], 13);
+    assert_eq!(m["gloasEpoch"], 505_600);
+    assert!(json(e2s_chain(100))["gloasEpoch"].is_null());
     assert_eq!(json(e2s_chain(100))["weakSubjectivityPeriods"], 3);
     assert!(call(e2s_chain(5)).is_err());
     // Bee 2.8.3's reference for "hello swarm" (bmt.rs), and the chunk under it.

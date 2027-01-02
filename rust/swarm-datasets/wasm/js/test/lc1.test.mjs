@@ -92,6 +92,8 @@ test('the chain table', () => {
   assert.equal(mainnet.slotsPerPeriod, 8192);
   assert.equal(mainnet.capellaPeriod, 758);
   assert.equal(mainnet.weakSubjectivityPeriods, 13);
+  assert.equal(mainnet.gloasEpoch, 505_600);
+  assert.equal(e2s.chain(100).gloasEpoch, null);
   assert.equal(e2s.chain(100).weakSubjectivityPeriods, 3);
   assert.throws(() => e2s.chain(5), VerifyError);
 });

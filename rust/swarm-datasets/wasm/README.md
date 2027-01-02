@@ -41,14 +41,24 @@ say of Gloas: that is in `docs/blocks1.md` at the commit of the format crate's p
 
 From epoch 505,600 (2027-01-26) a block is proven by the entry of the **next** block's slot:
 `Blocks1.header` reads that block's header record too, and the last block of a period is walked
-to while the next period is open. Two things do not work past the fork yet:
+to while the next period is open. The last block a dataset holds is proven with the records of
+the newer reader given to `_under`; without the next block's record, `header` throws `Missing`
+and names it.
 
-- `Blocks1.trust` cannot start from a finalized header of Gloas: it names its execution block by
-  hash only, and no record here leads from the hash to the number.
-- lc1's summaries record of a Gloas state is not specified, so `checkSummaries` refuses one. The
-  newest summaries a reader can verify are then those of a state before the fork, which do not
-  list period 1,974 or any later one: `header` throws `StaleSummaries` for their blocks once
-  the period's record is out.
+What does not work past the fork yet:
+
+- `Blocks1.trust` cannot use a finalized header of Gloas: it names its execution block by hash
+  only, and no record here leads from the hash to the number. It goes on to an older block
+  (`behind: true`): the newest finality record from before the fork, then the block that the
+  period walk finalized, then an ended dataset; with none of them it throws. Finality records
+  from before the fork are in its reach only while the walk ends in period 1,974.
+- lc1's summaries record of a Gloas state is not specified. For a finalized header of Gloas
+  `checkSummaries` reads the last one before the fork, `summaries:1974`, and answers with that
+  `period`. It is signed by period 1,974's committee, so it verifies only while the walk ends in
+  that period, about a day; after it `checkSummaries` throws a `VerifyError` that says so.
+  A caller that kept the summaries it verified can go on using them.
+- Those summaries list the periods up to 1,973. For blocks proven in period 1,974 or a later one
+  `header` throws `StaleSummaries` once that period's record is out.
 
 ## Build and test
 
@@ -71,5 +81,7 @@ are datasets that eth2swarm's own writers made (`tests/blocks1-gloas-store.bin` 
 be made again here. They show that this reader reads what the publisher writes; after a change
 of the format, copy them again from eth2swarm. The others are made here:
 `E2S_REGENERATE=1 cargo test -p myotis-swarm-wasm` writes `tests/lc1*-socs.bin`, and the same
-with `-p myotis-swarm-evm` writes `../evm/tests/world.json`. `../evm/tests/ens-mainnet.json` was
+with `-p myotis-swarm-evm` writes `../evm/tests/world.json`. `tests/lc1-gloas-socs.bin` and
+`tests/blocks1-gloas-forged.bin` are made by the first command too: a made-up light client across
+the Gloas fork, and a forged header record. `../evm/tests/ens-mainnet.json` was
 recorded from a node (`../evm/src/ens_tests.rs`).

@@ -205,8 +205,8 @@ fn the_shipped_catalog_covers_every_dataset_read_here() {
     assert!(now.catalog.skipped.is_empty() && now.catalog.moved_to.is_none());
     let v = View::new(now.catalog, 1, now.catalog.updated);
     for d in Dataset::ALL {
-        if known_kinds(d).is_empty() {
-            continue; // control1, which nothing here reads
+        if d == Dataset::Control1 {
+            continue; // nothing here reads it
         }
         assert!(!v.entries(d).is_empty() && !v.unread(d), "{}", d.name());
     }

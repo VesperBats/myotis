@@ -4,8 +4,8 @@
 // `the_node_mainnet_fixture_is_current` in eth2swarm's crates/format/src/blocks1/receipts.rs). Run after
 // building the module, as lc1.test.mjs says.
 //
-// The `F_k` search of `trust()` needs lc1 finality records over a walked light client and is
-// not covered here; the steps it ends in (`_fromFinalized`, `_ended`) are.
+// The `F_k` search of `trust()` needs lc1 finality records over a walked light client: gloas.test.mjs
+// has them, here are the steps it ends in (`_fromFinalized`, `_ended`).
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -514,10 +514,10 @@ test('a tip record that is not the block of its hash is refused', async () => {
   await assert.rejects(reader(stores.open).tip(tipHashes[3]), Missing);
 });
 
-// A Gloas chain that eth2swarm's writers made (tests/blocks1-gloas-store.bin): sixty blocks at the end of period 1,975, its record out, then three
-// in period 1,976. The chunks, then 0xff, the owner, period 1,975's `block_summary_root` and
-// the hashes of blocks FIRST..=FIRST+62.
-test('a Gloas block is proven by the entry of the next block', async () => {
+// A Gloas chain that eth2swarm's writers made (tests/blocks1-gloas-store.bin): sixty blocks at
+// the end of period 1,975, its record out, then three in period 1,976. The chunks, then 0xff,
+// the owner, period 1,975's `block_summary_root` and the hashes of blocks FIRST..=FIRST+62.
+const gloas = (() => {
   const f = new Uint8Array(readFileSync(`${repo}wasm/tests/blocks1-gloas-store.bin`));
   const chunks = new Map();
   let p = 0;
@@ -526,12 +526,17 @@ test('a Gloas block is proven by the entry of the next block', async () => {
     chunks.set(hex(f.slice(p + 1, p + 33)), f.slice(p + 37, p + 37 + len));
     p += 37 + len;
   }
-  const gloasOwner = f.slice(p + 1, p + 21);
-  const gloasRoot = hex(f.slice(p + 21, p + 53));
   const h = [];
   for (let i = p + 53; i < f.length; i += 32) h.push(hex(f.slice(i, i + 32)));
   assert.equal(h.length, 63);
-  const gloasSummaries = [...Array(1_975 - 758).fill('0x' + '00'.repeat(32)), gloasRoot];
+  const summaries = [...Array(1_975 - 758).fill('0x' + '00'.repeat(32)), hex(f.slice(p + 21, p + 53))];
+  const owner = f.slice(p + 1, p + 21);
+  const address = (n) => hex(e2s.socAddress(e2s._call([], () => e2s.x.blocks1_identifier(1n, 11, BigInt(n))), owner));
+  return { chunks, owner, h, summaries, address };
+})();
+
+test('a Gloas block is proven by the entry of the next block', async () => {
+  const { chunks, owner: gloasOwner, h, summaries: gloasSummaries } = gloas;
   const seen = new Set();
   const b = new Blocks1(e2s, source(chunks, { seen }), { chainId: 1, owner: gloasOwner });
   const trusted = await b._fromFinalized(FIRST + 62, h[62]);
@@ -543,8 +548,7 @@ test('a Gloas block is proven by the entry of the next block', async () => {
     const x = await b.header(FIRST + i, trusted);
     assert.equal(x.hash, h[i], `block ${i}`);
     assert.equal(x.by, 'period', `block ${i}`);
-    const id = e2s._call([], () => e2s.x.blocks1_identifier(1n, 11, BigInt(FIRST + i + 1)));
-    assert.ok(seen.has(hex(e2s.socAddress(id, gloasOwner))), `header record ${i + 1} was read`);
+    assert.ok(seen.has(gloas.address(FIRST + i + 1)), `header record ${i + 1} was read`);
   }
   // The period's last block is proven in period 1,976, whose record is not out: walked to,
   // as that period's blocks are.
@@ -560,12 +564,74 @@ test('a Gloas block is proven by the entry of the next block', async () => {
   const t3 = await b._fromFinalized(FIRST + 62, h[62]);
   t3.summaries(gloasSummaries.slice(0, -1));
   await assert.rejects(b.header(FIRST + 9, t3), StaleSummaries);
-  // A tampered header record of the next block is refused, not walked around.
-  const id = e2s._call([], () => e2s.x.blocks1_identifier(1n, 11, BigInt(FIRST + 10)));
-  const next = hex(e2s.socAddress(id, gloasOwner));
-  const bad = new Blocks1(e2s, source(chunks, { tamper: [next] }), { chainId: 1, owner: gloasOwner });
-  const t4 = await bad._fromFinalized(FIRST + 62, h[62]);
-  t4.summaries(gloasSummaries);
-  await assert.rejects(bad.header(FIRST + 9, t4));
-  for (const t of [trusted, t2, t3, t4]) t.drop();
+  for (const t of [trusted, t2, t3]) t.drop();
+});
+
+test('a header record that is not the next Gloas block is refused, not walked around', async () => {
+  const next = gloas.address(FIRST + 10);
+  const read = async (chunks, opts) => {
+    const b = new Blocks1(e2s, source(chunks, opts), { chainId: 1, owner: gloas.owner });
+    const t = await b._fromFinalized(FIRST + 62, gloas.h[62]);
+    t.summaries(gloas.summaries);
+    try {
+      return await b.header(FIRST + 9, t);
+    } finally {
+      t.drop();
+    }
+  };
+  // A changed chunk: not the owner's record.
+  await assert.rejects(read(gloas.chunks, { tamper: [next] }), (e) => e instanceof VerifyError && !/names parent/.test(e.message));
+  // The owner's record of that number, with another parent (tests/blocks1-gloas-forged.bin, its
+  // address, length (u32 LE) and wire): what its slot says is not used.
+  const f = new Uint8Array(readFileSync(`${repo}wasm/tests/blocks1-gloas-forged.bin`));
+  assert.equal(hex(f.slice(0, 32)), next);
+  const forged = new Map(gloas.chunks).set(next, f.slice(36));
+  await assert.rejects(read(forged), (e) => e instanceof VerifyError && /header record 24000040 names parent 0x0909/.test(e.message));
+});
+
+test('recent() reads each header record once, over Gloas blocks too', async () => {
+  const asked = [];
+  const src = source(gloas.chunks);
+  const counting = { ...src, chunk: (a) => (asked.push(hex(a)), src.chunk(a)) };
+  const b = new Blocks1(e2s, counting, { chainId: 1, owner: gloas.owner });
+  const t = await b._fromFinalized(FIRST + 62, gloas.h[62]);
+  t.summaries(gloas.summaries);
+  asked.length = 0;
+  const blocks = await b.recent(8, t);
+  assert.deepEqual(blocks.map((x) => x.hash), gloas.h.slice(55).reverse());
+  assert.deepEqual(blocks.map((x) => x.by), ['walk', 'walk', 'walk', 'walk', 'period', 'period', 'period', 'period']);
+  for (let n = FIRST + 55; n < FIRST + 60; n++) {
+    assert.equal(asked.filter((a) => a === gloas.address(n)).length, 1, `header record ${n}`);
+  }
+  t.drop();
+});
+
+test('the last Gloas block a dataset holds is proven through the newer reader', async () => {
+  const gloasReader = (chunks) => new Blocks1(e2s, source(chunks), { chainId: 1, owner: gloas.owner });
+  const upTo = (last) => {
+    const chunks = new Map(gloas.chunks);
+    for (let n = last + 1; n <= FIRST + 62; n++) chunks.delete(gloas.address(n));
+    return chunks;
+  };
+  const newer = gloasReader(gloas.chunks);
+  const top = await newer._fromFinalized(FIRST + 62, gloas.h[62]);
+  // Period 1,975's last block, whose next one is in the open period; and one whose next block's
+  // entry is in a record the newer reader has.
+  for (const [i, by] of [[59, 'walk'], [20, 'period']]) {
+    const older = gloasReader(upTo(FIRST + i));
+    const t = await older._under(newer, top, gloas.summaries, FIRST);
+    const x = await older.header(FIRST + i, t);
+    assert.deepEqual([x.hash, x.by], [gloas.h[i], by]);
+    t.drop();
+  }
+  // Nobody has the next block's record: the error names it.
+  const cut = new Map(gloas.chunks);
+  cut.delete(gloas.address(FIRST + 21));
+  const holed = gloasReader(cut);
+  const alone = await holed._fromFinalized(FIRST + 62, gloas.h[62]);
+  const under = await gloasReader(cut)._under(holed, alone, gloas.summaries, FIRST);
+  for (const t of [alone, under]) {
+    await assert.rejects(t.reader.header(FIRST + 20, t), (e) => e instanceof Missing && e.message.includes(`header record ${FIRST + 21}`));
+  }
+  for (const t of [top, alone, under]) t.drop();
 });

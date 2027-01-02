@@ -26,9 +26,10 @@ its trust anchors and release checks.
   objects in the fork's shape, and prove a block after the fork by the entry
   of the next block's slot, as eth2swarm publishes it. The desktop and
   Android apps check Swarm's data another way and did not depend on this;
-  new tests cover their reads past the fork. The browser reader still cannot
-  start from a finalized block after the fork
-  (`rust/swarm-datasets/wasm/README.md`).
+  new tests cover their reads past the fork. The browser reader cannot use a
+  finalized block after the fork yet: it goes on from the newest older block it
+  can verify, and about a day after the fork it can no longer verify new
+  summaries of closed periods (`rust/swarm-datasets/wasm/README.md`).
 
 ## [0.1.28] - 2026-12-31
 

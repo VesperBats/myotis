@@ -61,6 +61,8 @@ export class Trusted {
     this.h = handle;
     this.number = number;
     this.hash = hash;
+    /** The reader that holds the trusted block, if another one (`Blocks1._under`). */
+    this.newer = null;
   }
 
   /** Newer `blockSummaryRoots` (from `checkSummaries`), after a `StaleSummaries`. */
@@ -142,6 +144,11 @@ export class Blocks1 {
   /**
    * What every check ends at (docs/wasm-readers.md, `trust`): `synced` is `sync()`'s answer
    * from lc1.mjs. Returns `{trusted, behind, ended}`.
+   *
+   * A finalized header of Gloas names its execution block by hash only, and no record here
+   * leads from the hash to the number: it is passed over, as a block that is not held, for an
+   * older finality record, then the walked state's own block, then an ended dataset. An error
+   * says so when there is none of them.
    */
   async trust(synced, { lc1Owner, summaries, now }) {
     const t0 = await this._fromFinalized(synced.state.blockNumber, synced.state.blockHash);
@@ -171,6 +178,7 @@ export class Blocks1 {
     const aim = synced.finality ? synced.finality.epoch - 1 : t.epoch - FINALITY_LOOKBACK - 1;
     const floor = Math.min(walked.period * epochsPerPeriod, aim);
     const lc1 = { chainId: this.chainId, owner: lc1Owner };
+    let hashOnly = synced.state.blockNumber === null || walked.blockNumber === null;
     const found = await newestUpdate(aim, floor, async (epoch) => {
       let f;
       try {
@@ -190,7 +198,8 @@ export class Blocks1 {
         c.drop();
       }
       if (fin.blockNumber === null) {
-        throw new Error('the light client names no execution block (Gloas): not supported yet');
+        hashOnly = true;
+        return null;
       }
       try {
         return { number: fin.blockNumber, hash: fin.blockHash, payload: await this.#headerPayload(fin.blockNumber) };
@@ -209,7 +218,13 @@ export class Blocks1 {
     const own = await this._fromFinalized(walked.blockNumber, walked.blockHash);
     if (own) return behind(own);
     const q = Math.floor(synced.state.finalizedSlot / spec.slotsPerPeriod);
-    return { trusted: await this._ended(summaries, q), behind: true, ended: true };
+    try {
+      return { trusted: await this._ended(summaries, q), behind: true, ended: true };
+    } catch (err) {
+      // Only "no end record" leaves Gloas as the reason; an end record that is there says more.
+      if (!hashOnly || !err.noEnd) throw err;
+      throw new Error('the light client names its execution block by hash only (Gloas), which is not supported yet, and no older block it verified is held', { cause: err });
+    }
   }
 
   /**
@@ -218,10 +233,13 @@ export class Blocks1 {
    * still being uploaded and has no end record yet. Those records are checked as always,
    * through their period record against `summaries`; the block only says which periods are
    * closed. `firstBlock`: where the dataset starts, as it may have no origin record yet.
+   * From Gloas on the proof of the last block held here lies with `newer`, which has the next
+   * block: `header()` reads it there.
    */
   async _under(newer, { number, hash }, summaries, firstBlock) {
     this._origin ??= { firstBlock, firstBlockHash: null };
     const tr = await this.#trusted(number, hash, false, await newer._headerPayload(number));
+    tr.newer = newer;
     keepOrDrop(tr, () => tr.summaries(summaries));
     return tr;
   }
@@ -281,8 +299,32 @@ export class Blocks1 {
     return tr;
   }
 
-  /** Block `n`'s header, verified against `trusted` (docs/wasm-readers.md, `Header`). */
-  async header(n, trusted, payload) {
+  /**
+   * Header record `n + 1`'s payload, which a Gloas block `n` is proven through, and the reader
+   * whose records the proof goes on with: this one, or the trusted block's if only it holds
+   * the record.
+   */
+  async #child(n, trusted) {
+    try {
+      return { payload: await this.#headerPayload(n + 1), from: this };
+    } catch (e) {
+      if (!(e instanceof Missing)) throw e;
+      if (trusted.newer) {
+        try {
+          return { payload: await trusted.newer.#headerPayload(n + 1), from: trusted.newer };
+        } catch (e2) {
+          if (!(e2 instanceof Missing)) throw e2;
+        }
+      }
+      throw new Missing(`block ${n} is a Gloas block, proven through header record ${n + 1}, which is not there (${e.message})`);
+    }
+  }
+
+  /**
+   * Block `n`'s header, verified against `trusted` (docs/wasm-readers.md, `Header`). `payload`
+   * and `childPayload`: header records `n`'s and `n + 1`'s, if the caller has read them.
+   */
+  async header(n, trusted, payload, childPayload) {
     this.#mine(trusted);
     const e2s = this.e2s;
     const { firstBlock } = await this.origin();
@@ -295,15 +337,18 @@ export class Blocks1 {
     // A Gloas block is proven by the entry of the next block's slot (docs/blocks1.md,
     // "Gloas"): that block's header record, which exists below the trusted block, says where.
     let child = null;
+    // Whose records the proof is read from. Every one is checked the same, whoever's it is.
+    let from = this;
     if (route.route === 'child') {
-      child = await this.#headerPayload(route.number);
+      if (childPayload) child = childPayload;
+      else ({ payload: child, from } = await this.#child(n, trusted));
       route = this.#json([payload, child], (a, an, b, bn) => e2s.x.b1_route_child(trusted.h, BigInt(n), a, an, b, bn));
     }
     let by;
     if (route.route === 'period') {
-      const pp = await this.#soc(KIND.period, route.period, `period:${route.period}`);
+      const pp = await from.#soc(KIND.period, route.period, `period:${route.period}`);
       const period = this.#json([pp], (p, len) => e2s.x.blocks1_period(BigInt(route.period), p, len));
-      const leaf = await readLeaf(e2s, this.src, bytes(period.proofsRef, 32), route.leaf, `blocks1 period ${route.period} proofs`);
+      const leaf = await readLeaf(e2s, from.src, bytes(period.proofsRef, 32), route.leaf, `blocks1 period ${route.period} proofs`);
       if (child) {
         e2s._call([payload, child, pp, leaf], (a, an, b, bn, c, cn, d, dn) =>
           e2s.x.b1_check_period_child(trusted.h, BigInt(n), a, an, b, bn, c, cn, d, dn),
@@ -324,13 +369,13 @@ export class Blocks1 {
         if (step.need === 'done') break;
         if (step.need === 'group') {
           const g = step.group;
-          const gp = await this.#soc(KIND.group, g, `group:${g}`);
+          const gp = await from.#soc(KIND.group, g, `group:${g}`);
           const group = this.#json([gp], (p, len) => e2s.x.blocks1_group(BigInt(g), p, len));
-          const file = await readFile(e2s, this.src, bytes(group.headersRef, 32), { max: MAX_FILE }, `blocks1 group ${g}`);
+          const file = await readFile(e2s, from.src, bytes(group.headersRef, 32), { max: MAX_FILE }, `blocks1 group ${g}`);
           e2s._call([gp, file], (a, an, b, bn) => e2s.x.b1_feed_group(trusted.h, BigInt(g), a, an, b, bn));
         } else {
           const m = step.number;
-          const hp = await this.#headerPayload(m);
+          const hp = await from.#headerPayload(m);
           e2s._call([hp], (p, len) => e2s.x.b1_feed_header(trusted.h, BigInt(m), p, len));
         }
       }
@@ -400,7 +445,7 @@ export class Blocks1 {
     for (let n = trusted.number; n >= from; n--) ns.push(n);
     const payloads = await Promise.all(ns.map((n) => this.#headerPayload(n)));
     const out = [];
-    for (let i = 0; i < ns.length; i++) out.push(await this.header(ns[i], trusted, payloads[i]));
+    for (let i = 0; i < ns.length; i++) out.push(await this.header(ns[i], trusted, payloads[i], payloads[i - 1]));
     return out;
   }
 

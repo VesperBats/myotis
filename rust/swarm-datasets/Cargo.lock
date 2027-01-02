@@ -1952,7 +1952,9 @@ name = "myotis-swarm-wasm"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "blst",
  "k256",
+ "myotis-consensus",
  "myotis-swarm-reader",
  "serde_json",
 ]
