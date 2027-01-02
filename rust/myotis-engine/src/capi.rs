@@ -385,7 +385,7 @@ pub unsafe extern "C" fn myotis_request_account_json(
 ) -> *mut c_char {
     let address = read_string(address).unwrap_or_default();
     let block = read_string(block).unwrap_or_default();
-    into_c(crate::host::request_account_json(handle, &address, &block))
+    into_c(crate::measure::read("account", || crate::host::request_account_json(handle, &address, &block)))
 }
 
 /// Verified storage proof (`nativeGetStorageProofJson` twin). A null `holder`
@@ -443,7 +443,7 @@ pub unsafe extern "C" fn myotis_get_storage_at_json(
     let address = read_string(address).unwrap_or_default();
     let position = read_string(position).unwrap_or_default();
     let block = read_string(block).unwrap_or_default();
-    into_c(crate::host::get_storage_at_json(handle, &address, &position, &block))
+    into_c(crate::measure::read("storage", || crate::host::get_storage_at_json(handle, &address, &position, &block)))
 }
 
 /// `eth_getProof` (EIP-1186, ABI ≥ 46; the UniFFI `get_proof_json` twin):
@@ -504,9 +504,9 @@ pub unsafe extern "C" fn myotis_eth_call_json(
     let data = read_string(data).unwrap_or_default();
     let value = read_string(value).unwrap_or_default();
     let block = read_string(block).unwrap_or_default();
-    into_c(crate::host::eth_call_json(
+    into_c(crate::measure::read("call", || crate::host::eth_call_json(
         handle, &from, &to, &data, &value, &block,
-    ))
+    )))
 }
 
 /// [`myotis_eth_call_json`] with the `eth_call` STATE OVERRIDE object as JSON
@@ -613,7 +613,7 @@ pub unsafe extern "C" fn myotis_eth_call_tx_json(
     let tx = read_string(tx).unwrap_or_default();
     let block = read_string(block).unwrap_or_default();
     let state_overrides = read_string(state_overrides).unwrap_or_default();
-    into_c(crate::host::eth_call_tx_json(handle, &tx, &block, &state_overrides))
+    into_c(crate::measure::read("call", || crate::host::eth_call_tx_json(handle, &tx, &block, &state_overrides)))
 }
 
 /// Verified `eth_createAccessList` for the full JSON-RPC transaction object
@@ -676,11 +676,11 @@ pub unsafe extern "C" fn myotis_get_block_by_number_json(
     full_transactions: bool,
 ) -> *mut c_char {
     let block_tag = read_string(block_tag).unwrap_or_default();
-    into_c(crate::host::get_block_by_number_json(
+    into_c(crate::measure::read("block", || crate::host::get_block_by_number_json(
         handle,
         &block_tag,
         full_transactions,
-    ))
+    )))
 }
 
 /// The pending-tag nonce overlay (`nativePendingNonceOverlay` twin):
@@ -712,7 +712,7 @@ pub unsafe extern "C" fn myotis_get_transaction_receipt_json(
     tx_hash_hex: *const c_char,
 ) -> *mut c_char {
     let tx_hash_hex = read_string(tx_hash_hex).unwrap_or_default();
-    into_c(crate::host::get_transaction_receipt_json(handle, &tx_hash_hex))
+    into_c(crate::measure::read("receipt", || crate::host::get_transaction_receipt_json(handle, &tx_hash_hex)))
 }
 
 /// Verified `eth_getTransactionByHash` (`nativeGetTransactionByHashJson`
@@ -841,7 +841,7 @@ pub unsafe extern "C" fn myotis_get_block_by_hash_json(
 /// `{"error": ...}` (`nativeFeeEstimateJson` twin).
 #[no_mangle]
 pub extern "C" fn myotis_fee_estimate_json(handle: i64) -> *mut c_char {
-    into_c(crate::host::fee_estimate_json(handle))
+    into_c(crate::measure::read("fees", || crate::host::fee_estimate_json(handle)))
 }
 
 /// Verified `eth_getBlockReceipts` (`nativeGetBlockReceiptsJson` twin).

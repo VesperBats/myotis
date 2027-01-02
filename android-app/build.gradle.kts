@@ -178,8 +178,11 @@ android {
         // from the release app; its own icon and label keep a user from mistaking one
         // for the other.
         debug {
-            applicationIdSuffix = ".debug"
-            versionNameSuffix = "-debug"
+            // A measuring build (-PmeasureEngine, root build.gradle.kts) is a third app, so a
+            // cold start is measured without touching an installed app's data.
+            val measuring = rootProject.extra["measureEngine"] as Boolean
+            applicationIdSuffix = if (measuring) ".measure" else ".debug"
+            versionNameSuffix = if (measuring) "-measure" else "-debug"
             // local.properties' rpc.upstream, debug-only (see defaultConfig).
             buildConfigField("String", "RPC_UPSTREAM", "\"$rpcUpstream\"")
         }

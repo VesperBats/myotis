@@ -89,6 +89,12 @@ jobs:
         run: cargo test --locked --manifest-path rust/Cargo.toml -p myotis-engine --features swarm --lib addrhist
       - name: Engine with `swarm` (clippy, rust-clippy.yml's level)
         run: cargo clippy --locked --manifest-path rust/Cargo.toml -p myotis-engine --features swarm --all-targets --keep-going -- -D clippy::incompatible_msrv
+      # The recorder of the P2P overhead measurement (docs/how-it-works/p2p-overhead.md), in the
+      # two shapes that are built: no release turns `measure` on, so no other check compiles it.
+      - name: Engine with `measure` (clippy, and alone as on iOS)
+        run: |
+          cargo clippy --locked --manifest-path rust/Cargo.toml -p myotis-engine --features swarm,measure --all-targets --keep-going -- -D clippy::incompatible_msrv
+          cargo check --locked --manifest-path rust/Cargo.toml -p myotis-engine --features measure
       # "No DNS" (.claude/agent/data-sources.md): the reader makes no DNS query because
       # ant-p2p's `dnsaddr` feature (rust/vendor/ant-patches/0002) stays off, so neither
       # hickory-resolver 0.25 (for /dnsaddr bootnodes) nor libp2p's DNS transport is built.

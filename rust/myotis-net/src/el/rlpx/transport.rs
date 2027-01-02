@@ -16,6 +16,7 @@ use tokio::net::TcpStream;
 
 use myotis_core::nodekey::NodeKey;
 
+use crate::observe::{self, Proto};
 use crate::traffic::TrafficMeter;
 
 use super::frame::{DecodedFrame, FrameCodec, FrameDecoder, FrameEncoder};
@@ -109,8 +110,8 @@ impl RlpxConnection<TcpStream> {
         let (read_half, write_half) = self.stream.into_split();
         let (encoder, decoder) = self.codec.split();
         (
-            RlpxReader { read_half, decoder, traffic: self.traffic.clone() },
-            RlpxWriter { write_half, encoder, traffic: self.traffic },
+            RlpxReader { read_half, decoder, traffic: self.traffic.clone(), eth_version: 0 },
+            RlpxWriter { write_half, encoder, traffic: self.traffic, eth_version: 0 },
             self.peer_pubkey,
         )
     }
@@ -160,6 +161,7 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> RlpxConnection<S> {
         if let Some(t) = &traffic {
             t.el.add_tx(auth_wire.len());
         }
+        observe::message(Proto::RlpxHandshake, true, auth_wire.len());
         // Flush before blocking on the ack: a plain TcpStream sends immediately,
         // but a buffered stream (Arti's Tor `DataStream`) holds the auth in its
         // write buffer until flushed — without this the peer never sees our auth
@@ -174,6 +176,7 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> RlpxConnection<S> {
         if let Some(t) = &traffic {
             t.el.add_rx(ack_wire.len());
         }
+        observe::message(Proto::RlpxHandshake, false, ack_wire.len());
         let secrets = initiator
             .process_ack(&ack_wire)
             .map_err(|e| format!("rlpx ack: {}", e.0))?;
@@ -197,6 +200,7 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> RlpxConnection<S> {
         if let Some(t) = &self.traffic {
             t.el.add_tx(frame.len());
         }
+        observe::message(Proto::Rlpx { code: message_code, eth_version: 0 }, true, frame.len());
         Ok(())
     }
 
@@ -221,9 +225,13 @@ impl<S: AsyncReadExt + AsyncWriteExt + Unpin> RlpxConnection<S> {
         })
         .await
         .map_err(|_| "rlpx frame body timed out".to_string())??;
-        self.codec
+        let frame = self
+            .codec
             .decode_body(&enc_body, &body_mac, body_len)
-            .map_err(|e| format!("rlpx body: {}", e.0))
+            .map_err(|e| format!("rlpx body: {}", e.0))?;
+        // Header, header MAC and body MAC: 48 bytes around the padded body.
+        observe::message(Proto::Rlpx { code: frame.message_code, eth_version: 0 }, false, padded + 48);
+        Ok(frame)
     }
 
     async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), String> {
@@ -263,9 +271,16 @@ pub struct RlpxWriter {
     write_half: OwnedWriteHalf,
     encoder: FrameEncoder,
     traffic: Option<Arc<TrafficMeter>>,
+    /// For [`observe`] alone ([`Proto::Rlpx`]).
+    eth_version: u64,
 }
 
 impl RlpxWriter {
+    /// The eth version agreed, for [`observe`].
+    pub(crate) fn set_eth_version(&mut self, v: u64) {
+        self.eth_version = v;
+    }
+
     /// Frame and send one message (bounded by [`FRAME_WRITE_TIMEOUT`]).
     pub async fn send(&mut self, message_code: u64, body: &[u8]) -> Result<(), String> {
         let frame = self.encoder.encode_frame(message_code, body);
@@ -273,6 +288,7 @@ impl RlpxWriter {
         if let Some(t) = &self.traffic {
             t.el.add_tx(frame.len());
         }
+        observe::message(Proto::Rlpx { code: message_code, eth_version: self.eth_version }, true, frame.len());
         Ok(())
     }
 }
@@ -297,9 +313,16 @@ pub struct RlpxReader {
     read_half: OwnedReadHalf,
     decoder: FrameDecoder,
     traffic: Option<Arc<TrafficMeter>>,
+    /// For [`observe`] alone ([`Proto::Rlpx`]).
+    eth_version: u64,
 }
 
 impl RlpxReader {
+    /// The eth version agreed, for [`observe`].
+    pub(crate) fn set_eth_version(&mut self, v: u64) {
+        self.eth_version = v;
+    }
+
     /// Read and decode the next frame. Blocks indefinitely on the header (a
     /// legitimate idle state); once it arrives the body must follow within
     /// [`FRAME_BODY_TIMEOUT`].
@@ -334,9 +357,16 @@ impl RlpxReader {
         if let Some(t) = &self.traffic {
             t.el.add_rx(enc_body.len() + body_mac.len());
         }
-        self.decoder
+        let frame = self
+            .decoder
             .decode_body(&enc_body, &body_mac, body_len)
-            .map_err(|e| format!("rlpx body: {}", e.0))
+            .map_err(|e| format!("rlpx body: {}", e.0))?;
+        observe::message(
+            Proto::Rlpx { code: frame.message_code, eth_version: self.eth_version },
+            false,
+            padded + 48,
+        );
+        Ok(frame)
     }
 }
 

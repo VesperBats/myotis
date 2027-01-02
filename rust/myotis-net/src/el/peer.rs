@@ -43,6 +43,7 @@ use crate::el::rlpx::transport::{
 use crate::el::snap::fetch::{self, AccountOutcome};
 use crate::el::snap::messages as snap;
 use crate::el::verify::Verdict;
+use crate::observe::{Layer, NodeId, PeerGuard};
 
 /// How long one request may wait for its response. Crate-visible because the
 /// log index sizes its candidate chunks to finish well inside it
@@ -415,7 +416,10 @@ impl ManagedPeer {
         tx_watch: Option<crate::el::sent_tx::SharedSentTxWatch>,
         anchor: Option<AnchorSource>,
     ) -> ManagedPeer {
-        let (reader, writer, peer_pubkey) = conn.split();
+        let (mut reader, mut writer, peer_pubkey) = conn.split();
+        reader.set_eth_version(eth_version);
+        writer.set_eth_version(eth_version);
+        let observed = PeerGuard::connected(Layer::El, addr, NodeId(peer_pubkey));
         let snap_codes = snap_version.map(|v| snap::SnapCodes::negotiated(eth_version, v));
         let writer = Arc::new(Mutex::new(GuardedWriter { inner: Some(writer), torn: false }));
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
@@ -443,6 +447,7 @@ impl ManagedPeer {
         let earliest = Arc::new(AtomicU64::new(announced.map_or(EARLIEST_UNKNOWN, |e| e.min(EARLIEST_UNKNOWN - 1))));
         let last_response: SharedLastResponse = Arc::new(std::sync::Mutex::new(None));
         let reader_task = tokio::spawn(read_loop(
+            observed,
             reader,
             Arc::clone(&writer),
             Arc::clone(&pending),
@@ -1136,6 +1141,8 @@ impl Drop for ManagedPeer {
 /// error or a peer Disconnect, failing every in-flight request on the way out.
 #[allow(clippy::too_many_arguments)]
 async fn read_loop(
+    // Dropped with the loop, however it ends: the connection's end, for `observe`.
+    _observed: PeerGuard,
     mut reader: RlpxReader,
     writer: SharedWriter,
     pending: PendingMap,

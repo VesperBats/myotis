@@ -1075,6 +1075,40 @@ val swarmEngine = !project.hasProperty("swarmEngine") ||
     }
 extra["swarmEngine"] = swarmEngine
 
+// The recorder of the P2P overhead measurement (docs/how-it-works/p2p-overhead.md, "In an app"):
+// builds myotis-engine with `--features measure` into the host library, the Android jniLibs and
+// the iOS archives. OFF by default and never in a release: it can write the peers a device talked
+// to into a file, so it refuses -PpublishRelease, the Android app's release build, the desktop
+// installers and the iOS release framework. Not caught: a cargoBuildHost library that a later
+// build stages through -PengineNativesDir.
+val measureEngine = project.hasProperty("measureEngine") &&
+    (project.property("measureEngine") as? String).let {
+        when (it?.trim()?.lowercase()) {
+            null, "", "true", "1", "yes", "on" -> true
+            "false", "0", "no", "off" -> false
+            else -> throw GradleException("-PmeasureEngine=$it: expected true/false (or a bare -PmeasureEngine)")
+        }
+    }
+// :android-app gives a measuring build an application id of its own.
+extra["measureEngine"] = measureEngine
+if (measureEngine) {
+    check(!project.hasProperty("publishRelease")) { "-PmeasureEngine never goes into a published release" }
+    gradle.taskGraph.whenReady {
+        val shipped = allTasks.filter {
+            when (it.project.path) {
+                ":android-app" -> it.name in setOf("packageRelease", "packageReleaseBundle")
+                ":app-desktop" -> it.name.startsWith("package")
+                ":app-ios" -> it.name.startsWith("linkRelease") || it.name.endsWith("ReleaseXCFramework")
+                else -> false
+            }
+        }
+        check(shipped.isEmpty()) {
+            "-PmeasureEngine never goes into something that ships: ${shipped.joinToString { it.path }}. " +
+                "Measure with a debug build, such as :android-app:assembleDebug"
+        }
+    }
+}
+
 tasks.register<Exec>("cargoBuildHost") {
     group = "rust"
     description = "cargo build --release for the host OS (self-skips when cargo is missing)"
@@ -1089,6 +1123,7 @@ tasks.register<Exec>("cargoBuildHost") {
             val features = listOfNotNull(
                 "myotis-engine/tor".takeIf { torEngine },
                 "myotis-engine/swarm".takeIf { swarmEngine },
+                "myotis-engine/measure".takeIf { measureEngine },
             )
             if (features.isNotEmpty()) addAll(listOf("--features", features.joinToString(",")))
             rustTargetTriple?.let { addAll(listOf("--target", it)) }
@@ -1102,6 +1137,7 @@ tasks.register<Exec>("cargoBuildHost") {
     // The Tor and Swarm features flip the artifact's contents, so they key UP-TO-DATE too.
     inputs.property("torEngine", torEngine)
     inputs.property("swarmEngine", swarmEngine)
+    inputs.property("measureEngine", measureEngine)
     outputs.files(hostLibNames.map { file("$rustReleaseDir/$it") })
 }
 
@@ -1719,6 +1755,8 @@ tasks.register<Exec>("cargoNdkAndroid") {
     environment("MYOTIS_TOR_ENGINE", if (torEngine) "1" else "0")
     // The Swarm reader (-PswarmEngine, on by default; above), the same way.
     environment("MYOTIS_SWARM_ENGINE", if (swarmEngine) "1" else "0")
+    // The measurement's recorder (-PmeasureEngine, off by default; above), the same way.
+    environment("MYOTIS_MEASURE_ENGINE", if (measureEngine) "1" else "0")
     // Windows can't exec a .sh directly (CreateProcess error=193); route it
     // through bash there (Git for Windows ships one alongside git itself).
     if (isWindowsHost) {
@@ -1736,6 +1774,7 @@ tasks.register<Exec>("cargoNdkAndroid") {
     // The Tor and Swarm features flip the libs' contents, so they key UP-TO-DATE too.
     inputs.property("torEngine", torEngine)
     inputs.property("swarmEngine", swarmEngine)
+    inputs.property("measureEngine", measureEngine)
     outputs.files(
         file("myotis-engine/src/androidMain/jniLibs/arm64-v8a/libmyotis_bls.so"),
         file("myotis-engine/src/androidMain/jniLibs/x86_64/libmyotis_bls.so"),
@@ -1896,9 +1935,13 @@ fun registerCargoBuildIos(taskName: String, triple: String) =
         // blst's ___chkstk_darwin stays undefined there. In the staticlib the symbol
         // simply stays unresolved until the app link, where Xcode's clang provides it.
         commandLine(
-            rustTool("cargo"), "rustc", "--locked", "--release", "--target", triple, "-p", "myotis-engine",
-            "--crate-type", "staticlib",
+            buildList {
+                addAll(listOf(rustTool("cargo"), "rustc", "--locked", "--release", "--target", triple, "-p", "myotis-engine"))
+                if (measureEngine) addAll(listOf("--features", "measure"))
+                addAll(listOf("--crate-type", "staticlib"))
+            }
         )
+        inputs.property("measureEngine", measureEngine)
         inputs.files(rustSources).withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.property("cargoVersion", cargoVersion)
         outputs.files(file("rust/target/$triple/release/libmyotis_engine.a"))

@@ -30,6 +30,7 @@ use libp2p::{gossipsub, Multiaddr, PeerId, StreamProtocol, Swarm};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::codec;
+use crate::observe::{self, Layer, PeerChange, Proto};
 use crate::protocols;
 use crate::status::{self, StatusMessage};
 
@@ -232,9 +233,12 @@ impl request_response::Codec for Eth2Codec {
             // Never read by the responder (`respond_inbound` answers zero
             // chunks whatever the list says), so drained, not buffered.
             drain_capped(io, MAX_ROOT_LIST_REQUEST_WIRE_BYTES).await?;
+            observe::message(Proto::ReqResp { protocol: p.as_ref(), response: false }, false, 0);
             return Ok(Vec::new());
         }
-        read_capped(io, MAX_REQUEST_WIRE_BYTES).await
+        let req = read_capped(io, MAX_REQUEST_WIRE_BYTES).await?;
+        observe::message(Proto::ReqResp { protocol: p.as_ref(), response: false }, false, req.len());
+        Ok(req)
     }
 
     async fn read_response<T>(&mut self, p: &Eth2Protocol, io: &mut T) -> io::Result<Vec<u8>>
@@ -255,10 +259,12 @@ impl request_response::Codec for Eth2Codec {
         } else {
             (RESPONSE_QUIET_WINDOW, None)
         };
-        read_until_quiet(io, MAX_RESPONSE_WIRE_BYTES, quiet, budget).await
+        let res = read_until_quiet(io, MAX_RESPONSE_WIRE_BYTES, quiet, budget).await?;
+        observe::message(Proto::ReqResp { protocol: p.as_ref(), response: true }, false, res.len());
+        Ok(res)
     }
 
-    async fn write_request<T>(&mut self, _p: &Eth2Protocol, io: &mut T, req: Vec<u8>) -> io::Result<()>
+    async fn write_request<T>(&mut self, p: &Eth2Protocol, io: &mut T, req: Vec<u8>) -> io::Result<()>
     where
         T: AsyncWrite + Unpin + Send,
     {
@@ -267,14 +273,17 @@ impl request_response::Codec for Eth2Codec {
         if !req.is_empty() {
             io.write_all(&req).await?;
         }
+        observe::message(Proto::ReqResp { protocol: p.as_ref(), response: false }, true, req.len());
         Ok(())
     }
 
-    async fn write_response<T>(&mut self, _p: &Eth2Protocol, io: &mut T, res: Vec<u8>) -> io::Result<()>
+    async fn write_response<T>(&mut self, p: &Eth2Protocol, io: &mut T, res: Vec<u8>) -> io::Result<()>
     where
         T: AsyncWrite + Unpin + Send,
     {
-        io.write_all(&res).await
+        io.write_all(&res).await?;
+        observe::message(Proto::ReqResp { protocol: p.as_ref(), response: true }, true, res.len());
+        Ok(())
     }
 }
 
@@ -1954,6 +1963,7 @@ fn handle_swarm_event(swarm: &mut Swarm<Behaviour>, ctx: &mut SwarmCtx, event: S
             tracing::debug!(peer = %peer_id, remote = %endpoint.get_remote_address(),
                 "connection established");
             if newly {
+                observe::peer(Layer::Cl, endpoint.get_remote_address(), &peer_id, PeerChange::Connected);
                 // CL p2p spec: Status MUST be the first req/resp on a new
                 // connection; clients drop peers that skip it (see autoStatus
                 // in the Java service). v2 first, v1 fallback on negotiation
@@ -1963,9 +1973,10 @@ fn handle_swarm_event(swarm: &mut Swarm<Behaviour>, ctx: &mut SwarmCtx, event: S
                     Pending::AutoStatusV2(peer_id));
             }
         }
-        SwarmEvent::ConnectionClosed { peer_id, connection_id, num_established, cause, .. } => {
+        SwarmEvent::ConnectionClosed { peer_id, connection_id, endpoint, num_established, cause } => {
             ctx.quic_conns.remove(&connection_id);
             if num_established == 0 {
+                observe::peer(Layer::Cl, endpoint.get_remote_address(), &peer_id, PeerChange::Disconnected);
                 ctx.connected.remove(&peer_id);
                 let said_goodbye = ctx.goodbye_from.remove(&peer_id);
                 // Name the peer that dropped us (see `remote_drop_without_goodbye`
@@ -2001,6 +2012,7 @@ fn handle_swarm_event(swarm: &mut Swarm<Behaviour>, ctx: &mut SwarmCtx, event: S
                      an address that refused the connection");
             }
             tracing::debug!(peer = %peer_id, error = %error, "outgoing connection failed");
+            observe::peer(Layer::Cl, &"", &peer_id, PeerChange::DialFailed);
             fail_queued(ctx, &peer_id, RequestError::DialFailure);
         }
         SwarmEvent::Behaviour(be) => handle_behaviour_event(swarm, ctx, be),
@@ -2115,6 +2127,7 @@ fn handle_behaviour_event(swarm: &mut Swarm<Behaviour>, ctx: &mut SwarmCtx, even
         // nothing and holds nothing here.
         E::Gossipsub(gossipsub::Event::Message { propagation_source, message_id, message }) => {
             let topic = message.topic.as_str();
+            observe::message(Proto::Gossip(topic), false, message.data.len());
             let oversize = topic.contains("/sync_committee_") && message.data.len() > SYNC_COMMITTEE_MESSAGE_MAX_WIRE;
             let verdict_now = match &ctx.gossip {
                 Some(tx) if !oversize => match GossipCharge::take(&ctx.gossip_bytes, message.data.len(), GOSSIP_QUEUE_BYTES) {
