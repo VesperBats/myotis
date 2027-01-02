@@ -134,6 +134,7 @@ impl Gate {
     /// A read asked first at `since` gave an answer.
     fn answered(&self, since: Instant) {
         tracing::trace!(kind = self.kind, ms = since.elapsed().as_millis() as u64, "read from the source first: answered");
+        crate::quiet::hit();
         // Also one that was on its way when the gate closed. A trial still on its way
         // keeps its mark.
         if let Ok(mut state) = self.state.lock() {
@@ -145,6 +146,7 @@ impl Gate {
     fn missed(&self, since: Instant) {
         let (now, took) = (Instant::now(), since.elapsed());
         tracing::trace!(kind = self.kind, ms = took.as_millis() as u64, "read from the source first: nothing");
+        crate::quiet::miss();
         let Ok(mut state) = self.state.lock() else { return };
         // Of the reads that ran at the same time, the first miss stands for all.
         if took < SLOW || state.closed || state.missed.is_some_and(|last| since < last) {
@@ -254,10 +256,14 @@ fn through<T: Send + 'static, U: Send + 'static>(
             })
         }
         Turn::Try => {
+            crate::quiet::miss();
             try_beside(gate, read, good);
             Box::pin(std::future::ready(None))
         }
-        Turn::Skip => Box::pin(std::future::ready(None)),
+        Turn::Skip => {
+            crate::quiet::miss();
+            Box::pin(std::future::ready(None))
+        }
     }
 }
 
@@ -287,6 +293,7 @@ impl GatedState {
     /// [`StateSource::try_at`] alone.
     fn read<T: Send + 'static>(&self, what: StateRead, read: impl FnOnce() -> Answer<T>) -> Answer<T> {
         if !self.gate.open() {
+            crate::quiet::miss();
             return Box::pin(std::future::ready(None));
         }
         if let Ok(mut last) = self.last.lock() {

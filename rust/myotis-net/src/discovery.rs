@@ -383,6 +383,12 @@ async fn run_lookups(
         // enumeration throttle. 15 s is the polite steady-state.
         let pause = if hunt_boost.load(Ordering::Relaxed) { 2 } else { 15 };
         tokio::time::sleep(std::time::Duration::from_secs(pause)).await;
+        while crate::quiet::active() {
+            if tx.is_closed() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
         // Bound the dedup set: discovery on mainnet finds thousands of nodes.
         let mut guard = seen.lock().expect("seen lock");
         if guard.len() > 16_384 {

@@ -15,6 +15,7 @@ Every byte lands in one purpose:
   headers    IP and TCP/UDP headers (20+32 bytes a TCP segment, 20+8 a datagram); an
              estimate from the kernel's packet counts, link-layer framing not included
 """
+import collections
 import glob
 import json
 import os
@@ -59,7 +60,7 @@ def blank():
 
 def analyse(path):
     run = {"name": os.path.basename(path)[: -len(".jsonl")]}
-    first, peers, chunks, reads, samples = {}, [], [], [], []
+    first, peers, chunks, reads, samples, quiet = {}, [], [], [], [], []
     for v in rows(path):
         e = v["e"]
         if e == "start":
@@ -80,6 +81,12 @@ def analyse(path):
             reads.append(v)
             if v["ok"]:
                 first.setdefault("answer", v["ms"])
+        elif e == "quietConfig":
+            run["quietConfig"] = {k: v[k] for k in ("enforce", "afterSecs", "elPeers", "clPeers", "misses")}
+        elif e == "quietRefused":
+            sys.exit(f"{path}: quiet.on was not understood, so the run was a normal one")
+        elif e == "quiet":
+            quiet.append(v)
         elif e == "swarmPeers" and v["peers"]:
             first.setdefault("swarmPeer", v["ms"])
         elif e == "end":
@@ -105,6 +112,21 @@ def analyse(path):
     run["seconds"] = last["ms"] / 1000
     run["firstMs"] = first
     run["kinds"] = kinds
+
+    if last.get("quiet"):
+        # With `enforce` off: when it would have been quiet.
+        on, since = 0, None
+        for q in quiet:
+            if q["on"]:
+                since = q["ms"]
+            elif since is not None:
+                on, since = on + q["ms"] - since, None
+        run["quiet"] = {
+            "seconds": (on + (last["ms"] - since if since is not None else 0)) / 1000,
+            "firstMs": next((q["ms"] for q in quiet if q["on"]), None),
+            "ended": dict(collections.Counter(q["why"] for q in quiet if not q["on"])),
+            "hits": last["quiet"]["hits"], "misses": last["quiet"]["misses"],
+        }
 
     layers = {"el": blank(), "cl": blank(), "swarm": blank()}
     count = {l: {"requests": 0, "answers": 0, "pushed": 0, "discovery": 0, "dials": 0} for l in layers}

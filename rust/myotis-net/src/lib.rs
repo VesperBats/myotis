@@ -43,6 +43,7 @@ pub mod lcsource;
 pub mod el;
 pub mod observe;
 pub mod protocols;
+pub mod quiet;
 pub mod reqresp;
 pub mod status;
 pub mod sync;

@@ -1353,6 +1353,9 @@ impl ServiceLoop {
     /// bootnodes + ping-then-FindNode(random target) to 10 random peers — 30
     /// while the pool is below target, for a bounded run (`fan_out`).
     async fn refresh(&mut self) {
+        if crate::quiet::active() {
+            return;
+        }
         let peers = self
             .table
             .lock()

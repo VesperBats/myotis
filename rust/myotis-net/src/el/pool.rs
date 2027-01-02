@@ -997,6 +997,39 @@ struct PoolInner {
 }
 
 impl PoolInner {
+    /// How many snap peers the pool wants now.
+    fn target(&self) -> usize {
+        crate::quiet::el_target(self.pool_cfg.target_snap_peers)
+    }
+
+    /// Lets go of the peers past the target in quiet mode ([`crate::quiet`]), the worst of the
+    /// read ladder first, and among equals the newest.
+    async fn trim_for_quiet(&self) {
+        if !crate::quiet::active() {
+            return;
+        }
+        let now = Instant::now();
+        loop {
+            let peers = self.peers.lock().await;
+            if peers.len() <= self.target() {
+                return;
+            }
+            let last = {
+                let lapses = self.lapses.lock().unwrap_or_else(|e| e.into_inner());
+                let keys: Vec<LadderKey> = peers
+                    .iter()
+                    .map(|p| {
+                        let flaky = lapses.get(&p.addr).is_some_and(|l| l.flaky(now));
+                        LadderKey::new(p.is_benched(now), flaky, p.peer.coverage(), p.unproven())
+                    })
+                    .collect();
+                ladder_order(&keys).last().map(|&i| peers[i].addr)
+            };
+            let Some(addr) = last else { return };
+            self.evict_locked(peers, addr).await;
+        }
+    }
+
     /// Evict `peer` from the Tor point of view: its session may outlive its
     /// slot in `peers` (see `lingering`), so it is stamped now AND tracked
     /// until it closes.
@@ -1723,7 +1756,7 @@ impl PoolInner {
                     cache.flush();
                 }
                 let len = self.peers.lock().await.len();
-                if bal_only && !bal_only_admits(len, self.pool_cfg.target_snap_peers, can_bal) {
+                if bal_only && !bal_only_admits(len, self.target(), can_bal) {
                     // The hunt's one extra slot is taken, or is not for this
                     // peer. A usable snap peer still: cached as one, cooled off.
                     tracing::debug!(%addr, len, can_bal, "el dial: not pooling the BAL hunt's dial past the target");
@@ -1795,7 +1828,7 @@ impl PoolInner {
                 // finishing together would both have seen the one free slot.
                 let admitted = {
                     let mut peers = self.peers.lock().await;
-                    if bal_only && !bal_only_admits(peers.len(), self.pool_cfg.target_snap_peers, can_bal) {
+                    if bal_only && !bal_only_admits(peers.len(), self.target(), can_bal) {
                         false
                     } else {
                         peers.push(PooledPeer {
@@ -2330,7 +2363,7 @@ impl PeerPool {
         let now = Instant::now();
         // The live count before the backoff lock, never under it.
         let live = self.inner.peers.lock().await.len();
-        let target = self.inner.pool_cfg.target_snap_peers;
+        let target = self.inner.target();
         let mut backoff = self.inner.backoff.lock().await;
         backoff.retain(|_, b| !b.elapsed(now));
         backoff
@@ -2952,7 +2985,7 @@ async fn dialer_loop(inner: Arc<PoolInner>, mut rx: mpsc::Receiver<TableEntry>) 
         tracing::info!(count = cached.len(), "EL pool warm-starting from peer cache");
     }
     for c in cached {
-        if inner.prune_closed().await >= inner.pool_cfg.target_snap_peers {
+        if inner.prune_closed().await >= inner.target() {
             break;
         }
         if !try_dial(&inner, c.addr, c.pubkey).await {
@@ -2966,7 +2999,7 @@ async fn dialer_loop(inner: Arc<PoolInner>, mut rx: mpsc::Receiver<TableEntry>) 
         // the online signal that lets connect-failure counting clean up a
         // warm-started cache whose peers are ALL dead.
         inner.note_online().await;
-        if inner.prune_closed().await >= inner.pool_cfg.target_snap_peers {
+        if inner.prune_closed().await >= inner.target() {
             continue;
         }
         let Some(addr) = to_socket_addr(&entry.ip, entry.tcp_port) else { continue };
@@ -3037,7 +3070,7 @@ async fn try_dial_with(
     {
         let mut backoff = inner.backoff.lock().await;
         if let Some(b) = backoff.get(&addr) {
-            if b.blocks(live, inner.pool_cfg.target_snap_peers, Instant::now()) {
+            if b.blocks(live, inner.target(), Instant::now()) {
                 return DialVerdict::Skipped;
             }
             backoff.remove(&addr);
@@ -3491,8 +3524,15 @@ async fn maintainer_loop(inner: Arc<PoolInner>) {
     // EL-hunt stall clock: Some(t) while the pool has been continuously empty
     // since t. Maintainer-task-local — nothing else needs it.
     let mut zero_since: Option<Instant> = None;
+    let mut quiet = false;
     loop {
-        tokio::time::sleep(MAINTAINER_INTERVAL).await;
+        // A tick at once when quiet mode began or ended since the last one.
+        let _ = tokio::time::timeout(MAINTAINER_INTERVAL, crate::quiet::changed_from(quiet)).await;
+        if inner.bal_demand.load(Ordering::Relaxed) {
+            // The follower's server would be let go of, and nothing would look for another.
+            crate::quiet::wake("BALs wanted");
+        }
+        quiet = crate::quiet::active();
         // Serving is only real if we HOLD the recent headers peers ask for — a
         // light client fetches almost none organically. Top the window up toward
         // the anchored head (one bounded request per tick), then broadcast the
@@ -3506,6 +3546,7 @@ async fn maintainer_loop(inner: Arc<PoolInner>) {
         // a peer told a narrow range at handshake would otherwise get empty
         // answers once the window slides forward. Broadcast on change (deduped).
         broadcast_range_if_changed(&inner).await;
+        inner.trim_for_quiet().await;
         // prune_closed frees dead peers' addresses so try_dial can re-dial them.
         let live = inner.prune_closed().await;
         // Keep the Tor reserve at its share: topped up while Tor mode is on (so
@@ -3519,7 +3560,7 @@ async fn maintainer_loop(inner: Arc<PoolInner>) {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
         {
-            flag.store(live < inner.pool_cfg.target_snap_peers, Ordering::Relaxed);
+            flag.store(live < inner.target(), Ordering::Relaxed);
         }
         // Keep the fork watch's evidence from the peers we still hold fresh: a
         // full pool dials nobody new, and their word is exactly what matters
@@ -3590,8 +3631,28 @@ async fn maintainer_loop(inner: Arc<PoolInner>) {
             Some(_) => Some(inner.count_where(is_serving).await),
             None => None,
         };
+        if quiet && serving_now != Some(0) {
+            // Only what is missing, from the cache: nothing is searched for, and a proven pin
+            // is a peer like any other. Dialed past the target, one would be let go of at the
+            // next tick, and dialed again.
+            let mut missing = inner.target().saturating_sub(live);
+            for c in cached {
+                if missing == 0 {
+                    break;
+                }
+                match try_dial_verdict(&inner, c.addr, c.pubkey).await {
+                    DialVerdict::Dialed => missing -= 1,
+                    DialVerdict::Skipped => {}
+                    DialVerdict::Shutdown => return,
+                }
+            }
+            continue;
+        }
+        if quiet {
+            crate::quiet::wake("no EL peer");
+        }
         let pins = inner.all_pins().await;
-        let target = inner.pool_cfg.target_snap_peers;
+        let target = inner.target();
         let due = pins_to_dial(live, serving_now, target, &pins, &confirmed);
         if !dial_pins(&inner, due).await {
             return; // pool shutting down
@@ -3602,7 +3663,7 @@ async fn maintainer_loop(inner: Arc<PoolInner>) {
             return; // pool shutting down
         }
         // Discovered/cached peers are fungible — only fill UP TO the count target.
-        if live >= inner.pool_cfg.target_snap_peers {
+        if live >= inner.target() {
             continue;
         }
         // No backoff bypass here any more (see `EL_HUNT_STALL`): a re-dial
@@ -3610,7 +3671,7 @@ async fn maintainer_loop(inner: Arc<PoolInner>) {
         // scaling already re-dials cache-confirmed servers at that floor.
         tracing::debug!(
             live,
-            target = inner.pool_cfg.target_snap_peers,
+            target,
             cached = cached.len(),
             hunting,
             "EL pool below target — maintainer re-dialing cached snap peers"
@@ -3620,7 +3681,7 @@ async fn maintainer_loop(inner: Arc<PoolInner>) {
             // tight loop rarely spans a peer closing, so read `peers` length
             // directly (freshly-connected dials show up here) rather than
             // re-pruning both maps every iteration.
-            if inner.peers.lock().await.len() >= inner.pool_cfg.target_snap_peers {
+            if inner.peers.lock().await.len() >= inner.target() {
                 break;
             }
             if !try_dial(&inner, c.addr, c.pubkey).await {
@@ -3667,7 +3728,7 @@ fn spawn_dns_walk(inner: &Arc<PoolInner>, seeder: Arc<DnsSeeder>) {
 /// so the state-serving peers keep their slots. `false` when the pool is
 /// shutting down.
 async fn bal_hunt_tick(inner: &Arc<PoolInner>, live: usize) -> bool {
-    let target = inner.pool_cfg.target_snap_peers;
+    let target = inner.target();
     let now = Instant::now();
     let recent_server = inner
         .peers
@@ -3764,7 +3825,7 @@ async fn dns_seed_tick(inner: &Arc<PoolInner>) -> bool {
         spawn_dns_walk(inner, Arc::clone(&seeder));
     }
     for (addr, pubkey) in seeder.take_batch(dnsdisco::DNS_DIAL_BATCH) {
-        if inner.peers.lock().await.len() >= inner.pool_cfg.target_snap_peers {
+        if inner.peers.lock().await.len() >= inner.target() {
             break;
         }
         if matches!(try_dial_verdict(inner, addr, pubkey).await, DialVerdict::Shutdown) {
@@ -3780,7 +3841,7 @@ async fn dns_seed_tick(inner: &Arc<PoolInner>) -> bool {
 /// blocking at the current shortfall are skipped as always. `false` when the
 /// pool is shutting down.
 async fn scarcity_redial(inner: &Arc<PoolInner>) -> bool {
-    let target = inner.pool_cfg.target_snap_peers;
+    let target = inner.target();
     let budget = scarcity_budget(inner.peers.lock().await.len(), target);
     if budget == 0 {
         return true;

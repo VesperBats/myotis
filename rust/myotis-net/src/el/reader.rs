@@ -6758,9 +6758,13 @@ impl ElReader {
     /// does not route through it), an anchor that does not follow the network, or a head
     /// too old to be the latest data.
     fn source_point(&self, anchor: ReadAnchor) -> Option<(&Arc<dyn crate::el::statesource::StateSource>, SourcePoint)> {
-        let source = self.state_source.get().filter(|source| source.on())?;
+        let Some(source) = self.state_source.get().filter(|source| source.on()) else {
+            crate::quiet::wake("no source");
+            return None;
+        };
         #[cfg(feature = "tor")]
         if crate::el::tor::is_enabled() {
+            crate::quiet::wake("no source");
             return None;
         }
         // Only while the anchor follows the network: a head restored from a snapshot, or
@@ -6768,6 +6772,7 @@ impl ElReader {
         // answer it unverified or not at all. A source that keeps every block would
         // answer it, verified and hours old, as the head.
         if !self.anchor.finality_is_current() {
+            crate::quiet::wake("old finality");
             return None;
         }
         Some((source, match anchor {
@@ -6782,6 +6787,7 @@ impl ElReader {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
                 let limit = source.latest_max_age_secs().min(crate::el::statesource::STALE_AFTER_SECS);
                 if timestamp == 0 || limit == 0 || now.saturating_sub(timestamp) > limit {
+                    crate::quiet::miss();
                     return None;
                 }
                 let attested = self.anchor.find_state_root(&root)?;
@@ -10483,6 +10489,7 @@ impl ElReader {
             tracing::info!(tx = %tx_hash, %reason, "transaction refused: signed for another chain");
             return Err(SendError::Refused(reason));
         }
+        crate::quiet::wake("send");
         let verdict = self.pre_broadcast_check(&summary).await;
         self.send_judged(raw_tx, summary, verdict).await
     }
@@ -11194,6 +11201,9 @@ impl ElReader {
                         return Ok(Some((vh.hash, built)));
                     }
                 }
+            }
+            if body.is_some() {
+                crate::quiet::miss(); // the body alone was answered, and counted
             }
             known = Some((vh, body));
         }

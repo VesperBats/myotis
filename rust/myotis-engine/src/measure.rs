@@ -7,6 +7,9 @@
 //! `measure-<unix ms>.jsonl` beside it. One record per process, the first handle's: messages
 //! are observed process-wide, so host one network at a time while measuring.
 //!
+//! A file named [`QUIET`] beside the marker turns on quiet mode ([`myotis_net::quiet`]), which
+//! is otherwise only followed: the record then says when it would have been on.
+//!
 //! Without the feature every function here is empty.
 
 #[cfg(feature = "measure")]
@@ -33,10 +36,15 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use myotis_net::observe::{self, Event, PeerChange, Proto};
+use myotis_net::quiet;
 use serde_json::{json, Value};
 
 /// The file whose presence in a data directory asks for a record.
 pub const MARKER: &str = "measure.on";
+
+/// The file that turns on quiet mode: empty, or a JSON object with any of `afterSecs`,
+/// `elPeers`, `clPeers` and `misses`.
+pub const QUIET: &str = "quiet.on";
 
 /// Messages and bytes, received and sent.
 type Counts = [u64; 4];
@@ -140,11 +148,50 @@ pub(crate) fn created(handle: i64, data_dir: &str) {
             .is_ok_and(|d| d.flatten().any(|f| f.file_name().to_string_lossy().contains(".cache")));
         start(&dir.join(format!("measure-{}.jsonl", unix_ms())), json!({"mode": "app", "warm": warm}));
     }
+    let mut first = false;
     with_tap(|t| {
-        if t.handle.is_none() {
-            t.handle = Some(handle);
-        }
+        first = t.handle.is_none();
+        t.handle.get_or_insert(handle);
     });
+    if first {
+        follow_quiet(dir);
+    }
+}
+
+fn follow_quiet(dir: &Path) {
+    let asked = std::fs::read_to_string(dir.join(QUIET)).ok();
+    let Some(cfg) = quiet_config(asked.as_deref()) else {
+        emit(json!({"e": "quietRefused"}));
+        return;
+    };
+    if quiet::enable(cfg, |c| emit(json!({"e": "quiet", "on": c.on, "why": c.why}))) {
+        emit(json!({
+            "e": "quietConfig", "enforce": cfg.enforce, "afterSecs": cfg.after.as_secs(),
+            "elPeers": cfg.el_peers, "clPeers": cfg.cl_peers, "misses": cfg.misses,
+        }));
+    }
+}
+
+/// From the content of [`QUIET`], if there is such a file. `None` if it is not understood: a
+/// run must not be taken for one with settings it did not have.
+fn quiet_config(asked: Option<&str>) -> Option<quiet::Config> {
+    let mut cfg = quiet::Config::default();
+    let Some(asked) = asked else { return Some(cfg) };
+    cfg.enforce = true;
+    if asked.trim().is_empty() {
+        return Some(cfg);
+    }
+    for (key, value) in serde_json::from_str::<serde_json::Map<String, Value>>(asked).ok()? {
+        let value = value.as_u64().filter(|&v| v > 0)?;
+        match key.as_str() {
+            "afterSecs" => cfg.after = Duration::from_secs(value),
+            "elPeers" => cfg.el_peers = usize::try_from(value).ok()?,
+            "clPeers" => cfg.cl_peers = usize::try_from(value).ok()?,
+            "misses" => cfg.misses = u32::try_from(value).ok()?,
+            _ => return None,
+        }
+    }
+    Some(cfg)
 }
 
 /// The recorded handle started, is about to pause, paused, resumed or is about to stop.
@@ -155,6 +202,8 @@ pub(crate) fn mark(handle: i64, what: &str) {
     if what == "paused" || what == "stopped" {
         sample();
     }
+    // The peers start over, and so does the wait.
+    quiet::wake("lifecycle");
     with_tap(|t| {
         t.running = matches!(what, "started" | "resumed").then(Instant::now);
         t.line(json!({"e": what}));
@@ -199,9 +248,10 @@ fn sample() {
     let status: serde_json::Map<String, Value> =
         keep.iter().filter_map(|k| Some((k.to_string(), status.get(k)?.clone()))).collect();
     let net = net_totals();
+    let quiet = quiet::counts().map(|q| json!({"on": q.on, "hits": q.hits, "misses": q.misses}));
     with_tap(|t| {
         let kinds = json!(t.kinds);
-        t.line(json!({"e": "sample", "status": status, "kinds": kinds, "net": net}));
+        t.line(json!({"e": "sample", "status": status, "kinds": kinds, "net": net, "quiet": quiet}));
     });
 }
 
@@ -407,6 +457,25 @@ fn net_dump() {
         if !f.is_null() {
             let f: extern "C" fn() = std::mem::transmute(f);
             f();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quiet_mode_is_enforced_only_with_its_file_and_only_as_asked() {
+        let plain = quiet::Config::default();
+        assert_eq!(quiet_config(None), Some(plain));
+        assert_eq!(quiet_config(Some("\n")), Some(quiet::Config { enforce: true, ..plain }));
+        assert_eq!(
+            quiet_config(Some(r#"{"afterSecs": 60, "elPeers": 1, "clPeers": 4, "misses": 3}"#)),
+            Some(quiet::Config { enforce: true, after: Duration::from_secs(60), el_peers: 1, cl_peers: 4, misses: 3 })
+        );
+        for wrong in ["on", "[]", r#"{"peers": 2}"#, r#"{"elPeers": 0}"#, r#"{"elPeers": "2"}"#] {
+            assert_eq!(quiet_config(Some(wrong)), None, "{wrong}");
         }
     }
 }
