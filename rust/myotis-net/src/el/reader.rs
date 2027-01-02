@@ -6787,7 +6787,7 @@ impl ElReader {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
                 let limit = source.latest_max_age_secs().min(crate::el::statesource::STALE_AFTER_SECS);
                 if timestamp == 0 || limit == 0 || now.saturating_sub(timestamp) > limit {
-                    crate::quiet::miss();
+                    crate::quiet::miss("state", "stale", Duration::ZERO);
                     return None;
                 }
                 let attested = self.anchor.find_state_root(&root)?;
@@ -11203,7 +11203,8 @@ impl ElReader {
                 }
             }
             if body.is_some() {
-                crate::quiet::miss(); // the body alone was answered, and counted
+                // The body was answered, and counted.
+                crate::quiet::miss("receipts", "nothing", Duration::ZERO);
             }
             known = Some((vh, body));
         }

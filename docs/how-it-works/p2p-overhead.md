@@ -85,6 +85,7 @@ second.
 | `chunk` | a Swarm read: `addr`, `bytes` (null: not delivered), `took` ms, `notReady`, `cached` |
 | `read` | a read the host made: `name` (`account`, `storage`, `call`, `block`, `fees`, `receipt`; never its arguments), `ok`, `took` ms, `answerBytes`, `verifyMethod` and `failReason` (the engine's fixed words), `error` (whether there was one, not its text). The first with `ok` is the first verified answer |
 | `quietConfig`, `quiet` | quiet mode's settings (`enforce`: whether it was turned on); each time it began or ended (`on`), and `why` |
+| `miss` | a read that went past Swarm to the peers: `what`, `why` (`nothing`, `closed`, `stale`), and how long Swarm was waited for (`took` ms) |
 | `sample` | `status`, `kinds` (since the start, per message: messages in, messages out, bytes in, bytes out), `net` (sockets; null without the shim), `quiet` (whether it is, and the reads Swarm answered and missed). Every second for three minutes after a start or resume, then every ten; none while paused |
 
 `analyse.py` reads these files too. Without the shim it has no packet headers, CL has only its
@@ -101,8 +102,8 @@ Swarm has answered every read for some minutes, the engine
 - asks a few consensus peers for the finality update each slot instead of 16. Connections it no
   longer uses close after two minutes.
 
-It is back to normal at once when a read goes past Swarm to the peers (a miss, a closed gate, a
-block too old to be `latest`), when a transaction is sent, when no execution peer is left that
+It is back to normal at once when reads go past Swarm to the peers (a miss, a closed gate, a
+block too old to be `latest`) twice within a minute, when a transaction is sent, when no execution peer is left that
 can serve at the head, when two finality rounds in a row bring nothing verified or the light client
 hunts for servers, while block access lists are followed, and after a pause. How an
 answer is checked does not change. Block headers and the fee reads come from the peers in
@@ -113,10 +114,11 @@ Put `quiet.on` beside `measure.on` before the start. It may be empty, or hold an
 with their defaults:
 
 ```json
-{"afterSecs": 120, "elPeers": 2, "clPeers": 3, "misses": 1}
+{"afterSecs": 120, "elPeers": 2, "clPeers": 3, "misses": 2}
 ```
 
-`misses` is how many within a minute end it. Without the file the engine only follows the reads:
+`misses` is how many within a minute end it; those less than two seconds apart are one, as a call
+reads many slots at once. What a single miss lacks, the kept peers serve. Without the file the engine only follows the reads:
 the record says when it would have been quiet, which a normal run can be compared by. A file that
 is not understood is refused (`quietRefused`) and `analyse.py` stops there.
 

@@ -19,6 +19,9 @@ use tokio::sync::Notify;
 /// The misses counted together ([`Config::misses`]) are those of the last minute.
 const MISS_WINDOW: Duration = Duration::from_secs(60);
 
+/// Misses this soon after one another are one: a call reads many slots at the same time.
+const SAME_MISS: Duration = Duration::from_secs(2);
+
 /// Finality rounds in a row that brought nothing verified before the peers are wanted back.
 const CL_FAILED_ROUNDS: u32 = 2;
 
@@ -32,14 +35,32 @@ pub struct Config {
     pub el_peers: usize,
     /// Consensus peers asked for finality each slot.
     pub cl_peers: usize,
-    /// Misses within [`MISS_WINDOW`] that end it.
+    /// Misses within [`MISS_WINDOW`] that end it. The kept peers serve what is missed, so a
+    /// single one is no reason to bring the others back.
     pub misses: u32,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { enforce: false, after: Duration::from_secs(120), el_peers: 2, cl_peers: 3, misses: 1 }
+        Config { enforce: false, after: Duration::from_secs(120), el_peers: 2, cl_peers: 3, misses: 2 }
     }
+}
+
+/// What the observer is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    Changed(Change),
+    Missed(Miss),
+}
+
+/// A read that went past Swarm to the peers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Miss {
+    /// What was read.
+    pub what: &'static str,
+    pub why: &'static str,
+    /// How long Swarm was waited for.
+    pub took: Duration,
 }
 
 /// Quiet mode began or ended.
@@ -62,14 +83,15 @@ struct Machine {
     counts: Counts,
     /// When the first answer came after the last interruption.
     clean_since: Option<Instant>,
-    /// When the last misses were, [`Config::misses`] of them at most.
+    /// When the misses of the last minute were, those counted as one by their first.
     missed: VecDeque<Instant>,
+    last_miss: Option<Instant>,
     cl_failed: u32,
 }
 
 impl Machine {
     fn new(cfg: Config) -> Self {
-        Machine { cfg, counts: Counts::default(), clean_since: None, missed: VecDeque::new(), cl_failed: 0 }
+        Machine { cfg, counts: Counts::default(), clean_since: None, missed: VecDeque::new(), last_miss: None, cl_failed: 0 }
     }
 
     /// Begins only on an answer, so never on a host that merely reads nothing.
@@ -87,6 +109,10 @@ impl Machine {
     fn miss(&mut self, now: Instant) -> Option<Change> {
         self.counts.misses += 1;
         self.missed.retain(|&at| now.saturating_duration_since(at) < MISS_WINDOW);
+        let same = self.last_miss.replace(now).is_some_and(|last| now.saturating_duration_since(last) < SAME_MISS);
+        if same && !self.missed.is_empty() {
+            return None;
+        }
         self.missed.push_back(now);
         if self.missed.len() < self.cfg.misses as usize { None } else { self.leave("miss") }
     }
@@ -106,7 +132,7 @@ impl Machine {
 struct Quiet {
     cfg: Config,
     machine: Mutex<Machine>,
-    observer: fn(Change),
+    observer: fn(Event),
 }
 
 static QUIET: OnceLock<Quiet> = OnceLock::new();
@@ -114,8 +140,8 @@ static QUIET: OnceLock<Quiet> = OnceLock::new();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static CHANGED: Notify = Notify::const_new();
 
-/// Starts following the reads; `observer` is told of every change. False if it runs already.
-pub fn enable(cfg: Config, observer: fn(Change)) -> bool {
+/// Starts following the reads; `observer` is told of every change and miss. False if it runs already.
+pub fn enable(cfg: Config, observer: fn(Event)) -> bool {
     QUIET.set(Quiet { cfg, machine: Mutex::new(Machine::new(cfg)), observer }).is_ok()
 }
 
@@ -133,7 +159,7 @@ fn step(f: impl FnOnce(&mut Machine) -> Option<Change>) {
     if let Some(change) = change {
         tracing::info!(on = change.on, why = change.why, enforced = quiet.cfg.enforce, "quiet mode");
         CHANGED.notify_waiters();
-        (quiet.observer)(change);
+        (quiet.observer)(Event::Changed(change));
     }
 }
 
@@ -142,8 +168,11 @@ pub(crate) fn hit() {
     step(|m| m.hit(Instant::now()));
 }
 
-/// A read Swarm is meant to answer goes to the peers.
-pub(crate) fn miss() {
+/// A read of `what` that Swarm is meant to answer goes to the peers.
+pub(crate) fn miss(what: &'static str, why: &'static str, took: Duration) {
+    if let Some(quiet) = QUIET.get() {
+        (quiet.observer)(Event::Missed(Miss { what, why, took }));
+    }
     step(|m| m.miss(Instant::now()));
 }
 
@@ -251,7 +280,20 @@ mod tests {
         assert_eq!(m.miss(t + s(121)), None);
         assert_eq!(m.miss(t + s(180)), None);
         assert_eq!(m.miss(t + s(182)), None, "the first is more than a minute ago");
-        assert_eq!(m.miss(t + s(183)), Some(Change { on: false, why: "miss" }));
+        assert_eq!(m.miss(t + s(185)), Some(Change { on: false, why: "miss" }));
+    }
+
+    #[test]
+    fn misses_at_the_same_time_are_one() {
+        let (mut m, t) = machine(2);
+        m.hit(t);
+        assert_eq!(m.hit(t + s(120)), ON);
+        for ms in [0, 10, 1_500, 3_000] {
+            assert_eq!(m.miss(t + s(121) + Duration::from_millis(ms)), None);
+        }
+        assert_eq!(m.miss(t + s(151)), Some(Change { on: false, why: "miss" }));
+        assert_eq!(m.miss(t + s(151)), None, "already over");
+        assert_eq!(m.counts.misses, 6);
     }
 
     #[test]
@@ -270,7 +312,7 @@ mod tests {
     #[test]
     fn nothing_is_held_back_unless_enabled() {
         hit();
-        miss();
+        miss("account", "nothing", Duration::ZERO);
         assert!(!active());
         assert_eq!((el_target(8), cl_fanout(16)), (8, 16));
         assert_eq!(counts(), None);

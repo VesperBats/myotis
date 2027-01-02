@@ -60,7 +60,7 @@ def blank():
 
 def analyse(path):
     run = {"name": os.path.basename(path)[: -len(".jsonl")]}
-    first, peers, chunks, reads, samples, quiet = {}, [], [], [], [], []
+    first, peers, chunks, reads, samples, quiet, missed = {}, [], [], [], [], [], collections.Counter()
     for v in rows(path):
         e = v["e"]
         if e == "start":
@@ -87,6 +87,8 @@ def analyse(path):
             sys.exit(f"{path}: quiet.on was not understood, so the run was a normal one")
         elif e == "quiet":
             quiet.append(v)
+        elif e == "miss":
+            missed[f'{v["what"]} {v["why"]}'] += 1
         elif e == "swarmPeers" and v["peers"]:
             first.setdefault("swarmPeer", v["ms"])
         elif e == "end":
@@ -126,6 +128,7 @@ def analyse(path):
             "firstMs": next((q["ms"] for q in quiet if q["on"]), None),
             "ended": dict(collections.Counter(q["why"] for q in quiet if not q["on"])),
             "hits": last["quiet"]["hits"], "misses": last["quiet"]["misses"],
+            "missed": dict(missed),
         }
 
     layers = {"el": blank(), "cl": blank(), "swarm": blank()}

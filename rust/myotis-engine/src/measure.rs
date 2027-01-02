@@ -164,7 +164,13 @@ fn follow_quiet(dir: &Path) {
         emit(json!({"e": "quietRefused"}));
         return;
     };
-    if quiet::enable(cfg, |c| emit(json!({"e": "quiet", "on": c.on, "why": c.why}))) {
+    let note = |event| match event {
+        quiet::Event::Changed(c) => emit(json!({"e": "quiet", "on": c.on, "why": c.why})),
+        quiet::Event::Missed(m) => {
+            emit(json!({"e": "miss", "what": m.what, "why": m.why, "took": m.took.as_millis() as u64}));
+        }
+    };
+    if quiet::enable(cfg, note) {
         emit(json!({
             "e": "quietConfig", "enforce": cfg.enforce, "afterSecs": cfg.after.as_secs(),
             "elPeers": cfg.el_peers, "clPeers": cfg.cl_peers, "misses": cfg.misses,
