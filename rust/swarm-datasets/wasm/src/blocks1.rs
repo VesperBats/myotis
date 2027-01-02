@@ -536,9 +536,23 @@ pub unsafe extern "C" fn b1_summaries(h: u32, ptr: *const u8, len: usize) -> i32
     }))
 }
 
+/// A [`Route`] as JSON.
+fn route_json(route: Route) -> anyhow::Result<Vec<u8>> {
+    json_out(match route {
+        Route::Period { period, slot, leaf } => {
+            json!({ "route": "period", "period": period, "slot": slot, "leaf": leaf })
+        }
+        Route::Child { number } => json!({ "route": "child", "number": number }),
+        Route::Walk => json!({ "route": "walk" }),
+        Route::StaleSummaries { period } => json!({ "route": "stale", "period": period }),
+        Route::OutOfWindow => json!({ "route": "outOfWindow" }),
+    })
+}
+
 /// How block `n`, whose header record is the input, is verified, as JSON `{route}`:
-/// `"period"` (with `period`, `slot`, `leaf`), `"walk"`, `"stale"` (with `period`), or
-/// `"outOfWindow"`.
+/// `"period"` (with `period`, `slot`, `leaf`), `"child"` (with `number`: a Gloas block, whose
+/// entry is at the next block's slot; read that header record and ask [`b1_route_child`]),
+/// `"walk"`, `"stale"` (with `period`), or `"outOfWindow"`.
 ///
 /// # Safety
 /// See the module's calling convention.
@@ -548,14 +562,72 @@ pub unsafe extern "C" fn b1_route(h: u32, n: u64, ptr: *const u8, len: usize) ->
     let payload = unsafe { input(ptr, len) };
     finish(with_trusted(h, |t| {
         let (rec, _) = check::header_record(t.eras(), n, payload)?;
-        json_out(match t.route(n, &rec)? {
-            Route::Period { period, slot, leaf } => {
-                json!({ "route": "period", "period": period, "slot": slot, "leaf": leaf })
-            }
-            Route::Walk => json!({ "route": "walk" }),
-            Route::StaleSummaries { period } => json!({ "route": "stale", "period": period }),
-            Route::OutOfWindow => json!({ "route": "outOfWindow" }),
-        })
+        route_json(t.route(n, &rec)?)
+    }))
+}
+
+/// How a Gloas block `n` is verified, after [`b1_route`] answered `"child"`: its header
+/// record's payload and that of header record `n + 1`. JSON as [`b1_route`]'s, with the
+/// period, slot and leaf of block `n + 1`'s entry, for [`b1_check_period_child`].
+///
+/// # Safety
+/// See the module's calling convention.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn b1_route_child(
+    h: u32,
+    n: u64,
+    header: *const u8,
+    header_len: usize,
+    child: *const u8,
+    child_len: usize,
+) -> i32 {
+    // SAFETY: the caller's inputs.
+    let (header, child) = unsafe { (input(header, header_len), input(child, child_len)) };
+    finish(with_trusted(h, |t| {
+        let (rec, _) = check::header_record(t.eras(), n, header)?;
+        route_json(t.route_child(n, &rec, child)?)
+    }))
+}
+
+/// Verifies a Gloas block `n` through the entry of block `n + 1`'s slot, which
+/// [`b1_route_child`] named: the header record's payload, that of header record `n + 1`,
+/// the period record's payload and the leaf's bytes.
+///
+/// # Safety
+/// See the module's calling convention.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn b1_check_period_child(
+    h: u32,
+    n: u64,
+    header: *const u8,
+    header_len: usize,
+    child: *const u8,
+    child_len: usize,
+    period: *const u8,
+    period_len: usize,
+    leaf: *const u8,
+    leaf_len: usize,
+) -> i32 {
+    // SAFETY: the caller's inputs.
+    let (header, child, period, leaf) = unsafe {
+        (
+            input(header, header_len),
+            input(child, child_len),
+            input(period, period_len),
+            input(leaf, leaf_len),
+        )
+    };
+    finish(with_trusted(h, |t| {
+        let (rec, _) = check::header_record(t.eras(), n, header)?;
+        let number = n
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("no block after the last number"))?;
+        let (next, _) = check::header_record(t.eras(), number, child)?;
+        let slot = t.eras().slot_of(next.header.timestamp)?;
+        let period = PeriodRecord::decode(period, slot / SLOTS_PER_PERIOD)?;
+        t.check_period_child(&rec, child, &period, leaf)?;
+        Ok(Vec::new())
     }))
 }
 
@@ -593,6 +665,15 @@ pub unsafe extern "C" fn b1_check_period(
     }))
 }
 
+/// A [`Need`] as JSON.
+fn need_json(need: Need) -> anyhow::Result<Vec<u8>> {
+    json_out(match need {
+        Need::Group(g) => json!({ "need": "group", "group": g }),
+        Need::Header(m) => json!({ "need": "header", "number": m }),
+        Need::Done => json!({ "need": "done" }),
+    })
+}
+
 /// The next step of the walk that verifies block `n` (its header record's payload): JSON
 /// `{need: "group", group}`, `{need: "header", number}`, or `{need: "done"}`.
 ///
@@ -604,11 +685,29 @@ pub unsafe extern "C" fn b1_walk(h: u32, n: u64, ptr: *const u8, len: usize) -> 
     let payload = unsafe { input(ptr, len) };
     finish(with_trusted(h, |t| {
         let (rec, _) = check::header_record(t.eras(), n, payload)?;
-        json_out(match t.walk(&rec)? {
-            Need::Group(g) => json!({ "need": "group", "group": g }),
-            Need::Header(m) => json!({ "need": "header", "number": m }),
-            Need::Done => json!({ "need": "done" }),
-        })
+        need_json(t.walk(&rec)?)
+    }))
+}
+
+/// As [`b1_walk`], for a Gloas block that [`b1_route_child`] said to walk to: its header
+/// record's payload and that of header record `n + 1`.
+///
+/// # Safety
+/// See the module's calling convention.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn b1_walk_child(
+    h: u32,
+    n: u64,
+    header: *const u8,
+    header_len: usize,
+    child: *const u8,
+    child_len: usize,
+) -> i32 {
+    // SAFETY: the caller's inputs.
+    let (header, child) = unsafe { (input(header, header_len), input(child, child_len)) };
+    finish(with_trusted(h, |t| {
+        let (rec, _) = check::header_record(t.eras(), n, header)?;
+        need_json(t.walk_child(&rec, child)?)
     }))
 }
 

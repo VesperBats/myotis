@@ -9,6 +9,7 @@
 // Nothing `src` returns is trusted: every chunk is checked against the owner and the
 // address it was asked for, every file against its reference.
 
+import { VerifyError } from './e2s.mjs';
 import { Missing, readFile, readSoc } from './swarm.mjs';
 
 export { Missing };
@@ -201,16 +202,28 @@ export async function sync(e2s, src, { chainId, owner, anchor, saved, now, onSta
  * 4. The `historical_summaries` for the finalized header `sync()` reached: reads and checks
  * `summaries:<q>`, `q` the period of that header, at unix time `now`, on a light client restored from
  * `synced.walked` (dropped afterwards). Returns the module's answer (`summaries` is the
- * number of closed periods since Capella).
+ * number of closed periods since Capella) with `period`, the record's.
+ *
+ * The record of a Gloas state is not specified yet: for a finalized header of Gloas this reads
+ * the last period before it instead (`period` is then older than the header's). Its finality
+ * update is checked as any other, so it verifies only while `synced.walked` still holds the
+ * committee that signed it: on mainnet until the walk leaves period 1,974. After that no
+ * summaries verify, and the error says so.
  */
 export async function checkSummaries(e2s, src, synced, { chainId, owner, now }) {
   const spec = e2s.chain(chainId);
   const { slot } = clock(spec, now);
-  const q = Math.floor(synced.state.finalizedSlot / spec.slotsPerPeriod);
+  const { finalizedSlot } = synced.state;
+  const gloas = spec.gloasEpoch === null ? Infinity : spec.gloasEpoch * spec.slotsPerEpoch;
+  const older = finalizedSlot >= gloas;
+  const q = Math.floor((older ? gloas - 1 : finalizedSlot) / spec.slotsPerPeriod);
   const object = await readObject(e2s, src, { chainId, owner }, KIND.summaries, q);
   const walked = e2s.restore(chainId, synced.walked);
   try {
     return { period: q, ...walked.checkSummaries(q, slot, object) };
+  } catch (e) {
+    if (!older || e.name !== 'VerifyError') throw e;
+    throw new VerifyError(`summaries:${q}, the last before Gloas, does not verify with the light client at period ${walked.state().period}, and none of a Gloas state is specified yet: ${e.message}`);
   } finally {
     walked.drop();
   }

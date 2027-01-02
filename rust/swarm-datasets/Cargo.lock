@@ -1296,7 +1296,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 [[package]]
 name = "ethswarm-format"
 version = "0.1.0"
-source = "git+https://github.com/VesperBats/eth2swarm?rev=28c87468a4e2e4e7fa5857ec73102f6916937a8a#28c87468a4e2e4e7fa5857ec73102f6916937a8a"
+source = "git+https://github.com/VesperBats/eth2swarm?rev=2afbb8d85ccd6d94556100e5c884f33a3b78b481#2afbb8d85ccd6d94556100e5c884f33a3b78b481"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -1952,7 +1952,9 @@ name = "myotis-swarm-wasm"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "blst",
  "k256",
+ "myotis-consensus",
  "myotis-swarm-reader",
  "serde_json",
 ]

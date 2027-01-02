@@ -139,9 +139,10 @@ the loop decodes them:
 
 - How much sooner a paused node is synced with lc1 than without: not measured end to
   end.
-- From mainnet's Glamsterdam fork the format crate the reader pins has no Gloas epoch
-  for mainnet; this part does not use the reader's own verifier, and the loop's size
-  rule tells the shapes apart, but an lc1 publisher must write Gloas-shaped objects by
-  then (eth2swarm).
+- Mainnet's Glamsterdam fork (epoch 505,600) does not stop this part: it does not use
+  the reader's own verifier, and the loop's size rule tells the shapes apart (tested with
+  objects of Gloas's sizes, not yet with a real one of mainnet). The lc1 publisher must
+  write Gloas-shaped objects by then. The reader's own verifier, which others use, knows
+  the epoch since the format crate's pin of 2027-01-02.
 - The backfill of old periods may not be uploaded (the catalog says from period 1053):
   a missing record is a silent fall to the peers.

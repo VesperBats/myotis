@@ -10,7 +10,7 @@
 //! addr1's are the index publisher's claims until a block shows them.
 //!
 //! It builds for `wasm32-unknown-unknown`. The datasets are specified in
-//! <https://github.com/VesperBats/eth2swarm/tree/28c87468a4e2e4e7fa5857ec73102f6916937a8a/docs>,
+//! <https://github.com/VesperBats/eth2swarm/tree/2afbb8d85ccd6d94556100e5c884f33a3b78b481/docs>,
 //! at the commit whose format crate this one uses.
 
 // Re-exported so dependents name the same types.

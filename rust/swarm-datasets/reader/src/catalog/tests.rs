@@ -198,13 +198,16 @@ fn a_wrong_file_may_be_fetched_again_and_a_wrong_update_not() {
 }
 
 #[test]
-fn the_shipped_catalog_covers_every_dataset() {
+fn the_shipped_catalog_covers_every_dataset_read_here() {
     let c = Catalogs::new(Source::default(), []);
     let now = c.current().unwrap();
     assert_eq!((now.feed, now.at), (Some((DEFAULT_FEED, 0)), None));
     assert!(now.catalog.skipped.is_empty() && now.catalog.moved_to.is_none());
     let v = View::new(now.catalog, 1, now.catalog.updated);
     for d in Dataset::ALL {
+        if d == Dataset::Control1 {
+            continue; // nothing here reads it
+        }
         assert!(!v.entries(d).is_empty() && !v.unread(d), "{}", d.name());
     }
     for n in [23_951_454, 26_570_379, 26_570_380, 30_000_000] {
@@ -497,6 +500,13 @@ fn a_setting_is_applied_in_full_or_refused() {
     for s in &no {
         assert!(Source::parse(s).is_err(), "{s}");
     }
+    // A dataset the format names and no reader here reads, for that and not for its kinds.
+    let control = with(&|c| {
+        c["datasets"][0] = entry("control1", 1, "live", json!({"first": 100}));
+        c["datasets"][0]["kinds"] = json!([50, 51, 52]);
+    });
+    let e = format!("{:#}", Source::parse(&control).unwrap_err());
+    assert!(e.contains("no reader here reads control1"), "{e}");
 }
 
 /// Entries of chain 1; `more` is what the dataset adds.

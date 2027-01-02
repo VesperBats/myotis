@@ -63,6 +63,8 @@ pub fn known_kinds(dataset: Dataset) -> &'static [u64] {
         ],
         // lc1's optimistic records, blocks1's tip records, plain and packed.
         Dataset::Head => &[18, 27, 29],
+        // No reader here reads eth2swarm's control1: no entry of it is taken.
+        Dataset::Control1 => &[],
     }
 }
 

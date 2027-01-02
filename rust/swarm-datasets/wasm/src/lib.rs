@@ -167,7 +167,8 @@ pub extern "C" fn e2s_out_len() -> usize {
 
 /// The parameters of a chain the module knows (`ChainSpec::known`), as JSON:
 /// `chainId`, `genesisTime`, `secondsPerSlot`, `slotsPerEpoch`, `slotsPerPeriod`,
-/// `capellaPeriod`, `weakSubjectivityPeriods`, `postageInterval`.
+/// `capellaPeriod`, `gloasEpoch` (null if none is scheduled), `weakSubjectivityPeriods`,
+/// `postageInterval`.
 #[unsafe(no_mangle)]
 pub extern "C" fn e2s_chain(chain_id: u64) -> i32 {
     finish(spec(chain_id).and_then(|s| {
@@ -178,6 +179,7 @@ pub extern "C" fn e2s_chain(chain_id: u64) -> i32 {
             "slotsPerEpoch": s.slots_per_epoch,
             "slotsPerPeriod": s.slots_per_period(),
             "capellaPeriod": s.capella_period(),
+            "gloasEpoch": s.gloas_epoch,
             "weakSubjectivityPeriods": s.weak_subjectivity_periods(),
             "postageInterval": s.postage_interval(),
         }))
