@@ -85,7 +85,7 @@ second.
 | `chunk` | a Swarm read: `addr`, `bytes` (null: not delivered), `took` ms, `notReady`, `cached` |
 | `read` | a read the host made: `name` (`account`, `storage`, `call`, `block`, `fees`, `receipt`; never its arguments), `ok`, `took` ms, `answerBytes`, `verifyMethod` and `failReason` (the engine's fixed words), `error` (whether there was one, not its text). The first with `ok` is the first verified answer |
 | `quietConfig`, `quiet` | quiet mode's settings (`enforce`: whether it was turned on); each time it began or ended (`on`), and `why` |
-| `miss` | a read that went past Swarm to the peers: `what`, `why` (`nothing`, `closed`, `stale`, `ahead`), and how long Swarm was waited for (`took` ms) |
+| `miss` | a read that went past Swarm to the peers: `what`, `why` (`nothing`, `closed`, `stale`), and how long Swarm was waited for (`took` ms) |
 | `sample` | `status`, `kinds` (since the start, per message: messages in, messages out, bytes in, bytes out), `net` (sockets; null without the shim), `quiet` (whether it is, and the reads Swarm answered and missed). Every second for three minutes after a start or resume, then every ten; none while paused |
 
 `analyse.py` reads these files too. Without the shim it has no packet headers, CL has only its
@@ -118,8 +118,7 @@ with their defaults:
 ```
 
 `misses` is how many within a minute end it; those less than two seconds apart are one, as a call
-reads many slots at once, and those of a block a little newer than what Swarm holds so far
-(`ahead`) do not count. What a single miss lacks, the kept peers serve. Without the file the engine only follows the reads:
+reads many slots at once. What a single miss lacks, the kept peers serve. Without the file the engine only follows the reads:
 the record says when it would have been quiet, which a normal run can be compared by. A file that
 is not understood is refused (`quietRefused`) and `analyse.py` stops there.
 

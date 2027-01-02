@@ -75,9 +75,7 @@ pub struct Change {
 pub struct Counts {
     pub on: bool,
     pub hits: u64,
-    /// Without those of a block newer than what Swarm held ([`Counts::ahead`]).
     pub misses: u64,
-    pub ahead: u64,
 }
 
 struct Machine {
@@ -169,23 +167,12 @@ pub(crate) fn hit() {
     step(|m| m.hit(Instant::now()));
 }
 
-/// The `why` of a miss that only says the block is newer than what Swarm holds so far. It
-/// counts for nothing: every new block is, for some seconds.
-pub(crate) const AHEAD: &str = "ahead";
-
 /// A read of `what` that Swarm is meant to answer goes to the peers.
 pub(crate) fn miss(what: &'static str, why: &'static str, took: Duration) {
     if let Some(quiet) = QUIET.get() {
         (quiet.observer)(Event::Missed(Miss { what, why, took }));
     }
-    if why == AHEAD {
-        step(|m| {
-            m.counts.ahead += 1;
-            None
-        });
-    } else {
-        step(|m| m.miss(Instant::now()));
-    }
+    step(|m| m.miss(Instant::now()));
 }
 
 /// The peers are wanted back for a reason other than a miss.
@@ -271,7 +258,7 @@ mod tests {
         assert_eq!(m.hit(t + s(241)), ON);
         assert_eq!(m.miss(t + s(242)), Some(Change { on: false, why: "miss" }));
         assert_eq!(m.miss(t + s(243)), None);
-        assert_eq!(m.counts, Counts { on: false, hits: 3, misses: 3, ahead: 0 });
+        assert_eq!(m.counts, Counts { on: false, hits: 3, misses: 3 });
     }
 
     #[test]

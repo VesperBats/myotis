@@ -19,7 +19,7 @@
 //! **It never makes a read wait for Swarm beyond its budget**, and not at all where the
 //! answer is known to be `None`: switched off, no catalog entry for the block, a block
 //! above the newest `ready` record known (a probe for a newer one then runs in the
-//! background), a node that is not ready, or no fetch permit free.
+//! background), a node that is not ready, or no fetch permit free in time.
 //!
 //! The node cannot cancel a lookup, so a read that gives up at its deadline leaves its
 //! lookups running. They are bounded by [`PERMITS`] (the probe for the `ready` record runs
@@ -461,7 +461,8 @@ impl<S: RawChunks> SwarmState<S> {
     }
 
     /// The record or chunk `id`, from the cache or a fetch, by `deadline`. `None`: not
-    /// delivered, not in time, or no permit was free to ask.
+    /// delivered, or not in time, the wait for a free permit included: one call reads many
+    /// slots at once, which take all of them for a moment.
     async fn record(&self, what: What, id: B256, deadline: Instant) -> Option<Vec<u8>> {
         loop {
             // Registered before the state is looked at, so that a fetch landing in between
@@ -479,10 +480,16 @@ impl<S: RawChunks> SwarmState<S> {
                 }
             }
             self.start(what, &[id]);
-            if !self.shelf(what).lock().ok()?.flying.contains(&id) {
-                // Not started (no permit), or it ended already: one more look, then give up.
+            {
                 let records = self.shelf(what).lock().ok()?;
-                return records.held.get(&id).cloned();
+                // It ended already. (Else it is on its way, or waits for a permit: a fetch
+                // that ends frees one before it notifies.)
+                if let Some(payload) = records.held.get(&id) {
+                    return Some(payload.clone());
+                }
+                if records.missed.contains_key(&id) {
+                    return None;
+                }
             }
             tokio::time::timeout_at(deadline, landed).await.ok()?;
         }
@@ -563,7 +570,7 @@ impl<S: RawChunks> SwarmState<S> {
             };
             let Some(payload) = self.record(what, id, deadline).await else {
                 // Only a record the network does not hold is given up for another way to
-                // the answer; one that found no permit or came too late may well exist.
+                // the answer; one that found no permit in time or came too late may well exist.
                 if self.not_delivered(&id) && read.skip(id) {
                     continue;
                 }
@@ -832,13 +839,6 @@ impl<S: RawChunks> StateSource for SwarmState<S> {
 
     fn latest_max_age_secs(&self) -> u64 {
         crate::swarmsettings::get().latest_max_age_secs
-    }
-
-    fn ahead(&self, block: u64) -> bool {
-        // More than a few blocks: the dataset, or the way to it, has stopped.
-        const FEW: u64 = 3;
-        let newest = self.0.reach.lock().ok().and_then(|reach| reach.ready.as_ref().map(|ready| ready.block));
-        newest.is_some_and(|newest| block > newest && block - newest <= FEW)
     }
 
     fn account(&self, state_root: [u8; 32], block: u64, address: [u8; 20]) -> Answer<AccountValues> {
@@ -1814,7 +1814,7 @@ mod tests {
             let address = myotis_swarm_reader::soc::soc_address(&version, &w.owner);
             assert!(!few.0.asked.lock().unwrap().contains(&address.0), "a read was tried through two peers");
 
-            // No permit free: `None` at once, nothing asked.
+            // No permit free within the budget: `None`, nothing asked.
             read(&good, w.roots[1], S + 1, key_of(0)).await.expect("answered");
             let held = Arc::clone(&good.0.permits).acquire_many_owned(PERMITS as u32).await.unwrap();
             good.0.records.lock().unwrap().held.clear();
@@ -1822,8 +1822,13 @@ mod tests {
             // (Another account than the one just read, which is kept as proved.)
             assert_eq!(good.account_at(w.roots[1], S + 1, key_of(1)).await, None);
             assert_eq!(w.store.asked.lock().unwrap().len(), asked);
-            drop(held);
-            assert!(good.account_at(w.roots[1], S + 1, key_of(1)).await.is_some());
+            // One that frees in time is waited for.
+            let (waited, _) = tokio::join!(good.account_at(w.roots[1], S + 1, key_of(1)), async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                drop(held);
+                good.0.landed.notify_waiters();
+            });
+            assert!(waited.is_some());
         });
     }
 
