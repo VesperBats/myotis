@@ -834,6 +834,13 @@ impl<S: RawChunks> StateSource for SwarmState<S> {
         crate::swarmsettings::get().latest_max_age_secs
     }
 
+    fn ahead(&self, block: u64) -> bool {
+        // More than a few blocks: the dataset, or the way to it, has stopped.
+        const FEW: u64 = 3;
+        let newest = self.0.reach.lock().ok().and_then(|reach| reach.ready.as_ref().map(|ready| ready.block));
+        newest.is_some_and(|newest| block > newest && block - newest <= FEW)
+    }
+
     fn account(&self, state_root: [u8; 32], block: u64, address: [u8; 20]) -> Answer<AccountValues> {
         let this = self.clone();
         Box::pin(async move { Some(values(this.account_at(B256::from(state_root), block, keccak256(address)).await?)) })

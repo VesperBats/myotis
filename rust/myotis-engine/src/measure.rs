@@ -254,7 +254,7 @@ fn sample() {
     let status: serde_json::Map<String, Value> =
         keep.iter().filter_map(|k| Some((k.to_string(), status.get(k)?.clone()))).collect();
     let net = net_totals();
-    let quiet = quiet::counts().map(|q| json!({"on": q.on, "hits": q.hits, "misses": q.misses}));
+    let quiet = quiet::counts().map(|q| json!({"on": q.on, "hits": q.hits, "misses": q.misses, "ahead": q.ahead}));
     with_tap(|t| {
         let kinds = json!(t.kinds);
         t.line(json!({"e": "sample", "status": status, "kinds": kinds, "net": net, "quiet": quiet}));

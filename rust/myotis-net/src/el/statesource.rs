@@ -51,6 +51,12 @@ pub trait StateSource: Send + Sync + 'static {
     /// then at the light client's head, which a source on Swarm does not hold yet.)
     fn try_at(&self, _state_root: [u8; 32], _block: u64) {}
 
+    /// Whether `block` is only a little newer than what this source holds so far, so that it
+    /// cannot answer there yet. Only for the measurement of [`crate::quiet`].
+    fn ahead(&self, _block: u64) -> bool {
+        false
+    }
+
     /// Forgets that it did not deliver: the node or the settings behind it changed.
     fn start_over(&self) {}
 

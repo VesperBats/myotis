@@ -143,10 +143,10 @@ impl Gate {
     }
 
     /// A read asked first at `since` gave none.
-    fn missed(&self, since: Instant, what: &'static str) {
+    fn missed(&self, since: Instant, (what, why): (&'static str, &'static str)) {
         let (now, took) = (Instant::now(), since.elapsed());
         tracing::trace!(kind = self.kind, ms = took.as_millis() as u64, "read from the source first: nothing");
-        crate::quiet::miss(what, "nothing", took);
+        crate::quiet::miss(what, why, took);
         let Ok(mut state) = self.state.lock() else { return };
         // Of the reads that ran at the same time, the first miss stands for all.
         if took < SLOW || state.closed || state.missed.is_some_and(|last| since < last) {
@@ -183,7 +183,8 @@ type Answer<T> = Pin<Box<dyn Future<Output = Option<T>> + Send>>;
 /// drops the read. One dropped earlier was given up for a reason of the caller's own.
 struct Asked {
     gate: Arc<Gate>,
-    what: &'static str,
+    /// What is read, and what a miss says ([`crate::quiet::Miss`]).
+    what: (&'static str, &'static str),
     since: Instant,
     ended: bool,
 }
@@ -232,7 +233,7 @@ fn try_beside<T: Send + 'static, U: Send + 'static>(
 /// that is not (a file that does not verify against the block) is a miss, and no answer.
 fn through<T: Send + 'static, U: Send + 'static>(
     gate: &Arc<Gate>,
-    what: &'static str,
+    what: (&'static str, &'static str),
     read: impl FnOnce() -> Answer<T>,
     good: impl FnOnce(T) -> Option<U> + Send + 'static,
 ) -> Answer<U> {
@@ -258,12 +259,12 @@ fn through<T: Send + 'static, U: Send + 'static>(
             })
         }
         Turn::Try => {
-            crate::quiet::miss(what, "closed", Duration::ZERO);
+            crate::quiet::miss(what.0, "closed", Duration::ZERO);
             try_beside(gate, read, good);
             Box::pin(std::future::ready(None))
         }
         Turn::Skip => {
-            crate::quiet::miss(what, "closed", Duration::ZERO);
+            crate::quiet::miss(what.0, "closed", Duration::ZERO);
             Box::pin(std::future::ready(None))
         }
     }
@@ -301,9 +302,9 @@ impl GatedState {
         GatedState { source, gate: Gate::new("state", STATE_BUDGET), last: Mutex::default() }
     }
 
-    /// The read `what`, asked first while the gate is open. A closed one is opened by
+    /// The read `what` at `block`, asked first while the gate is open. A closed one is opened by
     /// [`StateSource::try_at`] alone.
-    fn read<T: Send + 'static>(&self, what: StateRead, read: impl FnOnce() -> Answer<T>) -> Answer<T> {
+    fn read<T: Send + 'static>(&self, what: StateRead, block: u64, read: impl FnOnce() -> Answer<T>) -> Answer<T> {
         if !self.gate.open() {
             crate::quiet::miss(what.name(), "closed", Duration::ZERO);
             return Box::pin(std::future::ready(None));
@@ -311,7 +312,8 @@ impl GatedState {
         if let Ok(mut last) = self.last.lock() {
             *last = Some(what);
         }
-        through(&self.gate, what.name(), read, Some)
+        let why = if self.source.ahead(block) { crate::quiet::AHEAD } else { "nothing" };
+        through(&self.gate, (what.name(), why), read, Some)
     }
 }
 
@@ -347,15 +349,15 @@ impl StateSource for GatedState {
     }
 
     fn account(&self, state_root: [u8; 32], block: u64, address: [u8; 20]) -> statesource::Answer<AccountValues> {
-        self.read(StateRead::Account(address), || self.source.account(state_root, block, address))
+        self.read(StateRead::Account(address), block, || self.source.account(state_root, block, address))
     }
 
     fn storage(&self, state_root: [u8; 32], block: u64, address: [u8; 20], position: [u8; 32]) -> statesource::Answer<(AccountValues, Vec<u8>)> {
-        self.read(StateRead::Storage(address, position), || self.source.storage(state_root, block, address, position))
+        self.read(StateRead::Storage(address, position), block, || self.source.storage(state_root, block, address, position))
     }
 
     fn code(&self, state_root: [u8; 32], block: u64, address: [u8; 20]) -> statesource::Answer<Vec<u8>> {
-        self.read(StateRead::Code(address), || self.source.code(state_root, block, address))
+        self.read(StateRead::Code(address), block, || self.source.code(state_root, block, address))
     }
 }
 
@@ -412,7 +414,7 @@ impl GatedBlocks {
         (number, hash, timestamp): (u64, [u8; 32], u64),
         check: impl FnOnce(Arc<Vec<u8>>) -> Option<U> + Send + 'static,
     ) -> Answer<U> {
-        through(self.gate_of(timestamp), file.name(), || self.ask(file, number, hash), check)
+        through(self.gate_of(timestamp), (file.name(), "nothing"), || self.ask(file, number, hash), check)
     }
 
     /// The receipts' bytes for a caller that asks for the body of the same block with

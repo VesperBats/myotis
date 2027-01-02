@@ -75,7 +75,9 @@ pub struct Change {
 pub struct Counts {
     pub on: bool,
     pub hits: u64,
+    /// Without those of a block newer than what Swarm held ([`Counts::ahead`]).
     pub misses: u64,
+    pub ahead: u64,
 }
 
 struct Machine {
@@ -85,13 +87,12 @@ struct Machine {
     clean_since: Option<Instant>,
     /// When the misses of the last minute were, those counted as one by their first.
     missed: VecDeque<Instant>,
-    last_miss: Option<Instant>,
     cl_failed: u32,
 }
 
 impl Machine {
     fn new(cfg: Config) -> Self {
-        Machine { cfg, counts: Counts::default(), clean_since: None, missed: VecDeque::new(), last_miss: None, cl_failed: 0 }
+        Machine { cfg, counts: Counts::default(), clean_since: None, missed: VecDeque::new(), cl_failed: 0 }
     }
 
     /// Begins only on an answer, so never on a host that merely reads nothing.
@@ -109,8 +110,8 @@ impl Machine {
     fn miss(&mut self, now: Instant) -> Option<Change> {
         self.counts.misses += 1;
         self.missed.retain(|&at| now.saturating_duration_since(at) < MISS_WINDOW);
-        let same = self.last_miss.replace(now).is_some_and(|last| now.saturating_duration_since(last) < SAME_MISS);
-        if same && !self.missed.is_empty() {
+        // From the first of them: misses that keep coming are not one for ever.
+        if self.missed.back().is_some_and(|&first| now.saturating_duration_since(first) < SAME_MISS) {
             return None;
         }
         self.missed.push_back(now);
@@ -168,12 +169,23 @@ pub(crate) fn hit() {
     step(|m| m.hit(Instant::now()));
 }
 
+/// The `why` of a miss that only says the block is newer than what Swarm holds so far. It
+/// counts for nothing: every new block is, for some seconds.
+pub(crate) const AHEAD: &str = "ahead";
+
 /// A read of `what` that Swarm is meant to answer goes to the peers.
 pub(crate) fn miss(what: &'static str, why: &'static str, took: Duration) {
     if let Some(quiet) = QUIET.get() {
         (quiet.observer)(Event::Missed(Miss { what, why, took }));
     }
-    step(|m| m.miss(Instant::now()));
+    if why == AHEAD {
+        step(|m| {
+            m.counts.ahead += 1;
+            None
+        });
+    } else {
+        step(|m| m.miss(Instant::now()));
+    }
 }
 
 /// The peers are wanted back for a reason other than a miss.
@@ -259,7 +271,7 @@ mod tests {
         assert_eq!(m.hit(t + s(241)), ON);
         assert_eq!(m.miss(t + s(242)), Some(Change { on: false, why: "miss" }));
         assert_eq!(m.miss(t + s(243)), None);
-        assert_eq!(m.counts, Counts { on: false, hits: 3, misses: 3 });
+        assert_eq!(m.counts, Counts { on: false, hits: 3, misses: 3, ahead: 0 });
     }
 
     #[test]
@@ -288,12 +300,22 @@ mod tests {
         let (mut m, t) = machine(2);
         m.hit(t);
         assert_eq!(m.hit(t + s(120)), ON);
-        for ms in [0, 10, 1_500, 3_000] {
+        for ms in [0, 10, 1_500] {
             assert_eq!(m.miss(t + s(121) + Duration::from_millis(ms)), None);
         }
         assert_eq!(m.miss(t + s(151)), Some(Change { on: false, why: "miss" }));
         assert_eq!(m.miss(t + s(151)), None, "already over");
-        assert_eq!(m.counts.misses, 6);
+        assert_eq!(m.counts.misses, 5);
+    }
+
+    #[test]
+    fn misses_that_keep_coming_end_it() {
+        let (mut m, t) = machine(2);
+        m.hit(t);
+        assert_eq!(m.hit(t + s(120)), ON);
+        assert_eq!(m.miss(t + s(121)), None);
+        assert_eq!(m.miss(t + s(122)), None);
+        assert_eq!(m.miss(t + s(123)), Some(Change { on: false, why: "miss" }));
     }
 
     #[test]

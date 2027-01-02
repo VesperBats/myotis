@@ -128,7 +128,7 @@ def analyse(path):
             "firstMs": next((q["ms"] for q in quiet if q["on"]), None),
             "ended": dict(collections.Counter(q["why"] for q in quiet if not q["on"])),
             "hits": last["quiet"]["hits"], "misses": last["quiet"]["misses"],
-            "missed": dict(missed),
+            "ahead": last["quiet"].get("ahead"), "missed": dict(missed),
         }
 
     layers = {"el": blank(), "cl": blank(), "swarm": blank()}
