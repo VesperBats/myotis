@@ -19,6 +19,7 @@ extern crate alloc;
 pub mod block;
 pub mod fork;
 pub mod headvote;
+pub mod pq;
 pub mod snapshot;
 pub mod spec;
 pub mod ssz;

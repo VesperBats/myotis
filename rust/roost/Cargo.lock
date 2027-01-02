@@ -3393,6 +3393,7 @@ version = "0.1.28"
 dependencies = [
  "myotis-bls",
  "sha2 0.10.9",
+ "sha3 0.10.9",
  "tracing",
 ]
 

@@ -5,6 +5,7 @@
 # and Java engines pin their serialization to the committed bytes).
 rust/testdata/**/*.json text eol=lf
 rust/testdata/**/*.txt text eol=lf
+rust/testdata/**/*.hex text eol=lf
 rust/testdata/**/*.bin binary
 rust/testdata/**/*.rlp binary
 rust/testdata/**/*.ssz binary
