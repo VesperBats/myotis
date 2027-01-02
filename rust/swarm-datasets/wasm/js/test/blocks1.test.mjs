@@ -513,3 +513,59 @@ test('a tip record that is not the block of its hash is refused', async () => {
   // None published: Missing.
   await assert.rejects(reader(stores.open).tip(tipHashes[3]), Missing);
 });
+
+// A Gloas chain that eth2swarm's writers made (tests/blocks1-gloas-store.bin): sixty blocks at the end of period 1,975, its record out, then three
+// in period 1,976. The chunks, then 0xff, the owner, period 1,975's `block_summary_root` and
+// the hashes of blocks FIRST..=FIRST+62.
+test('a Gloas block is proven by the entry of the next block', async () => {
+  const f = new Uint8Array(readFileSync(`${repo}wasm/tests/blocks1-gloas-store.bin`));
+  const chunks = new Map();
+  let p = 0;
+  while (f[p] !== 0xff) {
+    const len = new DataView(f.buffer, f.byteOffset + p + 33, 4).getUint32(0, true);
+    chunks.set(hex(f.slice(p + 1, p + 33)), f.slice(p + 37, p + 37 + len));
+    p += 37 + len;
+  }
+  const gloasOwner = f.slice(p + 1, p + 21);
+  const gloasRoot = hex(f.slice(p + 21, p + 53));
+  const h = [];
+  for (let i = p + 53; i < f.length; i += 32) h.push(hex(f.slice(i, i + 32)));
+  assert.equal(h.length, 63);
+  const gloasSummaries = [...Array(1_975 - 758).fill('0x' + '00'.repeat(32)), gloasRoot];
+  const seen = new Set();
+  const b = new Blocks1(e2s, source(chunks, { seen }), { chainId: 1, owner: gloasOwner });
+  const trusted = await b._fromFinalized(FIRST + 62, h[62]);
+  trusted.summaries(gloasSummaries);
+  // Blocks whose next block is in period 1,975: by that block's entry, with one more header
+  // record read (block n + 1's) and no walk.
+  for (const i of [0, 9, 10, 58]) {
+    seen.clear();
+    const x = await b.header(FIRST + i, trusted);
+    assert.equal(x.hash, h[i], `block ${i}`);
+    assert.equal(x.by, 'period', `block ${i}`);
+    const id = e2s._call([], () => e2s.x.blocks1_identifier(1n, 11, BigInt(FIRST + i + 1)));
+    assert.ok(seen.has(hex(e2s.socAddress(id, gloasOwner))), `header record ${i + 1} was read`);
+  }
+  // The period's last block is proven in period 1,976, whose record is not out: walked to,
+  // as that period's blocks are.
+  for (const i of [59, 60, 62]) {
+    const x = await b.header(FIRST + i, trusted);
+    assert.equal(x.hash, h[i], `block ${i}`);
+    assert.equal(x.by, 'walk', `block ${i}`);
+  }
+  // Another summary root is refused; summaries without the period are stale.
+  const t2 = await b._fromFinalized(FIRST + 62, h[62]);
+  t2.summaries([...gloasSummaries.slice(0, -1), h[0]]);
+  await assert.rejects(b.header(FIRST + 9, t2), VerifyError);
+  const t3 = await b._fromFinalized(FIRST + 62, h[62]);
+  t3.summaries(gloasSummaries.slice(0, -1));
+  await assert.rejects(b.header(FIRST + 9, t3), StaleSummaries);
+  // A tampered header record of the next block is refused, not walked around.
+  const id = e2s._call([], () => e2s.x.blocks1_identifier(1n, 11, BigInt(FIRST + 10)));
+  const next = hex(e2s.socAddress(id, gloasOwner));
+  const bad = new Blocks1(e2s, source(chunks, { tamper: [next] }), { chainId: 1, owner: gloasOwner });
+  const t4 = await bad._fromFinalized(FIRST + 62, h[62]);
+  t4.summaries(gloasSummaries);
+  await assert.rejects(bad.header(FIRST + 9, t4));
+  for (const t of [trusted, t2, t3, t4]) t.drop();
+});

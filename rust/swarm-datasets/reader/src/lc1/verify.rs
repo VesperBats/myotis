@@ -882,6 +882,30 @@ mod tests {
         assert!(update_slots(&mainnet(), &updates[0][..100]).is_err());
     }
 
+    /// Mainnet's fork schedule has Gloas: its objects' shape is taken from the fork's first
+    /// slot on, and only there. Zeroed objects but for the slots, so this is the shape alone.
+    #[test]
+    fn takes_the_gloas_shape_from_mainnets_fork_on() {
+        let schedule = fork_schedule(&mainnet());
+        let fork = 505_600 * 32;
+        // The attested header's slot is the first field of both updates.
+        let at = |len: usize, slot: u64| {
+            let mut ssz = vec![0; len];
+            ssz[..8].copy_from_slice(&slot.to_le_bytes());
+            ssz
+        };
+        let size = LightClientFinalityUpdate::GLOAS_SIZE;
+        let f = decode_finality(&schedule, &at(size, fork)).unwrap();
+        assert_eq!(f.attested_header.beacon.slot, fork);
+        assert_eq!(execution_of(&f.attested_header.execution).0, None);
+        assert!(decode_finality(&schedule, &at(size, fork - 1)).is_err());
+
+        let size = LightClientUpdate::GLOAS_SIZE;
+        let slots = update_slots(&mainnet(), &at(size, fork)).unwrap();
+        assert_eq!(slots.0, fork);
+        assert!(update_slots(&mainnet(), &at(size, fork - 1)).is_err());
+    }
+
     #[test]
     fn rejects_a_bootstrap_for_another_root() {
         let wrong = B256::repeat_byte(1);

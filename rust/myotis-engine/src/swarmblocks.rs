@@ -392,6 +392,41 @@ mod tests {
         });
     }
 
+    /// A block of mainnet's first Gloas slot: its header has the two Amsterdam fields (the
+    /// block access list's hash and the slot), and its records are the block's only if they
+    /// are in the hash.
+    #[test]
+    fn a_gloas_blocks_files_are_read_as_any_other_blocks() {
+        let (store, key) = (Arc::new(Store::default()), NodeKey::from_secret_bytes(&[14; 32]).unwrap());
+        let blocks = reader(&store, &key);
+        let files = (FileRef::plain(store.add_file(&[1; 5_000])), FileRef::plain(store.add_file(&[0xc0])));
+        let slot = 505_600 * 32;
+        let gloas = |number: u64, slot: u64| Header {
+            number,
+            timestamp: Slots::MAINNET.genesis_time + 12 * slot,
+            base_fee_per_gas: Some(7),
+            withdrawals_root: Some(B256::repeat_byte(1)),
+            blob_gas_used: Some(0),
+            excess_blob_gas: Some(0),
+            parent_beacon_block_root: Some(B256::repeat_byte(2)),
+            requests_hash: Some(B256::repeat_byte(3)),
+            block_access_list_hash: Some(B256::repeat_byte(4)),
+            slot_number: Some(slot),
+            ..Default::default()
+        };
+        let (old, new) = (gloas(2_000, slot), gloas(3_000, slot + 1));
+        let record = HeaderRecord { anchor: Anchor::HistoricalSummaries, header: old.clone(), body: files.0, receipts: files.1 };
+        store.add_soc(&key, &header_id(1, 2_000), &record.encode().unwrap());
+        let tip = TipRecord { header: new.clone(), body: files.0, receipts: files.1 };
+        store.add_soc(&key, &tip_id(1, &new.hash_slow()), &tip.encode().unwrap());
+        rt().block_on(async {
+            assert_eq!(blocks.body(2_000, old.hash_slow().0).await, Some(Arc::new(vec![1; 5_000])));
+            assert_eq!(blocks.receipts(3_000, new.hash_slow().0).await, Some(Arc::new(vec![0xc0])));
+            // The same block at another slot is another block.
+            assert_eq!(blocks.body(2_000, gloas(2_000, slot + 1).hash_slow().0).await, None);
+        });
+    }
+
     /// Live, on Swarm mainnet: the body and the receipts of a finalized block, read
     /// through the shipped catalog and checked against the block's own header as the
     /// format crate checks them. Prints how long the reads take.

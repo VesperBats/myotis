@@ -291,21 +291,36 @@ export class Blocks1 {
     }
     payload ??= await this.#headerPayload(n);
     const view = this.#json([payload], (p, len) => e2s.x.blocks1_header(BigInt(this.chainId), BigInt(n), p, len));
-    const route = this.#json([payload], (p, len) => e2s.x.b1_route(trusted.h, BigInt(n), p, len));
+    let route = this.#json([payload], (p, len) => e2s.x.b1_route(trusted.h, BigInt(n), p, len));
+    // A Gloas block is proven by the entry of the next block's slot (docs/blocks1.md,
+    // "Gloas"): that block's header record, which exists below the trusted block, says where.
+    let child = null;
+    if (route.route === 'child') {
+      child = await this.#headerPayload(route.number);
+      route = this.#json([payload, child], (a, an, b, bn) => e2s.x.b1_route_child(trusted.h, BigInt(n), a, an, b, bn));
+    }
     let by;
     if (route.route === 'period') {
       const pp = await this.#soc(KIND.period, route.period, `period:${route.period}`);
       const period = this.#json([pp], (p, len) => e2s.x.blocks1_period(BigInt(route.period), p, len));
       const leaf = await readLeaf(e2s, this.src, bytes(period.proofsRef, 32), route.leaf, `blocks1 period ${route.period} proofs`);
-      e2s._call([payload, pp, leaf], (a, an, b, bn, c, cn) => e2s.x.b1_check_period(trusted.h, BigInt(n), a, an, b, bn, c, cn));
+      if (child) {
+        e2s._call([payload, child, pp, leaf], (a, an, b, bn, c, cn, d, dn) =>
+          e2s.x.b1_check_period_child(trusted.h, BigInt(n), a, an, b, bn, c, cn, d, dn),
+        );
+      } else {
+        e2s._call([payload, pp, leaf], (a, an, b, bn, c, cn) => e2s.x.b1_check_period(trusted.h, BigInt(n), a, an, b, bn, c, cn));
+      }
       by = 'period';
     } else if (route.route === 'stale') {
-      throw new StaleSummaries(`block ${n}'s period ${route.period} has its record out, but the summaries do not list it`, route.period);
+      throw new StaleSummaries(`period ${route.period}, whose record proves block ${n}, has its record out, but the summaries do not list it`, route.period);
     } else if (route.route === 'outOfWindow') {
       throw new OutOfWindow(`block ${n} is outside the window`);
     } else {
       for (;;) {
-        const step = this.#json([payload], (p, len) => e2s.x.b1_walk(trusted.h, BigInt(n), p, len));
+        const step = child
+          ? this.#json([payload, child], (a, an, b, bn) => e2s.x.b1_walk_child(trusted.h, BigInt(n), a, an, b, bn))
+          : this.#json([payload], (p, len) => e2s.x.b1_walk(trusted.h, BigInt(n), p, len));
         if (step.need === 'done') break;
         if (step.need === 'group') {
           const g = step.group;

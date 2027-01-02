@@ -108,5 +108,7 @@ than addr1 were off unless the host turned them on.
   silently so (not the `-32602` the address history gives there).
 - The postage batches run out between 2027-01-18 and 2027-02-07: missing data must
   read as "fall back", never as an error.
-- From mainnet's Glamsterdam fork (2027-01-26) blocks1 needs its Gloas rule
-  (eth2swarm), and an lc1 header names an execution block by hash only.
+- From mainnet's Glamsterdam fork (2027-01-26) a block of blocks1 is proven by the entry
+  of the next block's slot; `rust/swarm-datasets` has that rule since 2027-01-02. An lc1
+  header then names an execution block by hash only, which its browser reader cannot
+  start from yet (`rust/swarm-datasets/wasm/README.md`).

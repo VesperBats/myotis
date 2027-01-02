@@ -198,13 +198,16 @@ fn a_wrong_file_may_be_fetched_again_and_a_wrong_update_not() {
 }
 
 #[test]
-fn the_shipped_catalog_covers_every_dataset() {
+fn the_shipped_catalog_covers_every_dataset_read_here() {
     let c = Catalogs::new(Source::default(), []);
     let now = c.current().unwrap();
     assert_eq!((now.feed, now.at), (Some((DEFAULT_FEED, 0)), None));
     assert!(now.catalog.skipped.is_empty() && now.catalog.moved_to.is_none());
     let v = View::new(now.catalog, 1, now.catalog.updated);
     for d in Dataset::ALL {
+        if known_kinds(d).is_empty() {
+            continue; // control1, which nothing here reads
+        }
         assert!(!v.entries(d).is_empty() && !v.unread(d), "{}", d.name());
     }
     for n in [23_951_454, 26_570_379, 26_570_380, 30_000_000] {

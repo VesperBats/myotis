@@ -194,6 +194,44 @@ mod tests {
         });
     }
 
+    /// Objects of Gloas's sizes, from records of mainnet's first Gloas period: handed over
+    /// whole, and the sync loop tells their shape by the size. (Whether one verifies is the
+    /// loop's: `myotis-consensus/tests/gloas_boundary.rs`.)
+    #[test]
+    fn gloas_objects_are_read_and_take_the_gloas_shape() {
+        use myotis_consensus::types::{LightClientFinalityUpdate, LightClientOptimisticUpdate, LightClientUpdate};
+        let (store, key) = (Arc::new(Store::default()), NodeKey::from_secret_bytes(&[16; 32]).unwrap());
+        let owner = store.add_soc(&key, &Default::default(), b"x");
+        let catalog = format!(
+            r#"{{"catalog": {{"schema": 1, "updated": "2026-12-28T00:00:00Z", "movedTo": null, "datasets": [
+                {{"dataset": "lc1", "chain": 1, "owner": "{owner:#x}", "status": "live", "firstPeriod": 1053,
+                  "kinds": [16, 17], "paidUntil": "2027-02-07", "batches": []}},
+                {{"dataset": "head", "chain": 1, "owner": "{owner:#x}", "status": "live", "kinds": [18], "rolling": true}}]}}}}"#
+        );
+        let source = Source::parse(&catalog).expect("the test's catalog");
+        let lc = SwarmLc(SwarmState::with_clock(Fetcher::new(Arc::clone(&store)), Slots::MAINNET, Catalogs::new(source, []), Box::new(|| NOW)));
+        let config = myotis_net::ChainConfig::mainnet();
+        let (period, epoch, slot) = (1_975, 505_600, 505_600 * 32);
+        let put = |kind: Kind, key_: u64, len: usize| {
+            store.add_soc(&key, &identifier(1, kind, key_), &record(kind, key_, &vec![0; len], &store));
+        };
+        put(Kind::Update, period, LightClientUpdate::GLOAS_SIZE);
+        put(Kind::Finality, epoch, LightClientFinalityUpdate::GLOAS_SIZE);
+        put(Kind::Optimistic, slot, LightClientOptimisticUpdate::GLOAS_SIZE);
+        rt().block_on(async {
+            let update = lc.update(period).await.expect("the update");
+            let fork = config.lc_fork_of_chunk(&[], update.len(), LightClientUpdate::GLOAS_SIZE);
+            assert_eq!(fork, myotis_consensus::fork::LcFork::Gloas);
+            LightClientUpdate::decode_for(fork, &update).expect("the update decodes");
+            let finality = lc.finality(epoch).await.expect("the finality update");
+            let fork = config.lc_fork_of_chunk(&[], finality.len(), LightClientFinalityUpdate::GLOAS_SIZE);
+            LightClientFinalityUpdate::decode_for(fork, &finality).expect("the finality update decodes");
+            let optimistic = lc.optimistic(slot).await.expect("the optimistic update");
+            let fork = config.lc_fork_of_chunk(&[], optimistic.len(), LightClientOptimisticUpdate::GLOAS_SIZE);
+            LightClientOptimisticUpdate::decode_for(fork, &optimistic).expect("the optimistic update decodes");
+        });
+    }
+
     /// Live, on Swarm mainnet: the update of the last whole sync-committee period and a
     /// finality update of the last epochs, read through the shipped catalog and decoded
     /// as the sync loop decodes them. Prints how long the reads take.

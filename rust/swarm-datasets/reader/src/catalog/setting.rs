@@ -97,7 +97,9 @@ fn entry(v: &Value, e: &Entry) -> Result<()> {
         "batches",
     ];
     fields.extend(match e.dataset {
-        Dataset::Blocks1 | Dataset::Tx1 | Dataset::Addr1 => &["first", "last"][..],
+        Dataset::Blocks1 | Dataset::Tx1 | Dataset::Addr1 | Dataset::Control1 => {
+            &["first", "last"][..]
+        }
         Dataset::Lc1 => &["firstPeriod"],
         Dataset::State1 => &["base", "last", "versions"],
         Dataset::Head => &[],

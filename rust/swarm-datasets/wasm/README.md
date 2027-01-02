@@ -33,7 +33,22 @@ at the commit this code was moved from. What differs:
   header's `excessBlobGas` too, for `BLOBBASEFEE`: a call that reads the opcode at a header
   without it fails with an `EvmError`.
 
-A `docs/…` path in the code's comments is a file of eth2swarm at that commit.
+A `docs/…` path in the code's comments is a file of eth2swarm at that commit, except what they
+say of Gloas: that is in `docs/blocks1.md` at the commit of the format crate's pin
+(`../reader/Cargo.toml`).
+
+## From mainnet's Glamsterdam (Gloas) fork on
+
+From epoch 505,600 (2027-01-26) a block is proven by the entry of the **next** block's slot:
+`Blocks1.header` reads that block's header record too, and the last block of a period is walked
+to while the next period is open. Two things do not work past the fork yet:
+
+- `Blocks1.trust` cannot start from a finalized header of Gloas: it names its execution block by
+  hash only, and no record here leads from the hash to the number.
+- lc1's summaries record of a Gloas state is not specified, so `checkSummaries` refuses one. The
+  newest summaries a reader can verify are then those of a state before the fork, which do not
+  list period 1,974 or any later one: `header` throws `StaleSummaries` for their blocks once
+  the period's record is out.
 
 ## Build and test
 
@@ -51,7 +66,8 @@ node --test wasm/js/test/*.test.mjs
 
 Moved from eth2swarm (`crates/wasm`, `crates/evm`, `testdata/`) at commit
 0a84f94bcf8cbfb2055166256575399d74cd0933. `tests/*-store.bin` and `tests/blocks1-mainnet*.bin`
-are datasets that eth2swarm's own writers made, and `testdata/` its reader vectors: they cannot
+are datasets that eth2swarm's own writers made (`tests/blocks1-gloas-store.bin` at commit
+2afbb8d85ccd6d94556100e5c884f33a3b78b481), and `testdata/` its reader vectors: they cannot
 be made again here. They show that this reader reads what the publisher writes; after a change
 of the format, copy them again from eth2swarm. The others are made here:
 `E2S_REGENERATE=1 cargo test -p myotis-swarm-wasm` writes `tests/lc1*-socs.bin`, and the same

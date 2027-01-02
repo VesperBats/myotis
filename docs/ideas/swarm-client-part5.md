@@ -279,7 +279,10 @@ head dataset's owner only, and only its own slot's record; the live read).
 ## Not known yet
 
 - Read times from a node that has run for minutes, and in a release build.
-- After mainnet's Glamsterdam fork the publisher of blocks1 stops at the fork until its
-  Gloas rule is in (eth2swarm); tip records are not affected.
+- Mainnet's Glamsterdam fork: the format and the publisher's code have the Gloas rule of
+  blocks1 since 2026-12-28 (eth2swarm); a publisher that runs an older build stops at the
+  fork. This part uses no period proof, so the rule changes nothing in it: it takes a
+  record by its block's hash, also one whose header has the fork's new fields (tested).
+  Tip records are not affected.
 - The postage batches end between 2027-01-18 and 2027-01-22 for these datasets: every
   miss stays a silent fall to the peers.
