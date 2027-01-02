@@ -50,9 +50,16 @@ suspend fun readEnsProfile(name: String, read: suspend (key: String) -> EnsRecor
  * that it has — inside its grace period (only the registrant may renew) or past it
  * (free to register). A grace period the registrar did not answer (-1) is "unknown",
  * never "past": the conservative reading, since the name may still be the registrant's
- * to renew. Empty when the name has no registrar entry.
+ * to renew. Empty when the name has no registrar entry. [anyoneRenews]: the `.wei` and
+ * `.gwei` contracts take a renewal from any payer, also in the grace period.
  */
-internal fun ensExpiryLine(expiresAt: Long, gracePeriodSeconds: Long, nowSeconds: Long, tz: TimeZone): String {
+internal fun ensExpiryLine(
+    expiresAt: Long,
+    gracePeriodSeconds: Long,
+    nowSeconds: Long,
+    tz: TimeZone,
+    anyoneRenews: Boolean = false,
+): String {
     if (expiresAt < 0) return ""
     val at = localDateTime(expiresAt, tz)
     if (expiresAt > nowSeconds) {
@@ -71,7 +78,8 @@ internal fun ensExpiryLine(expiresAt: Long, gracePeriodSeconds: Long, nowSeconds
     }
     val graceEnd = expiresAt + gracePeriodSeconds
     return if (nowSeconds < graceEnd) {
-        "Expired $at — in the grace period until ${localDateTime(graceEnd, tz)}; only the registrant can renew"
+        val who = if (anyoneRenews) "anyone can renew it for its holder" else "only the registrant can renew"
+        "Expired $at — in the grace period until ${localDateTime(graceEnd, tz)}; $who"
     } else {
         "Expired $at — past the grace period; free to register"
     }
@@ -127,19 +135,46 @@ internal fun ensGatewayUrl(name: String): String? {
     return "https://$n.limo/"
 }
 
-/** A Genome name: `x.gno`, with at most the one trailing root dot (the engines' rule). */
-internal fun isGnoName(name: String): Boolean {
+/** A Genome name: `x.gno`. */
+internal fun isGnoName(name: String): Boolean = isUnder("gno", name)
+
+/** A Wei Name Service name: `x.wei`, on mainnet only. */
+internal fun isWeiName(name: String): Boolean = isUnder("wei", name)
+
+/** A Gwei Name Service name: `x.gwei`, on mainnet and Sepolia. */
+internal fun isGweiName(name: String): Boolean = isUnder("gwei", name)
+
+/**
+ * The caution on the card of a `.wei` or `.gwei` name with a character outside ASCII, else
+ * null. Both services register any Unicode label as it is, so a look-alike letter or an
+ * invisible character is somebody else's name, and its answer verifies like any other.
+ */
+internal fun lookAlikeCaution(name: String): String? =
+    if ((isWeiName(name) || isGweiName(name)) && name.any { it.code !in 0x20..0x7e }) {
+        "This name has characters outside plain ASCII. Another person can own a name that " +
+            "looks the same, so confirm the address before you send anything to it."
+    } else {
+        null
+    }
+
+/** `x.tld`, with at most the one trailing root dot (the engines' rule). */
+private fun isUnder(tld: String, name: String): Boolean {
     val n = name.trim().lowercase().removeSuffix(".")
-    return n.endsWith(".gno") && n.length > 4
+    return n.endsWith(".$tld") && n.length > tld.length + 1
 }
 
 /**
  * Why [name] cannot be resolved on [network], or null when it can be tried. Names are
  * per chain: Gnosis serves only Genome's `.gno` names (its engines refuse the rest), and
  * a `.gno` name is not in the ENS tree, so on mainnet or Sepolia it would only come back
- * "does not resolve" — say where it lives instead.
+ * "does not resolve" — say where it lives instead. `.wei` and `.gwei` are not in the ENS
+ * tree either: their own contracts answer, on the networks they are deployed on.
  */
 internal fun nameNetworkMismatch(network: String, name: String): String? = when {
+    network != "mainnet" && isWeiName(name) ->
+        ".wei names live on Ethereum mainnet — switch to mainnet to look them up."
+    network == "gnosis" && isGweiName(name) ->
+        ".gwei names live on Ethereum — switch to mainnet to look them up."
     network == "gnosis" && !isGnoName(name) ->
         "Only .gno names resolve on Gnosis Chain — enter a .gno name or a 0x address."
     network != "gnosis" && isGnoName(name) ->
@@ -148,7 +183,12 @@ internal fun nameNetworkMismatch(network: String, name: String): String? = when 
 }
 
 /** The title of the name card: which name service answered. */
-internal fun nameServiceTitle(name: String): String = if (isGnoName(name)) "Genome (.gno)" else "ENS"
+internal fun nameServiceTitle(name: String): String = when {
+    isGnoName(name) -> "Genome (.gno)"
+    isWeiName(name) -> "Wei Name Service (.wei)"
+    isGweiName(name) -> "Gwei Name Service (.gwei)"
+    else -> "ENS"
+}
 
 private class Cid(val version: Long, val codec: Long, val multihash: ByteArray, val bytes: ByteArray)
 

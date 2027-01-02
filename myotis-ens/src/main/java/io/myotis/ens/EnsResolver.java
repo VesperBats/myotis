@@ -56,6 +56,10 @@ import java.util.function.Function;
  * they forgot to wrap vs. whether the name is genuinely unregistered.
  * A name with no resolver anywhere up the Registry walk, and any other revert
  * from its resolver, map to {@link Optional#empty()}.
+ *
+ * <p>{@code .wei} and {@code .gwei} names are not in ENS: on mainnet (and Sepolia for
+ * {@code .gwei}) each service's own contract answers for them ({@link NameNft}), chosen
+ * by the name before the chain's tree is asked.
  */
 public final class EnsResolver {
 
@@ -83,6 +87,8 @@ public final class EnsResolver {
             FunctionSignature.of("nameExpires(uint256)");
     private static final FunctionSignature GRACE_PERIOD =
             FunctionSignature.of("GRACE_PERIOD()");
+    private static final FunctionSignature EXPIRES_AT =
+            FunctionSignature.of("expiresAt(uint256)");
     private static final FunctionSignature INTERFACE_IMPLEMENTER =
             FunctionSignature.of("interfaceImplementer(bytes32,bytes4)");
     private static final FunctionSignature RESOLVER =
@@ -239,9 +245,23 @@ public final class EnsResolver {
         } catch (IllegalArgumentException noTree) {
             return null;   // no pinned tree: the caller reports that itself
         }
+        String notHere = NameNft.refusal(chainId, name);
+        if (notHere != null) return notHere;
         if (tree.requiredTld == null) return null;
         if (name == null) return NO_GNO_REVERSE;
         return tree.servesName(name) ? null : ONLY_GNO_NAMES;
+    }
+
+    /**
+     * {@link #refusal} for the records only ENS's resolvers have ({@code pubkey}, {@code ABI},
+     * {@code dnsRecord}, {@code interfaceImplementer}): a {@code .wei} or {@code .gwei} name is
+     * refused, since "no record" would read as one its owner left unset. Rust twin:
+     * {@code ens_only_record_refusal}.
+     */
+    public static String ensOnlyRecordRefusal(long chainId, String name) {
+        String refused = refusal(chainId, name);
+        if (refused != null) return refused;
+        return NameNft.serving(chainId, name).isPresent() ? NameNft.NO_SUCH_RECORD_KIND : null;
     }
 
     private static boolean servesUnderTld(String tld, String name) {
@@ -267,6 +287,27 @@ public final class EnsResolver {
             throw new IllegalArgumentException(ONLY_GNO_NAMES);
         }
         return Namehash.of(name, rootNode);
+    }
+
+    /** The {@code .wei} / {@code .gwei} contract that decides {@code name} on the block's chain;
+     *  empty = this resolver's tree. A chain id beyond a long is no chain of theirs. */
+    private static Optional<NameNft> nameNft(String name, BlockContext ctx) {
+        BigInteger chainId = ctx.chainId();
+        return chainId.bitLength() < 64 ? NameNft.serving(chainId.longValue(), name) : Optional.empty();
+    }
+
+    /** {@code name}'s node for a record call, in the tree that decides it: its own contract's
+     *  for {@code .wei} / {@code .gwei}, else this resolver's. */
+    private byte[] recordNode(String name, BlockContext ctx) {
+        return nameNft(name, ctx).isPresent() ? NameNft.node(name) : node(name);
+    }
+
+    /** {@link #recordNode} for a record only ENS's resolvers have. */
+    private byte[] ensOnlyRecordNode(String name, BlockContext ctx) {
+        if (nameNft(name, ctx).isPresent()) {
+            throw new IllegalArgumentException(NameNft.NO_SUCH_RECORD_KIND);
+        }
+        return node(name);
     }
 
     /**
@@ -329,7 +370,7 @@ public final class EnsResolver {
      * {@code CcipReadEvmExecutor} wrapper to catch.
      */
     public CompletableFuture<Optional<Address>> resolveAddress(String name, BlockContext blockContext) {
-        byte[] node = node(name);
+        byte[] node = recordNode(name, blockContext);
         byte[] innerCall = AbiEncoder.encodeCall(ADDR, AbiEncoder.bytes32(node));
         return dispatchResolve(name, innerCall, blockContext, EnsResolver::decodeAddrResult);
     }
@@ -346,7 +387,7 @@ public final class EnsResolver {
      */
     public CompletableFuture<Optional<byte[]>> resolveMultiCoinAddress(
             String name, long coinType, BlockContext blockContext) {
-        byte[] node = node(name);
+        byte[] node = recordNode(name, blockContext);
         byte[] innerCall = AbiEncoder.encodeCall(
                 ADDR_COIN, AbiEncoder.bytes32(node), AbiEncoder.uint256(coinType));
         return dispatchResolve(name, innerCall, blockContext, EnsResolver::decodeNonEmptyBytes);
@@ -360,7 +401,7 @@ public final class EnsResolver {
      */
     public CompletableFuture<Optional<String>> resolveText(
             String name, String key, BlockContext blockContext) {
-        byte[] node = node(name);
+        byte[] node = recordNode(name, blockContext);
         byte[] innerCall = AbiEncoder.encodeCall(
                 TEXT, AbiEncoder.bytes32(node), AbiEncoder.string(key));
         return dispatchResolve(name, innerCall, blockContext, EnsResolver::decodeStringResult);
@@ -375,7 +416,7 @@ public final class EnsResolver {
      */
     public CompletableFuture<Optional<byte[]>> resolveContenthash(
             String name, BlockContext blockContext) {
-        byte[] node = node(name);
+        byte[] node = recordNode(name, blockContext);
         byte[] innerCall = AbiEncoder.encodeCall(CONTENTHASH, AbiEncoder.bytes32(node));
         return dispatchResolve(name, innerCall, blockContext, EnsResolver::decodeNonEmptyBytes);
     }
@@ -388,7 +429,7 @@ public final class EnsResolver {
      */
     public CompletableFuture<Optional<Pubkey>> resolvePubkey(
             String name, BlockContext blockContext) {
-        byte[] node = node(name);
+        byte[] node = ensOnlyRecordNode(name, blockContext);
         byte[] innerCall = AbiEncoder.encodeCall(PUBKEY, AbiEncoder.bytes32(node));
         return dispatchResolve(name, innerCall, blockContext, EnsResolver::decodePubkeyResult);
     }
@@ -403,7 +444,7 @@ public final class EnsResolver {
      */
     public CompletableFuture<Optional<AbiRecord>> resolveAbi(
             String name, long contentTypes, BlockContext blockContext) {
-        byte[] node = node(name);
+        byte[] node = ensOnlyRecordNode(name, blockContext);
         byte[] innerCall = AbiEncoder.encodeCall(
                 ABI, AbiEncoder.bytes32(node), AbiEncoder.uint256(contentTypes));
         return dispatchResolve(name, innerCall, blockContext, EnsResolver::decodeAbiResult);
@@ -422,7 +463,7 @@ public final class EnsResolver {
      */
     public CompletableFuture<Optional<byte[]>> resolveDnsRecord(
             String name, byte[] dnsName, int resource, BlockContext blockContext) {
-        byte[] node = node(name);
+        byte[] node = ensOnlyRecordNode(name, blockContext);
         byte[] innerCall = AbiEncoder.encodeCall(
                 DNS_RECORD,
                 AbiEncoder.bytes32(node),
@@ -446,7 +487,7 @@ public final class EnsResolver {
         }
         byte[] padded = new byte[32];
         System.arraycopy(interfaceId, 0, padded, 0, 4);
-        byte[] node = node(name);
+        byte[] node = ensOnlyRecordNode(name, blockContext);
         byte[] innerCall = AbiEncoder.encodeCall(
                 INTERFACE_IMPLEMENTER,
                 AbiEncoder.bytes32(node),
@@ -535,6 +576,12 @@ public final class EnsResolver {
      * does (a stale entry). Rust twin: {@code resolve_ownership}.
      */
     public CompletableFuture<Optional<Ownership>> resolveOwnership(String name, BlockContext ctx) {
+        try {
+            Optional<NameNft> nft = nameNft(name, ctx);
+            if (nft.isPresent()) return nameNftOwnership(nft.get().contract(), name, ctx);
+        } catch (IllegalArgumentException e) {
+            return com.jaeckel.ethp2p.core.concurrent.Futures.failedFuture(e);
+        }
         // The record reads' own validation (an empty label, more than one trailing dot)
         // and their node: Namehash.of lowercases as it hashes and keeps a trailing dot as
         // an empty label — so "x.eth." is the three-label node the records look at, not
@@ -566,6 +613,36 @@ public final class EnsResolver {
                         d == Decider.NOBODY && o.isPresent()
                                 ? refusedOwnership()
                                 : CompletableFuture.completedFuture(o)));
+    }
+
+    /**
+     * Who holds a {@code .wei} or {@code .gwei} name. The token's owner is registrant and
+     * manager in one; a subname has no registrant and no expiry of its own, as in ENS.
+     *
+     * <p>{@code ownerOf} keeps naming the last holder after the expiry, so it is believed only
+     * while the name is active: {@code addr(node)} is non-zero exactly then (it falls back to
+     * the owner when no address is set). A lapsed name answers with its expiry and no holder;
+     * empty = never registered, or a dead subname. Rust twin: {@code NameNft::ownership}.
+     */
+    private CompletableFuture<Optional<Ownership>> nameNftOwnership(
+            Address contract, String name, BlockContext ctx) {
+        var node = AbiEncoder.bytes32(NameNft.node(name));
+        boolean secondLevel = NameNft.isSecondLevel(name);
+        CompletableFuture<Optional<Address>> owner =
+                callAddress(contract, AbiEncoder.encodeCall(ADDR, node), ctx).thenCompose(active ->
+                        active.isPresent()
+                                ? callAddress(contract, AbiEncoder.encodeCall(OWNER_OF, node), ctx)
+                                : CompletableFuture.completedFuture(Optional.empty()));
+        CompletableFuture<Optional<Long>> expires = secondLevel
+                ? callUint(contract, AbiEncoder.encodeCall(EXPIRES_AT, node), ctx)
+                : CompletableFuture.completedFuture(Optional.empty());
+        return owner.thenCombine(expires, (o, exp) -> {
+            if (o.isEmpty() && exp.isEmpty()) return Optional.empty();
+            return Optional.of(new Ownership(
+                    secondLevel ? o.orElse(null) : null, o.orElse(null), false,
+                    o.isPresent() ? contract : null,
+                    exp.orElse(-1L), exp.isPresent() ? NameNft.GRACE_PERIOD : -1L));
+        });
     }
 
     private static CompletableFuture<Optional<Ownership>> refusedOwnership() {
@@ -788,6 +865,12 @@ public final class EnsResolver {
     private <T> CompletableFuture<Optional<T>> dispatchResolve(
             String name, byte[] innerCall, BlockContext blockContext,
             Function<byte[], Optional<T>> innerResultDecoder) {
+        Optional<NameNft> nft = nameNft(name, blockContext);
+        if (nft.isPresent()) {
+            return executor.callView(nft.get().contract(), innerCall, blockContext)
+                    .handle((result, error) ->
+                            decodeOutcome(result, error, /* wrapped */ false, innerResultDecoder));
+        }
         byte[] dnsName = DnsEncoder.encode(name);
         return findResolver(name, blockContext).thenCompose(found -> {
             if (found.isEmpty()) {
@@ -1050,6 +1133,9 @@ public final class EnsResolver {
     private CompletableFuture<Optional<String>> verifyForward(
             Optional<String> claimed, Address address, BlockContext ctx) {
         if (claimed.isEmpty()) return CompletableFuture.completedFuture(Optional.empty());
+        // An ENS reverse record names an ENS name; a .wei or .gwei claim is not one, and ENS
+        // clients show none.
+        if (NameNft.isNameNft(claimed.get())) return CompletableFuture.completedFuture(Optional.empty());
         return resolveAddress(claimed.get(), ctx).thenApply(forward ->
                 forward.filter(a -> a.equals(address)).map(a -> claimed.get()));
     }

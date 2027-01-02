@@ -92,6 +92,100 @@ class EnsResolverTest {
         return new EnsResolver(mock, REGISTRY, UR, BASE_REGISTRAR, NAME_WRAPPER);
     }
 
+    // ---- .wei and .gwei (NameNft): their own contracts, outside ENS --------
+
+    private static byte[] nftCall(String fn, String name) {
+        return AbiEncoder.encodeCall(FunctionSignature.of(fn), AbiEncoder.bytes32(NameNft.node(name)));
+    }
+
+    @Test
+    void weiAndGweiNamesAreReadFromTheirOwnContract() throws Exception {
+        for (var e : Map.of("alice.wei", EnsAddresses.WNS, "alice.gwei", EnsAddresses.GNS).entrySet()) {
+            String name = e.getKey();
+            Address contract = e.getValue();
+            // Nothing else is programmed: any ENS registry or resolver call fails the test.
+            MockExecutor mock = new MockExecutor();
+            mock.respond(contract, nftCall("addr(bytes32)", name), encodeAddress(VITALIK));
+            mock.respond(contract, nftCall("ownerOf(uint256)", name), encodeAddress(USER));
+            mock.respond(contract, nftCall("expiresAt(uint256)", name), encodeUint(2_000));
+            EnsResolver r = EnsResolver.forChainId(mock, 1L);
+            assertEquals(Optional.of(VITALIK), r.resolveAddress(name.toUpperCase(), ctx(1L)).get());
+            assertEquals(Optional.of(new EnsResolver.Ownership(USER, USER, false, contract, 2_000, 7_776_000)),
+                    r.resolveOwnership(name + ".", ctx(1L)).get());
+        }
+        MockExecutor sepolia = new MockExecutor();
+        sepolia.respond(EnsAddresses.GNS, nftCall("addr(bytes32)", "a.gwei"), encodeAddress(VITALIK));
+        assertEquals(Optional.of(VITALIK), EnsResolver.forChainId(sepolia, 11155111L)
+                .resolveAddress("a.gwei", ctx(11155111L)).get());
+    }
+
+    @Test
+    void aLapsedNameNftHasAnExpiryAndNoHolder() throws Exception {
+        MockExecutor mock = new MockExecutor();
+        EnsResolver r = EnsResolver.forChainId(mock, 1L);
+        // ownerOf is not programmed: it still names the last holder and must not be believed.
+        mock.respond(EnsAddresses.GNS, nftCall("addr(bytes32)", "a.gwei"), encodeAddress(Address.ZERO));
+        mock.respond(EnsAddresses.GNS, nftCall("expiresAt(uint256)", "a.gwei"), encodeUint(2_000));
+        assertEquals(Optional.empty(), r.resolveAddress("a.gwei", ctx(1L)).get());
+        assertEquals(Optional.of(new EnsResolver.Ownership(null, null, false, null, 2_000, 7_776_000)),
+                r.resolveOwnership("a.gwei", ctx(1L)).get());
+        // A subname has no expiry of its own: dead it is nothing, live it has a manager only.
+        mock.respond(EnsAddresses.GNS, nftCall("addr(bytes32)", "dead.a.gwei"), encodeAddress(Address.ZERO));
+        assertEquals(Optional.empty(), r.resolveOwnership("dead.a.gwei", ctx(1L)).get());
+        mock.respond(EnsAddresses.GNS, nftCall("addr(bytes32)", "s.a.gwei"), encodeAddress(VITALIK));
+        mock.respond(EnsAddresses.GNS, nftCall("ownerOf(uint256)", "s.a.gwei"), encodeAddress(USER));
+        assertEquals(Optional.of(new EnsResolver.Ownership(null, USER, false, EnsAddresses.GNS, -1, -1)),
+                r.resolveOwnership("s.a.gwei", ctx(1L)).get());
+    }
+
+    @Test
+    void nameNftNodesMatchTheContracts() {
+        // The contracts' WEI_NODE and GWEI_NODE constants.
+        assertEquals("a82820059d5df798546bcc2985157a77c3eef25eba9ba01899927333efacbd6f",
+                HexFormat.of().formatHex(NameNft.node("wei")));
+        assertEquals("cca9c7f2dbe2808af0de2982fc84314bfa68a82a6a60ad5cd757f91a233d7d7f",
+                HexFormat.of().formatHex(NameNft.node("gwei")));
+        // Only ASCII is lowercased: these are two tokens there, one name in ENS.
+        assertFalse(java.util.Arrays.equals(NameNft.node("\u00c9.gwei"), NameNft.node("\u00e9.gwei")));
+        NameNft.node("a".repeat(255) + ".wei");
+        for (String bad : new String[] {"a".repeat(256) + ".wei", "a..wei", "a.wei..", "a\ud800.wei"}) {
+            assertThrows(IllegalArgumentException.class, () -> NameNft.node(bad), bad);
+        }
+        for (String ens : new String[] {"wei", "gwei", ".wei", "wei.eth", "gwei.xyz", "xwei"}) {
+            assertFalse(NameNft.isNameNft(ens), ens);
+        }
+    }
+
+    @Test
+    void nameNftQueriesNobodyCanAnswerAreRefused() throws Exception {
+        assertNull(EnsResolver.refusal(1L, "a.wei"));
+        assertNull(EnsResolver.refusal(11155111L, "a.gwei"));
+        assertEquals(NameNft.WEI_MAINNET_ONLY, EnsResolver.refusal(11155111L, "a.wei"));
+        assertEquals(NameNft.GWEI_NOT_HERE, EnsResolver.refusal(17000L, "a.gwei"));
+        assertEquals(EnsResolver.ONLY_GNO_NAMES, EnsResolver.refusal(100L, "a.gwei"));
+        assertEquals(NameNft.NO_SUCH_RECORD_KIND, EnsResolver.ensOnlyRecordRefusal(1L, "a.gwei"));
+        assertNull(EnsResolver.ensOnlyRecordRefusal(1L, "a.eth"));
+        EnsResolver r = EnsResolver.forChainId(new MockExecutor(), 1L);
+        assertThrows(IllegalArgumentException.class, () -> r.resolvePubkey("a.wei", ctx(1L)));
+        assertThrows(IllegalArgumentException.class, () -> r.resolveAbi("a.wei", 1, ctx(1L)));
+        assertThrows(IllegalArgumentException.class, () -> r.resolveDnsRecord("a.wei", new byte[1], 1, ctx(1L)));
+        assertThrows(IllegalArgumentException.class,
+                () -> r.resolveInterfaceImplementer("a.wei", new byte[4], ctx(1L)));
+    }
+
+    @Test
+    void anEnsReverseRecordCannotClaimANameNft() throws Exception {
+        // The claimed name does resolve to the address on its own contract.
+        MockExecutor mock = new MockExecutor();
+        byte[] node = Namehash.of(ReverseLookup.nameFor(VITALIK));
+        mock.respond(REGISTRY, AbiEncoder.encodeCall(FunctionSignature.of("resolver(bytes32)"),
+                AbiEncoder.bytes32(node)), encodeAddress(PUBLIC_RESOLVER));
+        mock.respond(PUBLIC_RESOLVER, AbiEncoder.encodeCall(FunctionSignature.of("name(bytes32)"),
+                AbiEncoder.bytes32(node)), AbiEncoder.encodeRaw(AbiEncoder.string("a.gwei")));
+        mock.respond(EnsAddresses.GNS, nftCall("addr(bytes32)", "a.gwei"), encodeAddress(VITALIK));
+        assertEquals(Optional.empty(), EnsResolver.forChainId(mock, 1L).resolveName(VITALIK, ctx(1L)).get());
+    }
+
     // ---- ENSv2 (#671): whether v1 still decides a name's ownership ---------
 
     private static final Address ROOT_V2 = Address.fromHex("0x" + "b4".repeat(20));

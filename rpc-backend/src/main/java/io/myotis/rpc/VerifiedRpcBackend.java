@@ -1275,60 +1275,66 @@ public final class VerifiedRpcBackend implements io.myotis.api.VerifiedReads,
 
     private record RecordAttempt<T>(EnsRecord<T> record, boolean usedOffchain) {}
 
+    /** The name the resolver is asked about: the one {@code refusal} judged, without
+     *  surrounding whitespace ("a.gwei " would be a name of another tree). */
+    private static String trimmed(String name) {
+        return name == null ? null : name.trim();
+    }
+
     /** ENSIP-5 text record. */
     public CompletableFuture<EnsRecord<String>> resolveEnsText(
             String name, String key, io.myotis.ens.EnsResolutionRoot mode) {
         return resolveRecordWithMode("resolveText", name, mode,
-                (r, ctx) -> r.resolveText(name, key, ctx));
+                (r, ctx) -> r.resolveText(trimmed(name), key, ctx));
     }
 
     /** Who holds the name (registry + .eth registrar, through the NameWrapper). */
     public CompletableFuture<EnsRecord<io.myotis.ens.EnsResolver.Ownership>> resolveEnsOwnership(
             String name, io.myotis.ens.EnsResolutionRoot mode) {
         return resolveRecordWithMode("resolveOwnership", name, mode,
-                (r, ctx) -> r.resolveOwnership(name, ctx));
+                (r, ctx) -> r.resolveOwnership(trimmed(name), ctx));
     }
 
     /** ENSIP-7 contenthash. */
     public CompletableFuture<EnsRecord<byte[]>> resolveEnsContenthash(
             String name, io.myotis.ens.EnsResolutionRoot mode) {
         return resolveRecordWithMode("resolveContenthash", name, mode,
-                (r, ctx) -> r.resolveContenthash(name, ctx));
+                (r, ctx) -> r.resolveContenthash(trimmed(name), ctx));
     }
 
     /** ENSIP-9 multi-coin address (SLIP-44 coin type). */
     public CompletableFuture<EnsRecord<byte[]>> resolveEnsMultiCoinAddr(
             String name, long coinType, io.myotis.ens.EnsResolutionRoot mode) {
         return resolveRecordWithMode("resolveMultiCoinAddress", name, mode,
-                (r, ctx) -> r.resolveMultiCoinAddress(name, coinType, ctx));
+                (r, ctx) -> r.resolveMultiCoinAddress(trimmed(name), coinType, ctx));
     }
 
     /** Pubkey record (secp256k1 x/y). */
     public CompletableFuture<EnsRecord<io.myotis.ens.EnsResolver.Pubkey>> resolveEnsPubkey(
             String name, io.myotis.ens.EnsResolutionRoot mode) {
-        return resolveRecordWithMode("resolvePubkey", name, mode,
-                (r, ctx) -> r.resolvePubkey(name, ctx));
+        return resolveEnsOnlyRecord("resolvePubkey", name, mode,
+                (r, ctx) -> r.resolvePubkey(trimmed(name), ctx));
     }
 
     /** ABI record (ENSIP-4); {@code contentTypes} is the accepted-encodings bitmask. */
     public CompletableFuture<EnsRecord<io.myotis.ens.EnsResolver.AbiRecord>> resolveEnsAbi(
             String name, long contentTypes, io.myotis.ens.EnsResolutionRoot mode) {
-        return resolveRecordWithMode("resolveAbi", name, mode,
-                (r, ctx) -> r.resolveAbi(name, contentTypes, ctx));
+        return resolveEnsOnlyRecord("resolveAbi", name, mode,
+                (r, ctx) -> r.resolveAbi(trimmed(name), contentTypes, ctx));
     }
 
     /** DNS record stored in ENS (ENSIP-6); {@code dnsNameWire} is the wire-encoded name. */
     public CompletableFuture<EnsRecord<byte[]>> resolveEnsDnsRecord(
             String name, byte[] dnsNameWire, int resource, io.myotis.ens.EnsResolutionRoot mode) {
-        return resolveRecordWithMode("resolveDnsRecord", name, mode,
-                (r, ctx) -> r.resolveDnsRecord(name, dnsNameWire, resource, ctx));
+        return resolveEnsOnlyRecord("resolveDnsRecord", name, mode,
+                (r, ctx) -> r.resolveDnsRecord(trimmed(name), dnsNameWire, resource, ctx));
     }
 
     /** ERC-165 interface-implementer record. */
     public CompletableFuture<EnsRecord<io.myotis.evm.Address>> resolveEnsInterfaceImplementer(
             String name, byte[] interfaceId4, io.myotis.ens.EnsResolutionRoot mode) {
-        return resolveRecordWithMode("resolveInterfaceImplementer", name, mode,
-                (r, ctx) -> r.resolveInterfaceImplementer(name, interfaceId4, ctx));
+        return resolveEnsOnlyRecord("resolveInterfaceImplementer", name, mode,
+                (r, ctx) -> r.resolveInterfaceImplementer(trimmed(name), interfaceId4, ctx));
     }
 
     /**
@@ -1347,6 +1353,23 @@ public final class VerifiedRpcBackend implements io.myotis.api.VerifiedReads,
         }
         return resolveRecordWithMode("resolveName", null, mode,
                 (r, ctx) -> r.resolveName(addr, ctx));
+    }
+
+    /** {@link #resolveRecordWithMode} for a record only ENS's resolvers have: a name whose
+     *  service has no such record is refused before any peer probe. */
+    private <T> CompletableFuture<EnsRecord<T>> resolveEnsOnlyRecord(
+            String label, String name, io.myotis.ens.EnsResolutionRoot mode,
+            java.util.function.BiFunction<io.myotis.ens.EnsResolver, io.myotis.evm.BlockContext,
+                    CompletableFuture<java.util.Optional<T>>> call) {
+        RLPxConnector conn = connector;
+        if (conn != null && name != null) {
+            String refused = io.myotis.ens.EnsResolver.ensOnlyRecordRefusal(
+                    conn.getNetwork().networkId(), name.trim());
+            if (refused != null) {
+                return CompletableFuture.completedFuture(new EnsRecord<>(null, -1, false, refused));
+            }
+        }
+        return resolveRecordWithMode(label, name, mode, call);
     }
 
     /**

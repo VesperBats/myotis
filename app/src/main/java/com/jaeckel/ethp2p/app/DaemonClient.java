@@ -131,7 +131,7 @@ public class DaemonClient {
                 yield "{\"cmd\":\"get-transactions\",\"address\":\"" + esc(args[1]) + "\"}";
             }
             case "resolve-ens" -> {
-                if (args.length < 2) throw new IllegalArgumentException("Usage: resolve-ens <name.eth|name.gno>");
+                if (args.length < 2) throw new IllegalArgumentException("Usage: resolve-ens <name.eth|name.wei|name.gwei|name.gno>");
                 yield "{\"cmd\":\"resolve-ens\",\"name\":\"" + esc(args[1]) + "\"}";
             }
             case "reverse-ens" -> {
@@ -140,23 +140,23 @@ public class DaemonClient {
             }
             case "resolve-ens-text" -> {
                 if (args.length < 3) throw new IllegalArgumentException(
-                    "Usage: resolve-ens-text <name.eth|name.gno> <key>");
+                    "Usage: resolve-ens-text <name.eth|name.wei|name.gwei|name.gno> <key>");
                 yield "{\"cmd\":\"resolve-ens-text\",\"name\":\"" + esc(args[1])
                     + "\",\"key\":\"" + esc(args[2]) + "\"}";
             }
             case "resolve-ens-contenthash" -> {
                 if (args.length < 2) throw new IllegalArgumentException(
-                    "Usage: resolve-ens-contenthash <name.eth|name.gno>");
+                    "Usage: resolve-ens-contenthash <name.eth|name.wei|name.gwei|name.gno>");
                 yield "{\"cmd\":\"resolve-ens-contenthash\",\"name\":\"" + esc(args[1]) + "\"}";
             }
             case "resolve-ens-ownership" -> {
                 if (args.length < 2) throw new IllegalArgumentException(
-                    "Usage: resolve-ens-ownership <name.eth|name.gno>");
+                    "Usage: resolve-ens-ownership <name.eth|name.wei|name.gwei|name.gno>");
                 yield "{\"cmd\":\"resolve-ens-ownership\",\"name\":\"" + esc(args[1]) + "\"}";
             }
             case "resolve-ens-addr-coin" -> {
                 if (args.length < 3) throw new IllegalArgumentException(
-                    "Usage: resolve-ens-addr-coin <name.eth|name.gno> <coinType>");
+                    "Usage: resolve-ens-addr-coin <name.eth|name.wei|name.gwei|name.gno> <coinType>");
                 yield "{\"cmd\":\"resolve-ens-addr-coin\",\"name\":\"" + esc(args[1])
                     + "\",\"coinType\":" + Long.parseLong(args[2]) + "}";
             }
