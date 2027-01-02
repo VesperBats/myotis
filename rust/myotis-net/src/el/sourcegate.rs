@@ -134,6 +134,7 @@ impl Gate {
     /// A read asked first at `since` gave an answer.
     fn answered(&self, since: Instant) {
         tracing::trace!(kind = self.kind, ms = since.elapsed().as_millis() as u64, "read from the source first: answered");
+        crate::quiet::hit();
         // Also one that was on its way when the gate closed. A trial still on its way
         // keeps its mark.
         if let Ok(mut state) = self.state.lock() {
@@ -142,9 +143,10 @@ impl Gate {
     }
 
     /// A read asked first at `since` gave none.
-    fn missed(&self, since: Instant) {
+    fn missed(&self, since: Instant, what: &'static str) {
         let (now, took) = (Instant::now(), since.elapsed());
         tracing::trace!(kind = self.kind, ms = took.as_millis() as u64, "read from the source first: nothing");
+        crate::quiet::miss(what, "nothing", took);
         let Ok(mut state) = self.state.lock() else { return };
         // Of the reads that ran at the same time, the first miss stands for all.
         if took < SLOW || state.closed || state.missed.is_some_and(|last| since < last) {
@@ -181,6 +183,7 @@ type Answer<T> = Pin<Box<dyn Future<Output = Option<T>> + Send>>;
 /// drops the read. One dropped earlier was given up for a reason of the caller's own.
 struct Asked {
     gate: Arc<Gate>,
+    what: &'static str,
     since: Instant,
     ended: bool,
 }
@@ -188,7 +191,7 @@ struct Asked {
 impl Drop for Asked {
     fn drop(&mut self) {
         if !self.ended && self.since.elapsed() + NEARLY >= self.gate.budget {
-            self.gate.missed(self.since);
+            self.gate.missed(self.since, self.what);
         }
     }
 }
@@ -225,10 +228,11 @@ fn try_beside<T: Send + 'static, U: Send + 'static>(
     }
 }
 
-/// `read` through `gate`; `good`: whether what it brought is what was asked for. An answer
+/// `read` of `what` through `gate`; `good`: whether what it brought is what was asked for. An answer
 /// that is not (a file that does not verify against the block) is a miss, and no answer.
 fn through<T: Send + 'static, U: Send + 'static>(
     gate: &Arc<Gate>,
+    what: &'static str,
     read: impl FnOnce() -> Answer<T>,
     good: impl FnOnce(T) -> Option<U> + Send + 'static,
 ) -> Answer<U> {
@@ -236,7 +240,7 @@ fn through<T: Send + 'static, U: Send + 'static>(
         Turn::Ask => {
             let (gate, read) = (Arc::clone(gate), read());
             Box::pin(async move {
-                let mut asked = Asked { gate, since: Instant::now(), ended: false };
+                let mut asked = Asked { gate, what, since: Instant::now(), ended: false };
                 let answer = read.await;
                 let rejected = answer.is_some();
                 let answer = answer.and_then(good);
@@ -247,17 +251,21 @@ fn through<T: Send + 'static, U: Send + 'static>(
                         if rejected {
                             tracing::debug!(kind = asked.gate.kind, "the source's answer does not verify");
                         }
-                        asked.gate.missed(asked.since);
+                        asked.gate.missed(asked.since, asked.what);
                     }
                 }
                 answer
             })
         }
         Turn::Try => {
+            crate::quiet::miss(what, "closed", Duration::ZERO);
             try_beside(gate, read, good);
             Box::pin(std::future::ready(None))
         }
-        Turn::Skip => Box::pin(std::future::ready(None)),
+        Turn::Skip => {
+            crate::quiet::miss(what, "closed", Duration::ZERO);
+            Box::pin(std::future::ready(None))
+        }
     }
 }
 
@@ -267,6 +275,16 @@ enum StateRead {
     Account([u8; 20]),
     Storage([u8; 20], [u8; 32]),
     Code([u8; 20]),
+}
+
+impl StateRead {
+    fn name(self) -> &'static str {
+        match self {
+            StateRead::Account(_) => "account",
+            StateRead::Storage(..) => "storage",
+            StateRead::Code(_) => "code",
+        }
+    }
 }
 
 /// A source of state asked through its gate.
@@ -287,12 +305,13 @@ impl GatedState {
     /// [`StateSource::try_at`] alone.
     fn read<T: Send + 'static>(&self, what: StateRead, read: impl FnOnce() -> Answer<T>) -> Answer<T> {
         if !self.gate.open() {
+            crate::quiet::miss(what.name(), "closed", Duration::ZERO);
             return Box::pin(std::future::ready(None));
         }
         if let Ok(mut last) = self.last.lock() {
             *last = Some(what);
         }
-        through(&self.gate, read, Some)
+        through(&self.gate, what.name(), read, Some)
     }
 }
 
@@ -347,6 +366,15 @@ pub enum File {
     Receipts,
 }
 
+impl File {
+    fn name(self) -> &'static str {
+        match self {
+            File::Body => "body",
+            File::Receipts => "receipts",
+        }
+    }
+}
+
 /// A source of blocks asked through its gates, or, as the last resort, past them.
 pub struct GatedBlocks {
     source: Arc<dyn BlockSource>,
@@ -384,7 +412,7 @@ impl GatedBlocks {
         (number, hash, timestamp): (u64, [u8; 32], u64),
         check: impl FnOnce(Arc<Vec<u8>>) -> Option<U> + Send + 'static,
     ) -> Answer<U> {
-        through(self.gate_of(timestamp), || self.ask(file, number, hash), check)
+        through(self.gate_of(timestamp), file.name(), || self.ask(file, number, hash), check)
     }
 
     /// The receipts' bytes for a caller that asks for the body of the same block with

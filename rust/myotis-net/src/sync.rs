@@ -2703,6 +2703,10 @@ async fn run_sync(
             config.slots_per_epoch,
             config.slots_per_period(),
         );
+        if hunt_now {
+            // In every round: it must not begin while the hunt needs discovery.
+            crate::quiet::wake("CL hunt");
+        }
         if hunt_now != hunt.hunting {
             hunt.set_hunting(hunt_now);
             if hunt.hunting {
@@ -2920,6 +2924,7 @@ async fn run_sync(
         let poll =
             poll_finality(&config, &client, &mut pool, &mut processor, &mut clcache, &hunt.confirmed)
                 .await;
+        crate::quiet::cl_round(poll.verified);
         if poll.verified {
             // A finality update verified against the (possibly restored)
             // committee — the snapshot is genuine. A stale one proves that
@@ -4603,7 +4608,8 @@ async fn poll_finality(
     lc_servers.extend(hunt_confirmed.iter().copied());
     // No earliest-slot skip here: finality polling asks for the LATEST update,
     // which every synced peer holds regardless of how far its history is pruned.
-    let peers = pool.candidates(16, false, false, &lc_servers, &HashSet::new());
+    let fanout = crate::quiet::cl_fanout(16);
+    let peers = pool.candidates(fanout, false, false, &lc_servers, &HashSet::new());
     // Parallel fan-out; first update that verifies AND advances wins.
     let mut in_flight: FuturesUnordered<_> = peers
         .into_iter()
